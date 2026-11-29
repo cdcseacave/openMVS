@@ -367,6 +367,18 @@ endif()")
 		GET_FILENAME_COMPONENT(_ort_libdir "${_ort_lib}" DIRECTORY)
 		FILE(GLOB ONNXRUNTIME_RUNTIME_LIBS "${_ort_libdir}/*onnxruntime*${CMAKE_SHARED_LIBRARY_SUFFIX}*" "${_ort_libdir}/DirectML.dll")
 		INSTALL(FILES ${ONNXRUNTIME_RUNTIME_LIBS} DESTINATION "${INSTALL_BIN_DIR}")
+		# Windows loads a DLL from the executable's folder first and from System32 next, before PATH, and Windows
+		# keeps an older ONNX Runtime of its own in System32 (Windows ML): the build tree gets the runtime beside
+		# its executables, as the install tree does
+		IF(WIN32)
+			GET_PROPERTY(_ort_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+			SET(_ort_bindir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}$<$<BOOL:${_ort_multi_config}>:/$<CONFIG>>")
+			ADD_CUSTOM_TARGET(onnxruntime-runtime ALL
+				COMMAND ${CMAKE_COMMAND} -E make_directory "${_ort_bindir}"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ONNXRUNTIME_RUNTIME_LIBS} "${_ort_bindir}"
+				COMMENT "Copying the ONNX Runtime libraries beside the executables"
+				VERBATIM)
+		ENDIF()
 		# Add RPATH before ADD_SUBDIRECTORY so all targets inherit it for installed/prebuilt libs
 		IF(APPLE)
 			LIST(APPEND CMAKE_INSTALL_RPATH "@executable_path" "${_ort_libdir}")
