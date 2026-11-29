@@ -150,6 +150,8 @@ Twelve captures, matched once from images with RoMa v2 (`--match-mode 4 --dense-
 - On Truck, Playground and 5936fac3 its accuracy term is lower by 0.003 to 0.02: the poses come out of the same final bundle adjustment, but on the tracks `ReconstructFromPoses` builds over the whole scene (Truck: 1.22 million tracks of 6.3 views against 1.06 million of 4.3).
 - 4e5c6f6d holds a group of about 40 look-alike frames every method misplaces in part: against ARKit the hierarchical method registers 255 right and 30 wrong images, the star merge 254 and 40. Repeats of the star merge on this capture differ by some 15 images of that group, and the pose score's rotation-fitted alignment fails on some of them (F1 0), so the counts are the reading.
 
+On Windows (MSVC, ONNX Runtime 1.23 on an RTX 4070), House, 96 images: matched once with RoMa v2 in 5 minutes, the hierarchical method reloads the matched scene in 1m23s and the star merge in 55 s (the 96 STARs in 2 s; 83 images merged, the other 13 resected by the tail), both with 96/96 images registered, rotations 0.004 degrees apart on average (0.022 at the most). From images with FlexGlue the star merge registers 96/96 in 5m00s.
+
 The synthetic cases (`apps/Tests/TestsSFMStarMerge.cpp`, run by `Tests 1`):
 
 | Case | Result |
