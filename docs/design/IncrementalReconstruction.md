@@ -281,7 +281,7 @@ component is retaken. The thresholds are the fields of `WeakImageFilterConfig`. 
 `maxCorroborationAngle` set (0 by default; the star merge sets 5 degrees for the final pass, `StarMergeSFM.md`)
 no stage removes an image that two verified pairs of at least 15 weighted inliers join to settled images and
 agree with within that angle (`CorroborateImages`): settled are the images that pass the tier verdicts in the
-largest covisibility component on entry, then every image corroborated in an earlier round.
+largest covisibility component on entry; a corroborated image vouches for no other.
 
 ## Flags
 

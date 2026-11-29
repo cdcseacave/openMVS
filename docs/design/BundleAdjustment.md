@@ -105,9 +105,10 @@ frame already fix its pose, so each image contributes at most `maxObservationsPe
 - Each kind is taken round-robin across a grid of `ceil(sqrt(cap))` cells per side (at most 256)
   scaled to the image, one observation per cell per round, so the survivors cover the frame instead
   of clustering where the matcher was densest. Inside a cell the longest track comes first, and the
-  remaining ties are ordered by a key drawn for that solve alone (a counter advanced on every solve),
-  so successive adjustments take different subsets and over a reconstruction most observations take
-  part in some solve.
+  remaining ties are ordered by a key drawn for that solve, seeded by the observation counts of the
+  scene and of the solve: successive adjustments, between which tracks are triangulated and filtered,
+  take different subsets, so over a reconstruction most observations take part in some solve, and a
+  solve of a given scene draws the same ones on whichever thread and in whichever order it runs.
 - A track left with a single view is given a dropped observation back, a described one first; a
   track left with none stays out of the solve and its position stands until the next triangulation.
 - A track whose kept views all lie within `minTriangulationAngle` of one another (the caller's
@@ -290,7 +291,5 @@ Summary of the shipped defaults (`maxObservationsPerImage = 1500`, `minObservati
 
 ## Open items
 
-- The cap's tie-break key is drawn from a process-wide counter advanced on every solve, so with
-  sub-scenes solving concurrently the subsets drawn depend on the order in which solves start.
 - `BAConfig::useKeypointConfidence` and the intrinsic flags beyond level 2 have no command-line
   flag.
