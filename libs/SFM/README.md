@@ -524,8 +524,8 @@ The star merge combines local solutions differently from the hierarchical solver
 matching, its closing round matching the pairs inside the STARs   (MatchConfig::starNeighbours)
   -> one STAR per image from the matched pairs                     (BuildSceneStars, StarMerge.h)
   -> local reconstruction of every STAR around its centre          (ReconstructStar, StarMerge.h)
-  -> merge: rotation, scale and translation averaging,
-     joint refinement, prune                                       (StarMergeGraph.h)
+  -> merge: rotation averaging, centres and STAR scales by a
+     walk and a joint refinement, prune                            (StarMergeGraph.h)
   -> structure and bundle adjustment on the merged poses           (Scene::ReconstructFromPoses)
   -> shared tail: final BA, weak-image filter, resection, alignment
 ```

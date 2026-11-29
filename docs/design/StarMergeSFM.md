@@ -13,8 +13,8 @@ Scene::Reconstruct
     2. MergeStars
          ReconstructStar           every STAR on its own: the star initializer
                                    around its centre                                    StarMerge.h
-         StarMergeGraph::Solve     rotations, scales, translations,
-                                   joint refinement, prune                              StarMergeGraph.h
+         StarMergeGraph::Solve     rotations, then centres and STAR scales
+                                   (walk, joint refinement), prune                      StarMergeGraph.h
     3. ReconstructFromPoses        structure and bundle adjustment on the merged poses  Scene.cpp
   tail of Scene::Reconstruct       final BA, weak-image filter, resection, GPS alignment
 ```
@@ -26,7 +26,7 @@ The method is opt-in: `ReconstructionConfig::starMergeCfg.enabled`, `CreateStruc
 | File | Content |
 |---|---|
 | `StarMerge.h/.cpp` | the STARs (`BuildStarMembership`, `ScoreScenePairs`, `BuildSceneStars`, `CollectStarPairs`), `StarMergeConfig`, the local reconstruction of a STAR (`ReconstructStar`) and the method on a matched scene (`MergeStars`) |
-| `StarMergeGraph.h/.cpp` | the merge: `StarMergeGraphConfig` and `StarMergeGraph` (edges, rotation, scale and translation stages, joint refinement, prune) |
+| `StarMergeGraph.h/.cpp` | the merge: `StarMergeGraphConfig` and `StarMergeGraph` (edges, rotations, the walk and the joint refinement of the centres and STAR scales, prune) |
 
 What the method shares with the others:
 
@@ -40,8 +40,7 @@ What the method shares with the others:
 | `StarInitConfig::evidenceMinAngle` 0 | every inlier of a pair counts as star evidence |
 | `MatchConfig::starNeighbours`, `PairsMatcher::CollectStarClosurePairs` | the closing round of the matching |
 | `WeakImageFilterConfig::maxCorroborationAngle` (`Track.cpp`: `CorroborateImages`) | the two-view corroboration of the weak-image filter |
-| `RobustAverageGraduated` (`RobustAveraging.h`) | the graduated sigma of the scale and translation stages |
-| `GlobalRotationEstimator`, `GlobalScaleEstimator`, `GlobalTranslationEstimator` | the three solves of the merge |
+| `GlobalRotationEstimator` | the rotations of the merge |
 | `DisjointSet::GetLargestComponentRoot` | the largest component, in the merge and in the weak-image filter |
 
 ## 1. The STARs
@@ -79,12 +78,13 @@ The STARs are built once, from the pairs the scene holds when the reconstruction
 
 1. **Two-way check.** An image pair seen from both sides (A's STAR holds B and B's holds A) is dropped when the two views disagree by more than 10 degrees in rotation or 30 degrees in the direction of the baseline.
 2. **Rotations.** One relative rotation per image pair (its edge of larger weight), solved by `GlobalRotationEstimator`, unweighted. The edges more than 5 degrees off the solution are dropped and the rotations solved once more.
-3. **Scales.** One scale per STAR. An image pair two STARs hold from both sides gives the ratio of their scales; the ratios are averaged by `RobustAverageGraduated` around `GlobalScaleEstimator` (sigma from a ratio of 4 down to 1.05) over their largest component. The scales the inlier ratios connect are known; the edges of an outlier ratio are dropped.
-4. **Translations.** Every edge of a STAR of known scale gives the offset of its two centres; the offsets are averaged the same way around `GlobalTranslationEstimator` (sigma from 1 down to 0.1 baselines) over their largest component. The images the inlier offsets connect are placed. Edges under 1 degree of ray angle carry neither scale nor translation evidence.
-5. **Joint refinement.** A deterministic walk first gives a scale to the STARs with placed images and places the images the two solves left out. Then one Ceres problem refines every centre and STAR scale over the edges the rotation stage left (residual `offset - s (C_member - C_centre)`, Huber 1e-2 scaled by the edge weight, 200 iterations, one thread).
-6. **Prune.** Two STARs are tied when they share at least `pruneSharedCameras` (3) posed registered cameras. The STARs outside the largest component of that tie graph rest on too few cameras: their centres, and their members no other STAR holds, are left unregistered.
+3. **Centres and STAR scales.** Every edge the rotation stage left gives the offset of its two centres in its STAR's units: `offset = s (C_member - C_centre)`, `s` the STAR's scale. Edges under 1 degree of ray angle fix no baseline and take no part.
+   - *Gauge.* The centre of the first STAR in the largest component of those edges sits at the origin, its STAR at scale 1 (`PlaceGauge`).
+   - *Walk.* Round after round, a STAR whose centre and a member are placed takes the least-squares scale of its edges; an unplaced image takes its place from its heaviest edge to a placed image in a STAR of known scale; an unplaced centre with two placed members takes the scale and the place its edges fit best (`WalkUnplaced`). The walk ends when a round changes nothing.
+   - *Joint refinement.* One Ceres problem refines every centre and STAR scale over the same edges (Huber 1e-2 scaled by the edge weight, 200 iterations, one thread). The loss is what holds an outlier edge down: no edge is removed for its offset.
+4. **Prune.** Two STARs are tied when they share at least `pruneSharedCameras` (3) posed registered cameras. The STARs outside the largest component of that tie graph rest on too few cameras: their centres, and their members no other STAR holds, are left unregistered.
 
-Wherever a stage keeps one connected part, it keeps the largest one. Every other image stays unregistered with a recorded reason (`StarMergeGraph::Unregistered`); none gets a default pose.
+An image the walk does not reach stays unregistered with a recorded reason (`StarMergeGraph::Unregistered`), as does one without a rotation or without an edge; none gets a default pose.
 
 ## 4. Reconstruction from the merged poses and the tail
 
@@ -133,6 +133,7 @@ The synthetic cases are in `apps/Tests/TestsSFMStarMerge.cpp` (run by `Tests 1`)
 - STARs chosen by the matching and kept for the reconstruction: a second definition of the membership, which a saved matched scene cannot reproduce.
 - The gauge of the solves and the main component of the prune tied to one fixed image: a weakly tied first image would prune everything else.
 - A separate camera projection in the merge for the ray angles: the block's own cameras are used, so every camera model works.
+- Scale averaging and translation averaging before the joint refinement (robust averaging of the STAR scale ratios, then of the centre offsets, each at a sigma narrowing from wide to tight): the same registered images and pose scores on the six captures measured (b68e320e, Truck, 935c0f53, dd20ce7c, 5992d620, 8d2f4877) as the walk alone, for two more solves and their thresholds.
 - The resection inside a STAR (a STAR reconstructed as a block of the hierarchical method): the same final models at 12 times the processor time of the local stage on b68e320e (269 images, dense matches).
 - The bundle adjustments of a STAR over all its observations: 6.5 times the time of the 200 per image, and STARs that agree no better in the merge.
 - Only the pairs of the centre in a STAR: three times faster again, but the scales of a STAR's neighbours then disagree across STARs (2024 of 2311 scale equations inliers on b68e320e against 2376 of 2378).
