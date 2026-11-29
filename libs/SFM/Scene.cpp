@@ -933,17 +933,13 @@ bool Scene::Reconstruct(const String& source, const ReconstructionConfig& config
 	// Filter weakly connected images and resection remaining images into the reconstruction;
 	// images removed for contradicting the model are withheld from resection, while images
 	// removed for weak evidence are retried. The closing full BA re-admits observations
-	// dropped by the tighter final bar. After a star merge the filter also keeps the images two
-	// verified pairs vouch for: a merged pose can be right with two-view support only.
-	WeakImageFilterConfig weakImageCfg;
-	if (cfg.starMergeCfg.enabled)
-		weakImageCfg.maxCorroborationAngle = cfg.starMergeCfg.corroborationAngle;
-	const RemovedImages removed = FilterWeaklyConnectedImages(*this, weakImageCfg);
+	// dropped by the tighter final bar.
+	const RemovedImages removed = FilterWeaklyConnectedImages(*this);
 	const ResectionConfig resectionCfg = PrepareResectionConfig(cfg);
 	Resection resection(*this, resectionCfg);
 	resection.ImagesRemoved(removed);
 	if (resection.RegisterImages())
-		FilterWeaklyConnectedImages(*this, weakImageCfg);
+		FilterWeaklyConnectedImages(*this);
 
 	// Align back to imported prior poses in known-poses mode, else to GPS if available.
 	if (cfg.HasKnownPoses() && !priorPoses.empty()) {

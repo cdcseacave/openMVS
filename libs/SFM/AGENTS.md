@@ -127,7 +127,7 @@ Design: `docs/design/GlobalSolver.md`.
 -> One STAR per image, itself and its best matched neighbours (BuildSceneStars, StarMerge.h)
 -> Local reconstruction of every STAR by the star initializer around its centre, no resection (ReconstructStar)
 -> Merge on the image graph: rotation, scale, translation averaging, joint refinement, prune (StarMergeGraph.h)
--> Scene::ReconstructFromPoses on the merged poses -> shared tail (final BA, weak-image filter with two-view corroboration, resection)
+-> Scene::ReconstructFromPoses on the merged poses -> shared tail (final BA, weak-image filter, resection)
 ```
 - Design and rules: `docs/design/StarMergeSFM.md`. Tests: `apps/Tests/TestsSFMStarMerge.cpp`, run by `Tests 1`.
 

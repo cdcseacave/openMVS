@@ -51,7 +51,6 @@ What the method shares with the others:
 | `Scene::ReconstructFromPoses` | the structure and the bundle adjustments on posed images; `ReconstructKnownPoses` is the import checks followed by it |
 | `StarInitConfig::referenceView` | the reference view given instead of chosen (a STAR's centre) |
 | `StarInitConfig::evidenceMinAngle` 0 | every inlier of a pair counts as star evidence |
-| `WeakImageFilterConfig::maxCorroborationAngle` (`Track.cpp`: `CorroborateImages`) | the two-view corroboration of the weak-image filter |
 | `RobustAverageScales` (`GlobalScaleAveraging.h`), `RobustAverage` (`RobustAveraging.h`) | the robust averaging of the scale and translation stages |
 | `GlobalRotationEstimator`, `GlobalScaleEstimator`, `GlobalTranslationEstimator` | the three solves of the merge |
 | `DisjointSet::GetLargestComponentRoot` | the largest component, in the merge and in the weak-image filter |
@@ -100,8 +99,6 @@ Wherever a stage keeps one connected part, it keeps the largest one. Every other
 
 `MergeStars` gives the merged rotations and centres to the scene's images (intrinsics untouched). A merge that poses fewer than 20% of the images fails the method. `ReconstructFromPoses` then builds the tracks, triangulates them at a permissive bar and runs two bundle adjustments, as for imported poses. The tail of `Scene::Reconstruct` follows as for every method: final bundle adjustment, weak-image filter, resection of the unregistered images, GPS alignment when the images carry it. The frame of the merged poses is the merge's own, so the result is not aligned back to them.
 
-One setting of the tail is the method's (`StarMergeConfig::corroborationAngle`, 5 degrees): the weak-image filter keeps an image that two verified pairs to settled images agree with (`WeakImageFilterConfig::maxCorroborationAngle`). A merged pose can be right while its tracks only have two views, which the filter otherwise reads as no structure. Settled are the images the filter keeps on their own structure. An image kept this way vouches for no other.
-
 ## Parameters
 
 | `CreateStructure` option | Field | Default |
@@ -110,7 +107,7 @@ One setting of the tail is the method's (`StarMergeConfig::corroborationAngle`, 
 | `--star-max-neighbours` | `starMergeCfg.maxNeighbours` | 25 |
 | `--star-merge-prune` | `starMergeCfg.merge.prune` | 1 |
 
-The thresholds of the merge are the fields of `StarMergeGraphConfig` (`starMergeCfg.merge`); `starMergeCfg.corroborationAngle` is the tail's. None of them is on the command line.
+The thresholds of the merge are the fields of `StarMergeGraphConfig` (`starMergeCfg.merge`). None of them is on the command line.
 
 ```bash
 CreateStructure images/ -o scene.sfm --dense-matcher roma2 --match-mode 4 --star-merge 1
@@ -173,13 +170,12 @@ Each measured on reloads of one matched scene per capture; F1 is the pose F1 abo
 - **No floor on a neighbour's evidence** (`StarInitConfig::ratioInliersFilter` 0 instead of its 0.2): a STAR then poses nearly all its members instead of 55 to 80% of them, for the same F1 within 0.002 on eight captures and a quarter to a half more time in the local stage.
 - **40 neighbours per STAR**: equal on three hard captures, but 4e5c6f6d folds (123 wrong images against 40): more neighbours let more look-alike pairs in. 12 neighbours score as 25 on the four hard captures measured.
 - **A STAR that keeps the scene's focal** (no focal refinement in its bundle adjustment) on the two captures that start from the EXIF focal: the same result. The lens fit of the view-graph stage has calibrated the camera before any STAR runs (4e5c6f6d: 1229 to 857 px, 847 after the final adjustment), so the STARs share one calibration either way.
-- **The corroboration following chains** (an image kept by it vouching for the next): the same images kept where they are right (5992d620, bf5c10c9), 6 more wrong ones on 4e5c6f6d.
+- **A two-view corroboration in the final weak-image filter** (an image kept, whatever its structure, when two verified pairs to settled images agree with its pose within 5 degrees): it keeps 5 right images on 5992d620 and 3 on bf5c10c9 that the filter otherwise drops, but also 4 poorly posed ones on 5936fac3 and about 13 wrong ones on 4e5c6f6d (34 wrong against 21 without); following chains of such images adds 6 more wrong ones there.
 - **The gauge of the solves and the main component of the prune tied to one fixed image**: a weakly tied first image would prune everything else.
 - **A separate camera projection in the merge for the ray angles**: the block's own cameras are used, so every camera model works.
 
 ## Open items
 
-- **The two-view corroboration of the tail.** It keeps 5 right images on 5992d620 and 3 on bf5c10c9 that the weak-image filter otherwise drops, 4 poorly posed ones on 5936fac3 (accuracy term 0.96 with it, 0.97 without) and about 13 wrong ones on 4e5c6f6d (34 wrong against 21 without). `StarMergeConfig::corroborationAngle` 0 turns it off.
 - **The prune.** It changed no final result on the twelve captures. On 2678a364 it leaves 46 weakly tied images out of the merge, which the tail then fails to register either way, and the run takes half the processor time.
 - **Look-alike places.** Two frames of different places that share a distinctive structure pass the two-view verification; in one STAR they give a consistent local reconstruction and the merge folds the two places together (4e5c6f6d). The prune does not catch a well tied wrong STAR.
 - **Accuracy on Truck, Playground and 5936fac3**, a little under the hierarchical method's (see Validation): the tracks of `ReconstructFromPoses` are the place to look.

@@ -350,8 +350,7 @@ void RegisterBindings()
 	// SFM::StarMergeConfig — the star-merge solver
 	class_<SFM::StarMergeConfig>("StarMergeConfig")
 		.def_readwrite("enabled", &SFM::StarMergeConfig::enabled)
-		.def_readwrite("max_neighbours", &SFM::StarMergeConfig::maxNeighbours)
-		.def_readwrite("corroboration_angle", &SFM::StarMergeConfig::corroborationAngle);
+		.def_readwrite("max_neighbours", &SFM::StarMergeConfig::maxNeighbours);
 
 	// SFM::ReconstructionConfig — combined pipeline configuration
 	class_<SFM::ReconstructionConfig>("ReconstructionConfig")

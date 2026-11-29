@@ -223,7 +223,6 @@ Every block states its contract with `ASSERT`; a call outside it is a bug in the
 | `StarBlockCenterTest` | `ReconstructStar` starts at the STAR's centre and leaves the source scene unchanged; a centre that cannot carry the star fails the STAR |
 | `StarMergeGraphTest` | the merge on synthetic STARs: outliers, images left out with their reasons, joint refinement from a noisy state, the prune (rotations within 1e-3 deg, centres within 1e-4 of the extent) |
 | `StarMergePipelineTest` | `MergeStars` on given STARs (the main group merged, the planted pan pruned, the merged poses bit-identical between two runs, no usable STAR fails) and `Scene::Reconstruct` with the star merge on: 10/10 registered |
-| `StarCorroborationTest` | the weak-image filter with `WeakImageFilterConfig::maxCorroborationAngle`: without it the low-parallax camera is removed; two verified pairs that agree keep it, one, a contradicting, a thin or an invalid one do not |
 
 **`TestsSFMPipeline.cpp`**
 

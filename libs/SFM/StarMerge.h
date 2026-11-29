@@ -69,9 +69,6 @@ struct SFM_API StarMergeConfig
 {
 	bool enabled{false};        // reconstruct by Scene::ReconstructStarMerge
 	unsigned maxNeighbours{25}; // the most neighbours in the STAR of an image (BuildStarMembership), at least 1
-	// The final weak-image filter keeps an image two verified pairs vouch for within this angle, in degrees
-	// (WeakImageFilterConfig::maxCorroborationAngle; 0 = off): a merged pose can be right with two-view support only
-	float corroborationAngle{5.f};
 	StarMergeGraphConfig merge; // the merge of the local reconstructions
 };
 

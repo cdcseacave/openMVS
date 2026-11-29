@@ -402,7 +402,6 @@ int main(int argc, LPCTSTR* argv)
 				SFM_TEST(StarBlockCenterTest),
 				SFM_TEST(StarMergeGraphTest),
 				SFM_TEST(StarMergePipelineTest),
-				SFM_TEST(StarCorroborationTest),
 				// TestsSFMPipeline.cpp: whole-pipeline checks
 				SFM_TEST(SceneAlignmentTest),
 				SFM_TEST(CubeMapExportTest),

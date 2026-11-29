@@ -277,11 +277,7 @@ and geometric degeneracy (median triangulation angle too small, `minTriangulatio
 The rest form a covisibility graph -- an edge per pair sharing `minCovisibilityCount` (5) inlier tracks
 -- keeping only the largest connected component; a k-core peel then drops images whose independent
 covisibility degree falls under `minCovisDegree` (2), repeating on their neighbours, and the largest
-component is retaken. The thresholds are the fields of `WeakImageFilterConfig`. With its
-`maxCorroborationAngle` set (0 by default; the star merge sets 5 degrees for the final pass, `StarMergeSFM.md`)
-no stage removes an image that two verified pairs of at least 15 weighted inliers join to settled images and
-agree with within that angle (`CorroborateImages`): settled are the images that pass the tier verdicts in the
-largest covisibility component on entry; a corroborated image vouches for no other.
+component is retaken.
 
 ## Flags
 

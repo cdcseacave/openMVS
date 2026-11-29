@@ -2,8 +2,7 @@
  * TestsSFMStarMerge.cpp
  *
  * Tests of the star merge (Scene::ReconstructStarMerge, docs/design/StarMergeSFM.md), in the order the method
- * runs: the STARs, the local reconstruction of a STAR, the merge, the method end to end, and the two-view
- * corroboration of the final weak-image filter. All synthetic.
+ * runs: the STARs, the local reconstruction of a STAR, the merge and the method end to end. All synthetic.
  */
 
 #include "../../libs/SFM.h"
@@ -712,79 +711,6 @@ bool StarMergePipelineTest()
 	PoseErrors(result, truth, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, maxRotation, maxDirection);
 	TEST_CHECK(maxRotation < 1 && maxDirection < 5, "final poses: relative rotations %.3g and baseline directions %.3g degrees off", maxRotation, maxDirection);
 	return scope.Pass("given STARs merged, the pan pruned, bit for bit twice; from the matched pairs 10/10 registered, relative rotations within %.3g degrees", maxRotation);
-}
-/*----------------------------------------------------------------*/
-
-
-// ===============================================================================
-// The two-view corroboration of the weak-image filter (WeakImageFilterConfig::maxCorroborationAngle)
-// ===============================================================================
-
-// A core of four views and a camera 0.1 degrees along the arc from camera 3: its exact two-view tracks with it
-// triangulate under the filter's 1.5 degrees, and its verified pairs reach the core cameras 2 and 3. Without
-// corroboration the camera is removed; two verified pairs that agree with its pose keep it, while a single one,
-// a contradicting, a thin or an invalid one do not.
-bool StarCorroborationTest()
-{
-	TestScope scope("StarCorroborationTest");
-	const auto BuildScene = []() {
-		ArcScene arc(5, 20261026);
-		arc.Place(4, 3 * ArcScene::STEP + REAL(0.1));
-		arc.Tracks({0, 1, 2, 3}, 150);
-		arc.Tracks({3, 4}, 40);
-		arc.Pair(2, 4, 100, {0, 0, 0, true});
-		arc.Pair(3, 4, 100, {0, 0, 0, true});
-		TriangulateTracks(arc.scene, false, 4.f, 0.01f); // keeps the low-parallax inliers the filter judges
-		return arc.scene;
-	};
-	const auto CheckResult = [&scope](const Scene& scene, const RemovedImages& removed, bool kept, const char* label) {
-		for (IIndex id = 0; id < 5; ++id)
-			TEST_CHECK(scene.images[id].IsValid() == (id < 4 || kept), "%s: camera %u valid %d", label, id, (int)scene.images[id].IsValid());
-		TEST_CHECK(scene.status.nCalibratedImages == (kept ? 5u : 4u) && removed.all.size() == (kept ? 0u : 1u) &&
-			(kept || removed.all[0] == 4) && removed.contradicting.empty(), "%s: the account of the removed images", label);
-		return true;
-	};
-	WeakImageFilterConfig filterCfg;
-	filterCfg.minObservationArea = 0.f;
-	{
-		Scene scene = BuildScene();
-		// the fixture poses the problem: the core has four-view support and every track of the camera is a genuine
-		// two-view inlier under the filter's angle
-		TEST_CHECK(scene.tracks.size() == 190, "fixture: %u tracks after triangulation (190 expected)", scene.tracks.size());
-		FOREACH(t, scene.tracks) {
-			const Track& track = scene.tracks[t];
-			TEST_CHECK(track.numInliers == (t < 150 ? 4 : 2) && (t < 150 || R2D(track.ComputeMaxAngleBetweenRays(scene.images)) < filterCfg.minTriangulationAngle),
-				"fixture: track %u does not establish the low-parallax camera", t);
-		}
-		if (!CheckResult(scene, FilterWeaklyConnectedImages(scene, filterCfg), false, "no corroboration"))
-			return false;
-	}
-	filterCfg.maxCorroborationAngle = 5.f;
-	enum class Witness { TWO, ONE, CONTRADICTING, THIN, INVALID };
-	const struct { Witness kind; const char* label; } cases[] = {
-		{Witness::TWO, "two pairs that agree"},
-		{Witness::ONE, "a single pair"},
-		{Witness::CONTRADICTING, "the second pair contradicts the pose"},
-		{Witness::THIN, "the second pair under the inlier floor"},
-		{Witness::INVALID, "the second pair without a valid weight"},
-	};
-	for (const auto& c : cases) {
-		Scene scene = BuildScene();
-		switch (c.kind) {
-		case Witness::TWO: break;
-		case Witness::ONE: scene.pairs.RemoveLast(); break;
-		case Witness::CONTRADICTING: scene.pairs.back().relativePose = ArcScene::Pose(3 * ArcScene::STEP + REAL(20.1)) / scene.images[3]; break;
-		case Witness::THIN: scene.pairs.back().weightedInliers = 14.f; break;
-		case Witness::INVALID: scene.pairs.back().weightConnectivity = 0.f; break;
-		}
-		const bool kept = c.kind == Witness::TWO;
-		if (!CheckResult(scene, FilterWeaklyConnectedImages(scene, filterCfg), kept, c.label))
-			return false;
-		if (kept)
-			FOREACH(t, scene.tracks)
-				TEST_CHECK(scene.tracks[t].numInliers == (t < 150 ? 4 : 2), "the kept camera lost its observation of track %u", t);
-	}
-	return scope.Pass("without corroboration the low-parallax camera is removed; only two valid pairs that agree with its pose keep it");
 }
 /*----------------------------------------------------------------*/
 

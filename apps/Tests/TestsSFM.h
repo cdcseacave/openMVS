@@ -553,9 +553,6 @@ bool StarMergeGraphTest();
 // end to end through Scene::Reconstruct on the STARs of the matched pairs
 bool StarMergePipelineTest();
 
-// The two-view corroboration of the weak-image filter: two verified pairs that agree keep a pose without structure
-bool StarCorroborationTest();
-
 // TestsSFMPipeline.cpp ----------------------------------------
 
 // The alignment of a scene onto external positions: EstimateSimilarityTransform recovers a known similarity (and

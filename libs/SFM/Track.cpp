@@ -753,58 +753,19 @@ static CutJunctionMap MeasureCutJunctions(const Scene& scene, const std::vector<
 	return junctions;
 }
 
-// The images kept on the word of their verified pairs (WeakImageFilterConfig::maxCorroborationAngle), 1 per such
-// image; none at an angle of 0. Settled are the images that pass the tier verdicts and lie in the largest
-// component of the covisibility graph the filter was entered with; an image is kept when at least two verified
-// pairs of minInliers weighted inliers join it to settled images and agree with its pose (within maxAngle). A
-// kept image vouches for no other: a chain of two-view registrations would carry a misplaced group along.
-static std::vector<uint8_t> CorroborateImages(const Scene& scene, const std::vector<uint8_t>& tierDrop,
-	unsigned minCovisibilityCount, uint8_t minInliersPerTrack, float maxAngle, unsigned minInliers)
-{
-	std::vector<uint8_t> corroborated(scene.images.size(), 0);
-	if (maxAngle <= 0.f)
-		return corroborated;
-	// settled on entry: the images the filter keeps on their own structure
-	CLISTDEF0(PairIdxCount) edges;
-	BuildCovisEdges(scene, minCovisibilityCount, minInliersPerTrack, edges);
-	DisjointSet<IIndex> sets(scene.images.size());
-	for (const PairIdxCount& edge : edges)
-		sets.Union(edge.pairIdx.i, edge.pairIdx.j);
-	const IIndex largestRoot = sets.CompressAllPaths().GetLargestComponentRoot();
-	std::vector<uint8_t> settled(scene.images.size());
-	FOREACH(imgIdx, scene.images)
-		settled[imgIdx] = scene.images[imgIdx].IsValid() && !tierDrop[imgIdx] && sets.Find(imgIdx) == largestRoot;
-	// count, per image that is not settled, the pairs to settled images that agree with its pose: two keep it
-	UnsignedArr numWitnesses(scene.images.size());
-	numWitnesses.Memset(0);
-	ForEachLink(scene.pairs, [&settled](IIndex imageID) { return settled[imageID] != 0; },
-		[&](IIndex imageID, IIndex neighborID, const ImagePair& pair) {
-			if (!settled[imageID] && scene.images[imageID].IsValid() && pair.GetNumWeightedInliers() >= minInliers &&
-				MeasurePairAgainstModel(scene, pair, imageID, neighborID).Within(maxAngle))
-				++numWitnesses[imageID];
-		});
-	unsigned numCorroborated = 0;
-	FOREACH(imgIdx, scene.images)
-		if (numWitnesses[imgIdx] >= 2) {
-			corroborated[imgIdx] = 1;
-			++numCorroborated;
-		}
-	DEBUG_EXTRA("Corroboration: %u images vouched for by two verified pairs within %g degrees", numCorroborated, maxAngle);
-	return corroborated;
-}
 
 } // namespace
 
 
 // Prunes weakly connected images using spatial coverage, median triangulation angle,
 // largest connected covisibility component, and absolute k-core peeling.
-RemovedImages SFM::FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilterConfig& config)
+RemovedImages SFM::FilterWeaklyConnectedImages(Scene& scene,
+	unsigned minCovisibilityCount,
+	float minObservationArea,
+	float minTriangulationAngle,
+	unsigned minCovisDegree)
 {
 	TD_TIMER_STARTD();
-	const unsigned minCovisibilityCount = config.minCovisibilityCount;
-	const float minObservationArea = config.minObservationArea;
-	const float minTriangulationAngle = config.minTriangulationAngle;
-	const unsigned minCovisDegree = config.minCovisDegree;
 	RemovedImages removed;
 	IIndexArr& filteredIDs = removed.all;
 	IIndexArr& contradictingIDs = removed.contradicting;
@@ -875,13 +836,10 @@ RemovedImages SFM::FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilt
 	DEBUG_EXTRA("Triangulation angle: mean %.2f° stddev %.2f° range [%.2f°,%.2f°] n %u",
 		R2D(angleStats.GetMean()), R2D(angleStats.GetStdDev()), R2D(angleStats.GetMin()), R2D(angleStats.GetMax()), angleStats.size);
 
-	// the images two verified pairs vouch for (none unless asked for): no stage below removes them
-	const std::vector<uint8_t> corroborated(CorroborateImages(scene, tierDrop, minCovisibilityCount, minInliersPerTrack,
-		config.maxCorroborationAngle, minContradictionInliers));
 	{
 		IIndexArr tierDropIDs;
 		FOREACH(imgIdx, scene.images)
-			if (tierDrop[imgIdx] && !corroborated[imgIdx])
+			if (tierDrop[imgIdx])
 				tierDropIDs.push_back(imgIdx);
 		scene.InvalidateImages(tierDropIDs);
 		for (const IIndex id : tierDropIDs)
@@ -903,8 +861,15 @@ RemovedImages SFM::FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilt
 	for (const PairIdxCount& edge : edgeWeights)
 		ds.Union(edge.pairIdx.i, edge.pairIdx.j);
 	const auto InvalidateImagesIfNotInLargestComponent =
-		[&scene, &filteredIDs, &contradictingIDs, &ds, &corroborated]() {
-		const IIndex largestComponentRoot = ds.CompressAllPaths().GetLargestComponentRoot();
+		[&scene, &filteredIDs, &contradictingIDs, &ds]() {
+		const std::unordered_map<IIndex, unsigned> componentSizes = ds.CompressAllPaths().GetComponentSizes();
+		IIndex largestComponentRoot = NO_ID;
+		unsigned maxSize = 0;
+		for (const auto& [root, size] : componentSizes)
+			if (size > maxSize || (size == maxSize && root < largestComponentRoot)) {
+				maxSize = size;
+				largestComponentRoot = root;
+			}
 		std::vector<IIndex> rootOf(scene.images.size(), NO_ID);
 		FOREACH(imgIdx, scene.images)
 			if (scene.images[imgIdx].IsValid())
@@ -912,7 +877,7 @@ RemovedImages SFM::FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilt
 		const CutJunctionMap cutJunctions = MeasureCutJunctions(scene, rootOf, largestComponentRoot, maxContradictionAngle, minContradictionInliers);
 		IIndexArr dropIDs;
 		FOREACH(imgIdx, scene.images) {
-			if (scene.images[imgIdx].IsValid() && largestComponentRoot != rootOf[imgIdx] && !corroborated[imgIdx]) {
+			if (scene.images[imgIdx].IsValid() && largestComponentRoot != rootOf[imgIdx]) {
 				DEBUG_EXTRA("warning: image %u (`%s`) invalidated for not in largest connected component",
 					imgIdx, Util::getFileName(scene.images[imgIdx].fileName).c_str());
 				dropIDs.push_back(imgIdx);
@@ -925,7 +890,7 @@ RemovedImages SFM::FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilt
 		for (const IIndex id : dropIDs)
 			filteredIDs.push_back(id);
 		DEBUG_EXTRA("Kept %u images in largest connected component (from %u components)",
-			scene.status.nCalibratedImages, (unsigned)ds.GetComponentSizes().size());
+			scene.status.nCalibratedImages, (unsigned)componentSizes.size());
 	};
 	InvalidateImagesIfNotInLargestComponent();
 
@@ -957,7 +922,7 @@ RemovedImages SFM::FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilt
 					++degree[imgIdx];
 	std::vector<IIndex> peelQueue;
 	FOREACH(imgIdx, scene.images)
-		if (alive[imgIdx] && degree[imgIdx] < minCovisDegree && !corroborated[imgIdx])
+		if (alive[imgIdx] && degree[imgIdx] < minCovisDegree)
 			peelQueue.push_back(imgIdx);
 	IIndexArr peeledIDs;
 	while (!peelQueue.empty()) {
@@ -972,7 +937,7 @@ RemovedImages SFM::FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilt
 		for (const IIndex nb : adj[imgIdx])
 			if (alive[nb] && degree[nb] > 0) {
 				--degree[nb];
-				if (degree[nb] < minCovisDegree && !corroborated[nb])
+				if (degree[nb] < minCovisDegree)
 					peelQueue.push_back(nb);
 			}
 	}
