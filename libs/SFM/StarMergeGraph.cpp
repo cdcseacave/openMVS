@@ -7,6 +7,8 @@
 #include "Common.h"
 #include "StarMergeGraph.h"
 #include "GlobalRotationAveraging.h"
+#include "GlobalScaleAveraging.h"
+#include "GlobalTranslationAveraging.h"
 #include "../Math/DisjointSet.h"
 #pragma push_macro("VERBOSE")
 #undef VERBOSE
@@ -29,6 +31,29 @@ using namespace SFM;
 
 namespace {
 
+// the weight of a scale equation grows with the smaller ray angle of its two edges up to this many degrees
+constexpr REAL kScaleAngleSaturation = 20;
+// a translation's error is read against its baseline: the smaller of the claimed and the solved one, but not
+// under this share of the claimed one (a claim far too long reads as gross, not as fine)
+constexpr REAL kBaselineFloorRatio = 0.1;
+
+// Per node, whether it lies in the largest connected component of the graph of the given pairs, ties to the
+// component of the lowest node; no node when there is no pair
+template <typename Pair>
+std::vector<bool> LargestComponent(uint32_t numNodes, const std::vector<Pair>& pairs)
+{
+	std::vector<bool> inComponent(numNodes, false);
+	if (pairs.empty())
+		return inComponent;
+	DisjointSet<uint32_t> sets(numNodes);
+	for (const Pair& pair : pairs)
+		sets.UnionMin(pair.idxA, pair.idxB);
+	const uint32_t root = sets.CompressAllPaths().GetLargestComponentRoot();
+	for (uint32_t i = 0; i < numNodes; ++i)
+		inComponent[i] = sets.Find(i) == root;
+	return inComponent;
+}
+
 // the residual of an edge of the joint refinement: offset - s (C_member - C_centre)
 struct OffsetError
 {
@@ -50,7 +75,9 @@ const char* StarMergeGraph::ToString(Unregistered reason)
 	case Unregistered::NO_EDGE: return "in no edge";
 	case Unregistered::EDGES_DROPPED: return "every edge dropped";
 	case Unregistered::NO_ROTATION: return "no rotation";
-	case Unregistered::NOT_PLACED: return "not placed";
+	case Unregistered::NO_TRANSLATION_EDGE: return "no translation edge";
+	case Unregistered::TRANSLATION_COMPONENT: return "another translation component";
+	case Unregistered::TRANSLATION_OUTLIER: return "translation outlier";
 	case Unregistered::PRUNED: return "pruned";
 	}
 	ASSERT("unknown reason" == NULL);
@@ -62,7 +89,9 @@ StarMergeGraph::StarMergeGraph(const StarMergeGraphConfig& _config, IIndex _numI
 	: config(_config), numImages(_numImages), stars(_stars)
 {
 	ASSERT(config.minRayAngle >= 0 && config.maxRotationError > 0 && config.maxTwoWayRotation > 0 && config.maxTwoWayDirection > 0);
-	ASSERT(config.refineHuber > 0 && config.pruneSharedCameras > 0);
+	ASSERT(config.scaleSigma > 1 && config.scaleSigmaStart >= config.scaleSigma);
+	ASSERT(config.translationSigma > 0 && config.translationSigmaStart >= config.translationSigma);
+	ASSERT(config.robustRounds > 0 && config.refineHuber > 0 && config.pruneSharedCameras > 0);
 	#ifndef _RELEASE
 	// one STAR per centre, by size descending, equal sizes by centre descending
 	FOREACH(s, stars) {
@@ -195,44 +224,169 @@ bool StarMergeGraph::SolveRotations()
 			break;
 	}
 	// an edge to an image outside the solved component is of no use to the stages that follow
-	for (Edge& edge : edges)
+	for (Edge& edge : edges) {
 		if (edge.state == EdgeState::ALIVE && (!rotated[edge.center] || !rotated[edge.member]))
 			edge.state = EdgeState::ROTATION_UNSOLVED;
+		edge.postRotation = edge.state == EdgeState::ALIVE;
+	}
+	return true;
+}
+
+// Scales, one per STAR (the node is its centre image): an image pair two STARs both hold gives the ratio of
+// their scales, the baseline in the one over the same baseline in the other; robustly averaged over the largest
+// component of those equations. The scales the inlier equations connect are known; the edges of an outlier
+// equation are dropped.
+bool StarMergeGraph::SolveScales()
+{
+	// 1. one equation per image pair seen from both sides: scale(centre's STAR) / scale(member's STAR) =
+	// the baseline in the centre's STAR over the baseline in the member's; weighted by the weaker edge and,
+	// up to kScaleAngleSaturation, by the smaller ray angle
+	std::vector<ScalePair> pairs;
+	std::vector<PairIdx> pairEdges; // the two edges of every equation
+	FOREACH(i, edges) {
+		const Edge& edge = edges[i];
+		if (edge.state != EdgeState::ALIVE || edge.reverse == NO_ID || edge.reverse < i)
+			continue;
+		const Edge& reverse = edges[edge.reverse];
+		if (reverse.state != EdgeState::ALIVE || edge.rayAngle < config.minRayAngle || reverse.rayAngle < config.minRayAngle)
+			continue;
+		const REAL weight = MINF(edge.weight, reverse.weight) * MINF3(kScaleAngleSaturation, edge.rayAngle, reverse.rayAngle) / kScaleAngleSaturation;
+		if (weight <= 0)
+			continue;
+		// the estimators weigh a row by its weight, so the least squares by its square
+		pairs.emplace_back(edge.member, edge.center, norm(edge.relPose.C) / norm(reverse.relPose.C), (float)SQRT(weight));
+		pairEdges.emplace_back((uint32_t)i, edge.reverse);
+	}
+	// 2. the equations of the largest component: a scale is only known relative to the others of its component
+	const std::vector<bool> inComponent(LargestComponent(numImages, pairs));
+	std::vector<ScalePair> equations;
+	std::vector<PairIdx> equationEdges;
+	FOREACH(k, pairs)
+		if (inComponent[pairs[k].idxA]) {
+			equations.push_back(pairs[k]);
+			equationEdges.push_back(pairEdges[k]);
+		}
+	if (equations.empty())
+		return true; // no STAR shares an image pair with another: the walk of the joint stage scales them
+	// 3. robust averaging of the log scales, the residual of an equation the log of the ratio it misses by
+	const REAL sigma = LOGN(config.scaleSigma);
+	GlobalScaleEstimator estimator;
+	std::vector<REAL> scales, residuals;
+	if (!RobustAverageGraduated(equations, LOGN(config.scaleSigmaStart), sigma, config.robustRounds,
+		[&](const std::vector<ScalePair>& active, std::vector<REAL>& s) { return estimator.EstimateScales(active, numImages, s); },
+		[&](size_t i, const std::vector<REAL>& s) {
+			const ScalePair& p = equations[i];
+			return LOGN(p.scaleRatio) - (LOGN(s[p.idxB]) - LOGN(s[p.idxA]));
+		},
+		scales, residuals))
+	{
+		VERBOSE("error: star merge: scale averaging over %u equations failed", (unsigned)equations.size());
+		return false;
+	}
+	// 4. the outlier equations drop their two edges; the scales the inlier ones connect are known
+	const REAL maxResidual = GemanMcClureInlierError(sigma);
+	std::vector<ScalePair> inliers;
+	FOREACH(k, equations) {
+		if (residuals[k] <= maxResidual) {
+			inliers.push_back(equations[k]);
+			continue;
+		}
+		// the two STARs disagree on the length of this baseline: neither edge places a centre
+		for (const uint32_t i : {equationEdges[k].i, equationEdges[k].j})
+			if (edges[i].state == EdgeState::ALIVE)
+				edges[i].state = EdgeState::SCALE_OUTLIER;
+	}
+	const std::vector<bool> known(LargestComponent(numImages, inliers));
+	FOREACH(i, known)
+		if (known[i])
+			starScales[i] = scales[i];
+	DEBUG_EXTRA("Star merge: %u STAR scales from %u equations (%u inliers)",
+		(unsigned)std::count(known.begin(), known.end(), true), (unsigned)equations.size(), (unsigned)inliers.size());
+	return true;
+}
+
+// Translations (the node value is a camera centre): every alive edge of a STAR of known scale, with enough ray
+// angle, gives the offset of its two centres in merged units; robustly averaged over the largest component of
+// those offsets. The images the inlier offsets connect are placed.
+bool StarMergeGraph::SolveTranslations()
+{
+	// 1. one offset per usable edge: C_member - C_centre, the edge's baseline turned to the merged frame and
+	// divided by its STAR's scale
+	std::vector<TranslationPair> pairs;
+	std::vector<uint32_t> pairEdges;
+	FOREACH(i, edges) {
+		Edge& edge = edges[i];
+		if (edge.state != EdgeState::ALIVE)
+			continue;
+		if (edge.rayAngle < config.minRayAngle)
+			edge.state = EdgeState::LOW_RAY_ANGLE;
+		else if (starScales[edge.center] <= 0)
+			edge.state = EdgeState::SCALE_UNKNOWN;
+		else {
+			pairs.emplace_back(edge.center, edge.member, Offset(edge) / starScales[edge.center], (float)SQRT(edge.weight));
+			pairEdges.push_back((uint32_t)i);
+		}
+	}
+	// 2. the offsets of the largest component
+	const std::vector<bool> inComponent(LargestComponent(numImages, pairs));
+	std::vector<bool> inPair(numImages, false);
+	std::vector<TranslationPair> offsets;
+	std::vector<uint32_t> offsetEdges;
+	FOREACH(k, pairs) {
+		inPair[pairs[k].idxA] = inPair[pairs[k].idxB] = true;
+		if (inComponent[pairs[k].idxA]) {
+			offsets.push_back(pairs[k]);
+			offsetEdges.push_back(pairEdges[k]);
+		} else
+			edges[pairEdges[k]].state = EdgeState::OTHER_COMPONENT;
+	}
+	if (!offsets.empty()) {
+		// 3. robust averaging of the centres, the residual of an offset its error over its baseline
+		GlobalTranslationEstimator estimator;
+		std::vector<Point3> translations;
+		std::vector<REAL> residuals;
+		if (!RobustAverageGraduated(offsets, config.translationSigmaStart, config.translationSigma, config.robustRounds,
+			[&](const std::vector<TranslationPair>& active, std::vector<Point3>& t) { return estimator.EstimateTranslations(active, numImages, t); },
+			[&](size_t i, const std::vector<Point3>& t) {
+				const TranslationPair& p = offsets[i];
+				const Point3 solved(t[p.idxB] - t[p.idxA]);
+				const REAL claimed = norm(p.relativeTranslation);
+				return norm(solved - p.relativeTranslation) / MAXF(MINF(claimed, norm(solved)), kBaselineFloorRatio * claimed);
+			},
+			translations, residuals))
+		{
+			VERBOSE("error: star merge: translation averaging over %u edges failed", (unsigned)offsets.size());
+			return false;
+		}
+		// 4. the images the inlier offsets connect are placed
+		const REAL maxResidual = GemanMcClureInlierError(config.translationSigma);
+		std::vector<TranslationPair> inliers;
+		FOREACH(k, offsets) {
+			const bool inlier = residuals[k] <= maxResidual;
+			edges[offsetEdges[k]].state = inlier ? EdgeState::USED : EdgeState::TRANSLATION_OUTLIER;
+			if (inlier)
+				inliers.push_back(offsets[k]);
+		}
+		const std::vector<bool> placed(LargestComponent(numImages, inliers));
+		FOREACH(i, placed)
+			if (placed[i]) {
+				registered[i] = true;
+				centres[i] = translations[i];
+			}
+		DEBUG_EXTRA("Star merge: %u centres from %u edges (%u inliers)",
+			(unsigned)std::count(placed.begin(), placed.end(), true), (unsigned)offsets.size(), (unsigned)inliers.size());
+	}
+	// why the others are not: the first reason that applies
+	FOREACH(i, registered)
+		if (!registered[i] && reasons[i] == Unregistered::NO)
+			reasons[i] = inComponent[i] ? Unregistered::TRANSLATION_OUTLIER :
+				inPair[i] ? Unregistered::TRANSLATION_COMPONENT : Unregistered::NO_TRANSLATION_EDGE;
 	return true;
 }
 /*----------------------------------------------------------------*/
 
-// The gauge of the centres and of the STAR scales: the centre of the first STAR (they come by size) in the
-// largest component of the edges of the joint stage, at the origin, its STAR at a scale of 1. The walk of the
-// joint stage places the other images from it.
-bool StarMergeGraph::PlaceGauge()
-{
-	DisjointSet<IIndex> sets(numImages);
-	bool hasEdge = false;
-	for (const Edge& edge : edges)
-		if (IsRefineEdge(edge)) {
-			sets.UnionMin(edge.center, edge.member);
-			hasEdge = true;
-		}
-	if (!hasEdge) {
-		VERBOSE("error: star merge: no edge of the solved rotations has the ray angle to fix a baseline");
-		return false;
-	}
-	const IIndex root = sets.CompressAllPaths().GetLargestComponentRoot();
-	for (const Edge& edge : edges) // in the order of the STARs
-		if (IsRefineEdge(edge) && sets.Find(edge.center) == root) {
-			registered[edge.center] = true;
-			centres[edge.center] = Point3::ZERO;
-			starScales[edge.center] = 1;
-			return true;
-		}
-	ASSERT("the largest component holds an edge" == NULL);
-	return false;
-}
-/*----------------------------------------------------------------*/
-
-// The walk over the edges of the joint stage, round after round until one changes nothing; every round reads the
-// state the one before left, so the placed images grow outwards from the ones placed on entry (the gauge):
+// The walk over the edges of the joint refinement, round after round until one changes nothing; every round
+// reads the state the one before left:
 //  (a) a STAR of unknown scale with its centre and members placed takes the least-squares scale of its edges;
 //  (b) an unplaced image takes its place from its heaviest edge to a placed image, in a STAR of known scale;
 //  (c) an unplaced centre of unknown scale with at least two placed members takes the scale and the place
@@ -319,8 +473,8 @@ void StarMergeGraph::WalkUnplaced(const std::vector<uint32_t>& refineEdges)
 
 void StarMergeGraph::RefineJoint()
 {
-	// 1. the edges the rotation stage left with the ray angle to fix a baseline, and a first place and scale
-	// for every image and STAR they reach from the ones placed on entry
+	// 1. the edges the rotation stage left (the scale and translation outliers are judged again, by the loss)
+	// and a place or a scale for what the two solves left out
 	std::vector<uint32_t> refineEdges;
 	FOREACH(i, edges)
 		if (IsRefineEdge(edges[i]))
@@ -370,16 +524,14 @@ void StarMergeGraph::RefineJoint()
 	ceres::Solver::Summary summary;
 	ceres::Solve(options, &problem, &summary);
 	if (!summary.IsSolutionUsable()) {
-		DEBUG("Star merge: joint refinement not usable (%s), the centres of the walk are kept", summary.message.c_str());
+		DEBUG("Star merge: joint refinement not usable (%s), the averaged solution is kept", summary.message.c_str());
 		return;
 	}
 	centres.swap(refined);
 	FOREACH(c, scales)
 		if (hasResidual[c])
 			starScales[c] = scales[c];
-	DEBUG_EXTRA("Star merge: %u centres and %u STAR scales refined over %u edges, cost %g -> %g",
-		(unsigned)std::count(registered.begin(), registered.end(), true), (unsigned)std::count(hasResidual.begin(), hasResidual.end(), true),
-		numResiduals, summary.initial_cost, summary.final_cost);
+	DEBUG_EXTRA("Star merge: joint refinement over %u edges, cost %g -> %g", numResiduals, summary.initial_cost, summary.final_cost);
 }
 /*----------------------------------------------------------------*/
 
@@ -475,18 +627,15 @@ bool StarMergeGraph::Solve()
 	FOREACH(i, reasons)
 		if (!rotated[i] && reasons[i] == Unregistered::NO)
 			reasons[i] = Unregistered::NO_ROTATION;
-
-	// the centres and the STAR scales: walked out from the gauge, then refined jointly. An image without a
-	// rotation is never placed: its edges are dropped
-	if (!PlaceGauge())
+	if (!SolveScales() || !SolveTranslations())
 		return false;
+
+	// the joint refinement places an image a solve left out, never one without a rotation: its edges are dropped
 	RefineJoint();
 	FOREACH(i, registered) {
 		ASSERT(!registered[i] || rotated[i]);
 		if (registered[i])
 			reasons[i] = Unregistered::NO;
-		else if (reasons[i] == Unregistered::NO)
-			reasons[i] = Unregistered::NOT_PLACED;
 	}
 	if (config.prune)
 		Prune();

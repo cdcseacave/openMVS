@@ -11,7 +11,7 @@
 // I N C L U D E S /////////////////////////////////////////////////
 
 #include "Pose.h"
-#include "Camera.h"
+#include "RobustAveraging.h"
 
 
 // D E F I N E S ///////////////////////////////////////////////////
@@ -30,21 +30,26 @@ namespace SFM {
  * STAR's frame and a weight (the member's support over that of the best supported member). The stages:
  *  - rotations: one relative rotation per image pair (its edge of larger weight) by GlobalRotationEstimator;
  *    the edges off the solution are dropped and the rotations solved once more;
- *  - centres and STAR scales: a walk over the edges the rotation stage left gives every image a first place and
- *    every STAR a first scale, outwards from a gauge STAR; one Ceres problem then refines them jointly, each
- *    edge the offset of its two centres at its STAR's scale, under a robust loss;
+ *  - scales: one per STAR, from the image pairs two STARs hold from both sides (GlobalScaleEstimator);
+ *  - translations: the camera centres, from the edges and the scales (GlobalTranslationEstimator);
+ *    both by RobustAverageGraduated, each keeping the largest component its inliers connect;
+ *  - joint refinement of the centres and the STAR scales over the edges the rotation stage left (one Ceres
+ *    problem), after a walk that places what the two solves above left out;
  *  - prune: the cameras of the STARs weakly tied to the rest are left to the resection.
  * An image the merge does not register keeps the reason; none is given a default pose.
  */
 struct SFM_API StarMergeGraphConfig
 {
-	REAL minRayAngle{1};             // degrees; an edge under it fixes no baseline: it places no centre and no scale
+	REAL minRayAngle{1};             // degrees; an edge under it carries no scale or translation evidence
 	REAL maxRotationError{5};        // degrees; an edge farther from the averaged rotations is dropped
 	// both directions of an image pair (A's STAR holds B and B's holds A) must agree within these, in degrees
 	REAL maxTwoWayRotation{10};
 	REAL maxTwoWayDirection{30};
+	unsigned robustRounds{kRobustRounds}; // rounds of the scale and translation averaging at their target sigma
+	REAL scaleSigmaStart{4}, scaleSigma{1.05};            // graduated sigma of the scale averaging, as ratios (> 1)
+	REAL translationSigmaStart{1}, translationSigma{0.1}; // and of the translation averaging, in edge baselines
 	unsigned refineIterations{200};  // joint refinement
-	REAL refineHuber{1e-2};          // its robust loss, on the offsets in STAR units (a STAR's baselines are of the order of 1)
+	REAL refineHuber{1e-2};
 	bool prune{true};                // unregister the cameras of the STARs weakly tied to the rest
 	unsigned pruneSharedCameras{3};  // two STARs sharing this many posed registered cameras are tied
 };
@@ -70,14 +75,20 @@ public:
 		IIndex Center() const { return members.front().image; }
 	};
 
-	// why an edge left the merge (the first reason that applied)
+	// why an edge left the merge (the first reason that applied); USED once the translations hold it as an inlier
 	enum class EdgeState : uint8_t {
 		ALIVE,
 		ZERO_SUPPORT,
 		ZERO_BASELINE,
 		TWO_WAY_INCONSISTENT,
 		ROTATION_INCONSISTENT,
-		ROTATION_UNSOLVED
+		ROTATION_UNSOLVED,
+		SCALE_OUTLIER,
+		LOW_RAY_ANGLE,
+		SCALE_UNKNOWN,
+		OTHER_COMPONENT,
+		TRANSLATION_OUTLIER,
+		USED
 	};
 	struct Edge
 	{
@@ -87,6 +98,7 @@ public:
 		Pose3D relPose;         // member / centre, in the STAR's frame and scale
 		uint32_t reverse{NO_ID}; // the edge member -> centre of the member's own STAR, if any
 		EdgeState state{EdgeState::ALIVE};
+		bool postRotation{false}; // alive after the rotation stage: the joint refinement's edges
 	};
 
 	// why the merge does not register an image
@@ -95,7 +107,9 @@ public:
 		NO_EDGE,
 		EDGES_DROPPED,
 		NO_ROTATION,
-		NOT_PLACED, // no edge with the ray angle to fix a baseline reaches it from the gauge
+		NO_TRANSLATION_EDGE,
+		TRANSLATION_COMPONENT,
+		TRANSLATION_OUTLIER,
 		PRUNED
 	};
 	static const char* ToString(Unregistered reason);
@@ -107,8 +121,8 @@ public:
 	bool Solve();
 
 	// The joint stage on the current state (registered, centres, starScales): a deterministic walk gives a scale
-	// to the STARs whose centre and members are placed and a place to the images their edges reach, then one
-	// Ceres problem refines every centre and STAR scale
+	// to the STARs whose centre and members are placed and places the images the solves left out, then one Ceres
+	// problem refines every centre and STAR scale
 	void RefineJoint();
 
 	Pose3D GetPose(IIndex image) const { ASSERT(registered[image]); return Pose3D(rotations[image], CMatrix(centres[image])); }
@@ -128,12 +142,12 @@ private:
 	void BuildEdges();
 	void DropTwoWayInconsistentEdges();
 	bool SolveRotations();
-	bool PlaceGauge();
+	bool SolveScales();
+	bool SolveTranslations();
 	void WalkUnplaced(const std::vector<uint32_t>& refineEdges);
 	void Prune();
 
-	// an edge of the joint stage: the rotation stage left it, and its ray angle fixes a baseline
-	bool IsRefineEdge(const Edge& edge) const { return edge.state == EdgeState::ALIVE && edge.rayAngle >= config.minRayAngle; }
+	bool IsRefineEdge(const Edge& edge) const { return edge.postRotation && edge.rayAngle >= config.minRayAngle; }
 	// what an edge observes of the centres: s (C_member - C_centre), s its STAR's scale
 	Point3 Offset(const Edge& edge) const { return rotations[edge.member].t() * (edge.relPose.R * edge.relPose.C); }
 

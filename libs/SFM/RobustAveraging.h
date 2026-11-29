@@ -33,8 +33,11 @@ constexpr unsigned kRobustRounds = 10;
 // (it is weighed again from the next solution). Stops after maxRounds or when no weight moved by more
 // than 1e-3 of its initial value. Returns false when the first solve fails; a later failure keeps the
 // previous solution. residuals[i] = |residual(i, solution)| against the returned solution.
-template <typename Pair, typename Solution, typename SolveFn, typename ResidualFn, typename FactorFn>
-bool RobustAverageWith(const std::vector<Pair>& pairs, unsigned maxRounds, SolveFn solve, ResidualFn residual, FactorFn factor, Solution& solution, std::vector<REAL>& residuals)
+// The optional endRound() is called after every round but the last: false keeps the rounds going whatever
+// the weights did (a factor that still changes from round to round, RobustAverageGraduated).
+template <typename Pair, typename Solution, typename SolveFn, typename ResidualFn, typename FactorFn, typename EndRoundFn = bool(*)()>
+bool RobustAverageWith(const std::vector<Pair>& pairs, unsigned maxRounds, SolveFn solve, ResidualFn residual, FactorFn factor, Solution& solution, std::vector<REAL>& residuals,
+	EndRoundFn endRound = []() { return true; })
 {
 	if (pairs.empty())
 		return false;
@@ -62,10 +65,23 @@ bool RobustAverageWith(const std::vector<Pair>& pairs, unsigned maxRounds, Solve
 			maxChange = MAXF(maxChange, REAL(ABS(w - weighted[i].weight)) / pairs[i].weight);
 			weighted[i].weight = (w < 1e-3f * pairs[i].weight ? 0.f : w);
 		}
-		if (round + 1 >= maxRounds || maxChange < REAL(1e-3))
+		if (round + 1 >= maxRounds || (endRound() && maxChange < REAL(1e-3)))
 			break;
 	}
 	return true;
+}
+
+// The Geman-McClure factor (sigma^2 / (sigma^2 + r^2))^2: a pair at an error of sigma keeps a quarter of its weight
+inline float GemanMcClureFactor(REAL sigma, REAL r)
+{
+	const REAL sigma2 = sigma * sigma;
+	return (float)SQUARE(sigma2 / (sigma2 + r * r));
+}
+// The error at which the Geman-McClure factor falls to the 1e-3 under which RobustAverageWith sits a pair out:
+// what a robust averaging at sigma leaves as its inliers
+inline REAL GemanMcClureInlierError(REAL sigma)
+{
+	return sigma * SQRT(REAL(1) / SQRT(REAL(1e-3)) - REAL(1));
 }
 
 // RobustAverageWith with the Geman-McClure factor (sigma^2 / (sigma^2 + r^2))^2, residual(i, solution)
@@ -73,9 +89,25 @@ bool RobustAverageWith(const std::vector<Pair>& pairs, unsigned maxRounds, Solve
 template <typename Pair, typename Solution, typename SolveFn, typename ResidualFn>
 bool RobustAverage(const std::vector<Pair>& pairs, REAL sigma, unsigned maxRounds, SolveFn solve, ResidualFn residual, Solution& solution, std::vector<REAL>& residuals)
 {
-	const REAL sigma2 = sigma * sigma;
 	return RobustAverageWith(pairs, maxRounds, solve, residual,
-		[sigma2](REAL r) { return (float)SQUARE(sigma2 / (sigma2 + r * r)); }, solution, residuals);
+		[sigma](REAL r) { return GemanMcClureFactor(sigma, r); }, solution, residuals);
+}
+
+// RobustAverage with a graduated sigma: the first round weighs at sigmaStart, every next one at half the
+// previous sigma down to sigma, and the rounds stop on convergence only once there; maxRoundsAtSigma
+// caps the rounds at sigma, after the halvings. A wide sigma first keeps every pair in the solve, so a
+// start that is off (the unweighted first solution, pulled by the outliers) does not throw out the inliers
+// with them; the narrowing sigma then lets go of the pairs that stay far from the improving solution.
+// E.g. sigmaStart 1, sigma 0.1: rounds at 1, 0.5, 0.25, 0.125, then at 0.1 until the weights settle.
+template <typename Pair, typename Solution, typename SolveFn, typename ResidualFn>
+bool RobustAverageGraduated(const std::vector<Pair>& pairs, REAL sigmaStart, REAL sigma, unsigned maxRoundsAtSigma, SolveFn solve, ResidualFn residual, Solution& solution, std::vector<REAL>& residuals)
+{
+	ASSERT(sigma > 0 && sigmaStart >= sigma && maxRoundsAtSigma > 0);
+	const unsigned numHalvings = (unsigned)CEIL2INT(LOGN(sigmaStart / sigma) / LOGN(REAL(2)));
+	REAL current = sigmaStart;
+	return RobustAverageWith(pairs, numHalvings + maxRoundsAtSigma, solve, residual,
+		[&current](REAL r) { return GemanMcClureFactor(current, r); }, solution, residuals,
+		[&current, sigma]() { const bool atSigma = current <= sigma; current = MAXF(sigma, current / 2); return atSigma; });
 }
 
 // Deterministic gauge-node selector for pairwise graphs whose pairs carry {idxA, idxB, weight}.
