@@ -53,6 +53,9 @@
 #include "SFM/SimilarityTransform.h"
 #include "SFM/GlobalAlignment.h"
 
+// Star merge
+#include "SFM/StarMerge.h"
+
 // Interface to external formats/tools
 #include "SFM/InterfaceMVS.h"
 #include "SFM/PoseIO.h"

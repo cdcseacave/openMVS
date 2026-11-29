@@ -532,6 +532,34 @@ bool MergeRoundtripTest();
 
 bool HierarchicalCameraAlignmentTest();
 
+// TestsSFMStarMerge.cpp ---------------------------------------
+
+// The STARs of the star merge: the membership rule on scored pairs (a chain, a tie at the neighbour cap, the connectivity
+// repair, several components), the pairs inside the STARs and the scores of a scene's pairs
+bool StarMembershipTest();
+
+// The closing round of the matching (MatchConfig::starNeighbours): a ring of pairs closed by the pairs inside its STARs
+// holds what one pass over all of them stores
+bool StarClosureMatchTest();
+
+// The local reconstruction of a STAR admits its neighbours by their inliers, where the evidence by ray angle refuses a
+// short-baseline spoke
+bool StarBlockAdmissionTest();
+
+// The local reconstruction of a STAR starts at its centre and fails when the centre cannot carry it
+bool StarBlockCenterTest();
+
+// The merge on synthetic STARs of known poses: outliers, images left out with their reasons, the joint refinement
+// from a noisy state, the prune
+bool StarMergeGraphTest();
+
+// MergeStars on given STARs (the main group merged, the weakly tied pan pruned, bit for bit twice) and the method
+// end to end through Scene::Reconstruct on the STARs of the matched pairs
+bool StarMergePipelineTest();
+
+// The two-view corroboration of the weak-image filter: two verified pairs that agree keep a pose without structure
+bool StarCorroborationTest();
+
 // TestsSFMPipeline.cpp ----------------------------------------
 
 // The alignment of a scene onto external positions: EstimateSimilarityTransform recovers a known similarity (and

@@ -57,6 +57,40 @@ void SFM::SetBAPairConstraints(BAConfig& baCfg, float relativeRotationSigma)
 	baCfg.relativeTranslationSigma = ReconstructionConfig::relativeTranslationSigmaFactor * relativeRotationSigma;
 }
 
+StarInitConfig ReconstructionConfig::MakeStarInitConfig() const
+{
+	StarInitConfig cfg = initCfg;
+	cfg.baConfig = baConfig;
+	cfg.evidenceMinAngle = minAngleThreshold;
+	cfg.pairsWeighting = matchCfg.weightingCfg;
+	return cfg;
+}
+
+ResectionConfig ReconstructionConfig::MakeResectionConfig() const
+{
+	ResectionConfig cfg = resectionCfg;
+	cfg.pairsWeighting = matchCfg.weightingCfg;
+	BAConfig baCfg = baConfig;
+	SetBAIntrinsicFlags(baCfg, baIntrinsicFlags);
+	cfg.DeriveBAConfigs(baCfg);
+	return cfg;
+}
+
+const char* SFM::ReconstructSubScene(Scene& scene, const ReconstructionConfig& config,
+	const StarInitConfig& initCfg, const ResectionConfig& resectionCfg)
+{
+	BuildTracks(scene, config.minPairWeight, config.trackConflictCfg);
+	if (scene.tracks.empty())
+		return "no tracks";
+	if (!StarInitializer::Initialize(scene, initCfg))
+		return "star initialization failed";
+	// Incrementally resect images into the reconstruction
+	Resection resection(scene, resectionCfg);
+	resection.RegisterImages();
+	FilterTracks(scene, config.maxReprojError, config.minAngleThreshold, config.multDepthNear, config.multDepthFar);
+	return NULL;
+}
+
 void SFM::AdjustMergedScene(Scene& scene, const ReconstructionConfig& cfg)
 {
 	TD_TIMER_STARTD();
@@ -710,14 +744,12 @@ void ExportMatchingCSVs(const Scene& scene, const ReconstructionConfig& config)
 		VERBOSE("warning: failed to export image pairs to CSV file '%s'", config.exportPairsCSV.c_str());
 }
 
-ResectionConfig PrepareResectionConfig(const ReconstructionConfig& config)
+// The posed images a reconstruction from poses needs to start (ReconstructFromPoses): a sanity share of the
+// images, at least two
+unsigned MinPosedImages(size_t numImages)
 {
-	ResectionConfig resectionCfg = config.resectionCfg;
-	resectionCfg.pairsWeighting = config.matchCfg.weightingCfg;
-	BAConfig resectionBaCfg = config.baConfig;
-	SetBAIntrinsicFlags(resectionBaCfg, config.baIntrinsicFlags);
-	resectionCfg.DeriveBAConfigs(resectionBaCfg);
-	return resectionCfg;
+	constexpr float minPosedImagesRatio = 0.2f;
+	return MAXF(2u, (unsigned)CEIL2INT(minPosedImagesRatio * numImages));
 }
 
 // Weigh the pairs of a matched scene and export its pairs CSV: a saved scene's pair weights reflect
@@ -800,6 +832,9 @@ bool Scene::Reconstruct(const String& source, const ReconstructionConfig& config
 		cfg.initCfg.refineFocalLength = false;
 		VERBOSE("Focal length forced at %g px: kept by the star initializer, refined by bundle adjustment", cfg.importCfg.focalLength);
 	}
+	// the star merge has the matching close its STARs: the pairs inside them that the candidate rounds did not propose
+	if (cfg.starMergeCfg.enabled && !cfg.HasKnownPoses())
+		cfg.matchCfg.starNeighbours = cfg.starMergeCfg.maxNeighbours;
 
 	if (!source.empty()) {
 		// Start a new reconstruction from the source list or folder of images
@@ -894,9 +929,10 @@ bool Scene::Reconstruct(const String& source, const ReconstructionConfig& config
 	}
 	#endif
 
-	// Run reconstruction method; the hierarchical one takes a copy of the seed views, since its
-	// blocks take the scene's data over
+	// Run reconstruction method: known poses take their own, then the star merge, the global solver and
+	// the hierarchical one, which takes a copy of the seed views, since its blocks take the scene's data over
 	if (cfg.HasKnownPoses() ? !ReconstructKnownPoses(cfg)
+	    : cfg.starMergeCfg.enabled ? !ReconstructStarMerge(cfg)
 	    : cfg.useGlobalSolver ? !ReconstructGlobal(cfg)
 	                             : !ReconstructHierarchical(cfg, IIndexArr(seedViews)))
 		return false;
@@ -915,13 +951,16 @@ bool Scene::Reconstruct(const String& source, const ReconstructionConfig& config
 	// Filter weakly connected images and resection remaining images into the reconstruction;
 	// images removed for contradicting the model are withheld from resection, while images
 	// removed for weak evidence are retried. The closing full BA re-admits observations
-	// dropped by the tighter final bar.
-	const RemovedImages removed = FilterWeaklyConnectedImages(*this);
-	const ResectionConfig resectionCfg = PrepareResectionConfig(cfg);
-	Resection resection(*this, resectionCfg);
+	// dropped by the tighter final bar. After a star merge the filter also keeps the images two
+	// verified pairs vouch for: a merged pose can be right with two-view support only.
+	WeakImageFilterConfig weakImageCfg;
+	if (cfg.starMergeCfg.enabled)
+		weakImageCfg.maxCorroborationAngle = cfg.starMergeCfg.corroborationAngle;
+	const RemovedImages removed = FilterWeaklyConnectedImages(*this, weakImageCfg);
+	Resection resection(*this, cfg.MakeResectionConfig());
 	resection.ImagesRemoved(removed);
 	if (resection.RegisterImages())
-		FilterWeaklyConnectedImages(*this);
+		FilterWeaklyConnectedImages(*this, weakImageCfg);
 
 	// Align back to imported prior poses in known-poses mode, else to GPS if available.
 	if (cfg.HasKnownPoses() && !priorPoses.empty()) {
@@ -971,31 +1010,16 @@ bool Scene::ReconstructHierarchical(const ReconstructionConfig& config, const II
 	std::vector<Scene>& subScenes = sceneBlocks.blocks;
 	const std::vector<IIndexArr>& localToGlobals = sceneBlocks.localToGlobal;
 
-	const ResectionConfig resectionCfg = PrepareResectionConfig(config);
+	const ResectionConfig resectionCfg = config.MakeResectionConfig();
 
 	// 2. Reconstruct each sub-scene in parallel
 	threadPool.detach_loop(IIndex(0), (IIndex)subScenes.size(), [&](IIndex i) {
 		Scene& subScene = subScenes[i];
 		DEBUG("Reconstructing sub-scene %u with %u images...", i, subScene.images.size());
-
-		// Build tracks
-		BuildTracks(subScene, config.minPairWeight, config.trackConflictCfg);
-
-		// Initialize with star initializer
-		StarInitConfig initCfg = config.initCfg;
-		initCfg.baConfig = config.baConfig;
+		StarInitConfig initCfg = config.MakeStarInitConfig();
 		initCfg.seedViews = SubSceneSeedViews(seeds, localToGlobals, i);
-		initCfg.evidenceMinAngle = config.minAngleThreshold;
-		initCfg.pairsWeighting = config.matchCfg.weightingCfg;
-		if (!StarInitializer::Initialize(subScene, initCfg)) {
-			VERBOSE("error: star initialization failed for sub-scene %u (skipping)", i);
-			return;
-		}
-
-		// Incrementally resect images into the reconstruction
-		Resection resection(subScene, resectionCfg);
-		resection.RegisterImages();
-		FilterTracks(subScene, config.maxReprojError, config.minAngleThreshold, config.multDepthNear, config.multDepthFar);
+		if (const char* failure = ReconstructSubScene(subScene, config, initCfg, resectionCfg))
+			VERBOSE("error: sub-scene %u: %s (skipping)", i, failure);
 	});
 	threadPool.wait();
 
@@ -1085,15 +1109,12 @@ bool Scene::ReconstructKnownPoses(const ReconstructionConfig& config)
 		return true;
 	}
 
-	TD_TIMER_STARTD();
-
 	// 1. Validate the pose import actually covered the dataset: a file-name mismatch in the
 	// user's poses file would otherwise silently degrade into a from-scratch reconstruction
 	// of the few matched images, so fail loudly instead of falling back to standard SfM.
 	// This is a sanity gate against such a mismatch (which poses ~0 images), not a coverage
 	// requirement: partially covered captures are legitimate (the pose-guided pair selection
 	// adds visual pairs for the unposed images and the reconstruction tail resects them)
-	constexpr float minPosedImagesRatio = 0.2f; // sanity fraction of images that must be posed
 	constexpr IIndex maxUnposedNamesLogged = 10; // cap the unmatched list, then summarize
 	IIndexArr unposedImages;
 	unsigned numPosedImages = 0;
@@ -1103,7 +1124,7 @@ bool Scene::ReconstructKnownPoses(const ReconstructionConfig& config)
 		else
 			unposedImages.push_back(i);
 	}
-	const unsigned minPosedImages = MAXF(2u, (unsigned)CEIL2INT(minPosedImagesRatio*images.size()));
+	const unsigned minPosedImages = MinPosedImages(images.size());
 	if (numPosedImages < minPosedImages) {
 		String unmatched;
 		FOREACH(k, unposedImages) {
@@ -1136,7 +1157,39 @@ bool Scene::ReconstructKnownPoses(const ReconstructionConfig& config)
 		if (img.HasPose())
 			priorPoses.emplace(img.ID, Pose3D(img.R, img.C));
 
-	// 4. Build tracks and triangulate them with the imported poses; the poses are only
+	// 4. The imported poses are the initialization of the reconstruction
+	return ReconstructFromPoses(config);
+}
+
+bool Scene::ReconstructStarMerge(const ReconstructionConfig& config)
+{
+	if (status.nState.isSet(Status::STATE::CALIBRATED)) {
+		VERBOSE("warning: scene already calibrated");
+		return true;
+	}
+
+	// 1-2. The STARs of the matched pairs, reconstructed one by one and merged: the scene's images hold the merged poses
+	if (!MergeStars(*this, config, BuildSceneStars(*this, config.starMergeCfg.maxNeighbours, config.matchCfg.weightingCfg.gridSize)))
+		return false;
+	// a merge that poses a few images only is no reconstruction to grow by resection: the mode failed
+	const unsigned numPosedImages = (unsigned)std::count_if(images.begin(), images.end(), [](const Image& image) { return image.HasPose(); });
+	const unsigned minPosedImages = MinPosedImages(images.size());
+	if (numPosedImages < minPosedImages) {
+		VERBOSE("error: the star merge registered %u of the %u images only, under the %u a reconstruction from its poses needs",
+			numPosedImages, images.size(), minPosedImages);
+		return false;
+	}
+
+	// 3. The merged poses are the initialization of the reconstruction
+	return ReconstructFromPoses(config);
+}
+
+bool Scene::ReconstructFromPoses(const ReconstructionConfig& config)
+{
+	TD_TIMER_STARTD();
+	const unsigned numPosedImages = (unsigned)std::count_if(images.begin(), images.end(), [](const Image& image) { return image.HasPose(); });
+
+	// 1. Build tracks and triangulate them with the given poses; the poses are only
 	// approximate (and the intrinsics may still come from EXIF), so triangulate with a
 	// permissive reprojection threshold - the accurate-pose threshold would reject most of
 	// the correct tracks before the bundle adjustment ever gets a chance to fix the geometry
@@ -1150,20 +1203,20 @@ bool Scene::ReconstructKnownPoses(const ReconstructionConfig& config)
 	const std::pair<float, float> initError = FilterTracks(*this, initReprojError,
 		config.minAngleThreshold, config.multDepthNear, config.multDepthFar);
 	if (status.nTracks == 0) {
-		VERBOSE("error: no track survived triangulation with the imported poses "
-			"(wrong camera-axes convention or wrong image-to-pose association?)");
+		VERBOSE("error: no track survived triangulation with the given poses "
+			"(of imported ones: wrong camera-axes convention or wrong image-to-pose association?)");
 		return false;
 	}
-	DEBUG("Triangulated %u/%u tracks with the imported poses (%.2f pixels, %.3f degrees)",
+	DEBUG("Triangulated %u/%u tracks with the given poses (%.2f pixels, %.3f degrees)",
 		status.nTracks, tracks.size(), initError.first, initError.second);
 
-	// 5. The imported poses are the reconstruction: mark the images calibrated so that the
+	// 2. The given poses are the reconstruction: mark the images calibrated so that the
 	// bundle adjustment and the tail's resection treat them as posed (the counter is otherwise
 	// delta-maintained by the incremental solvers, which never ran here)
 	RecomputeCalibratedImages();
 	status.nState.set(Status::STATE::CALIBRATED);
 
-	// 6. Finetune bundle adjustment: the poses are already close, so this mostly absorbs the
+	// 3. Finetune bundle adjustment: the poses are already close, so this mostly absorbs the
 	// intrinsics error; re-triangulate the outlier tracks with the tightened geometry and run a
 	// second pass - the same mini-BA -> re-triangulate -> BA convergence pattern the star
 	// initializer uses
@@ -1187,21 +1240,21 @@ bool Scene::ReconstructKnownPoses(const ReconstructionConfig& config)
 	}
 	baCfg.maxIterations = 25;
 	if (!BundleAdjustment::Adjust(*this, baCfg)) {
-		VERBOSE("error: known-poses bundle adjustment failed");
+		VERBOSE("error: the bundle adjustment of the given poses failed");
 		return false;
 	}
 	TriangulateTracks(*this, true, config.maxReprojError, config.minAngleThreshold);
 	FilterTracks(*this, config.maxReprojError, config.minAngleThreshold, config.multDepthNear, config.multDepthFar);
 	baCfg.maxIterations = config.baConfig.maxIterations;
 	if (!BundleAdjustment::Adjust(*this, baCfg)) {
-		VERBOSE("error: known-poses bundle adjustment failed");
+		VERBOSE("error: the bundle adjustment of the given poses failed");
 		return false;
 	}
 	const std::pair<float, float> finalError = FilterTracks(*this, config.maxReprojError,
 		config.minAngleThreshold, config.multDepthNear, config.multDepthFar);
 
 	RecomputeCalibratedImages();
-	DEBUG("Known-poses reconstruction complete: %u/%u images (%u posed by import), %u/%u points, "
+	DEBUG("Reconstruction from poses complete: %u/%u images (%u posed on entry), %u/%u points, "
 		"%.2f pixels (%s)",
 		status.nCalibratedImages, images.size(), numPosedImages,
 		status.nTracks, tracks.size(), finalError.first, TD_TIMER_GET_FMT().c_str());

@@ -223,21 +223,27 @@ SFM_API std::pair<float, float> FilterTracks(Scene& scene,
  * core contradict the reconstructed pose from those merely lacking evidence.
  *
  * @param scene Scene containing images and tracks (tracks must be pre-filtered by FilterTracks)
- * @param minCovisibilityCount Minimum number of shared tracks to form a covisibility edge (default: 5)
- * @param minObservationArea Fraction of 10x10 image grid cells [0-1] that must contain tracks (default: 0.15)
- * @param minTriangulationAngle Minimum median triangulation angle in degrees (default: 1.5)
- * @param minCovisDegree Minimum independent covisibility neighbors to survive the k-core peel (default: 2)
+ * @param config The filter's thresholds
  * @return the invalidated image IDs, and among them the ones cut for contradicting the model
  */
 struct RemovedImages {
 	IIndexArr all;           // every image the filter invalidated
 	IIndexArr contradicting; // the ones among them whose verified pairs put them elsewhere than the model did
 };
-SFM_API RemovedImages FilterWeaklyConnectedImages(Scene& scene,
-	unsigned minCovisibilityCount = 5,
-	float minObservationArea = 0.15f,
-	float minTriangulationAngle = 1.5f,
-	unsigned minCovisDegree = 2);
+struct SFM_API WeakImageFilterConfig {
+	unsigned minCovisibilityCount{5};  // minimum number of shared tracks to form a covisibility edge
+	float minObservationArea{0.15f};   // fraction of 10x10 image grid cells [0-1] that must contain tracks
+	float minTriangulationAngle{1.5f}; // minimum median triangulation angle in degrees
+	unsigned minCovisDegree{2};        // minimum independent covisibility neighbors to survive the k-core peel
+	// Two-view corroboration, in degrees (0 = off): an image is kept, whatever its structure, when two verified
+	// pairs join it to settled images and agree with the pose the model gives it within this angle (rotation
+	// and baseline direction, PairDisagreement::Within). Settled are the images the filter keeps on their own
+	// structure (the tiers passed, in the largest covisibility component on entry) and the ones corroborated
+	// before: a pose joined to the model by two-view geometry alone (a merged pose of the star merge) holds no
+	// track of three views, so every stage of the filter would judge it by structure it does not have.
+	float maxCorroborationAngle{0.f};
+};
+SFM_API RemovedImages FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilterConfig& config = WeakImageFilterConfig());
 /*----------------------------------------------------------------*/
 
 } // namespace SFM

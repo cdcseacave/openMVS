@@ -396,6 +396,14 @@ int main(int argc, LPCTSTR* argv)
 				SFM_TEST(BentRingTest),
 				SFM_TEST(MergeRoundtripTest),
 				SFM_TEST(HierarchicalCameraAlignmentTest),
+				// TestsSFMStarMerge.cpp: the star merge
+				SFM_TEST(StarMembershipTest),
+				SFM_TEST(StarClosureMatchTest),
+				SFM_TEST(StarBlockAdmissionTest),
+				SFM_TEST(StarBlockCenterTest),
+				SFM_TEST(StarMergeGraphTest),
+				SFM_TEST(StarMergePipelineTest),
+				SFM_TEST(StarCorroborationTest),
 				// TestsSFMPipeline.cpp: whole-pipeline checks
 				SFM_TEST(SceneAlignmentTest),
 				SFM_TEST(CubeMapExportTest),

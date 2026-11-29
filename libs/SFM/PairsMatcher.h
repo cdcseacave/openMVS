@@ -71,6 +71,7 @@ struct SFM_API MatchConfig
 	unsigned maxPairsPerImage = 50;     // Target pairs per image (VOCABULARY/KNOWN_POSES/RETRIEVAL mode)
 	bool verificationFeedback = true;   // Two-round matching: hold back part of the pair budget and re-invest it in pairs suggested by the geometrically verified matches (VOCABULARY/KNOWN_POSES/RETRIEVAL mode)
 	unsigned matchSequenceOverlap = 3;  // Consecutive images each image is matched with: the whole candidate set of SEQUENTIAL mode, and a prior added to the VOCABULARY/RETRIEVAL candidates (0 = no prior); in a sequence run (IsImageSequence), how many positions apart two neighbours may be (0 = none)
+	unsigned starNeighbours = 0;        // Closing round of the star merge (0 = off): once the candidate rounds are matched, every pair inside the STAR of an image (the image and this many of its best matched neighbours, BuildSceneStars) that no round attempted is matched too; Scene::Reconstruct sets it from StarMergeConfig::maxNeighbours
 	bool imageSequence = false;         // --image-sequence: the images, in scene order, are frames of a possibly interrupted sequence, in any match mode (IsImageSequence)
 	unsigned sequenceMaxGap = 10;       // --sequence-max-gap: ComputeNameBreaks' maxGap in a sequence run; 0 = a jump of the frame number never breaks
 	unsigned preMatchThreshold = 0;     // Minimum number of matches in pre-matching step to keep the pair (0 = disabled)
@@ -330,6 +331,11 @@ public:
 	// best-ranked candidates. attemptedPairs lists the already-matched candidates; only new
 	// pairs are returned, at most as many as left in the total budget maxPairsPerImage*N/2.
 	PairIdxArr CollectVerificationFeedbackPairs(const PairIdxArr& attemptedPairs);
+
+	// The pairs of the star-merge closing round (config.starNeighbours): every pair inside the STARs of the pairs the
+	// scene holds (CollectStarPairs of BuildSceneStars) that is neither stored nor among attemptedPairs -- a pair a
+	// round judged, stored or rejected, is not matched twice -- in (ID1,ID2) order
+	PairIdxArr CollectStarClosurePairs(const PairIdxArr& attemptedPairs) const;
 
 	// Sequential prior for the retrieval-based match modes: images are imported in sorted
 	// numeric-stem order (Scene::Import), so for a video or hand-held capture the image index

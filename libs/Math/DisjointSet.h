@@ -132,6 +132,21 @@ public:
 		return componentSizes;
 	}
 
+	// Get the root of the largest connected component, ties to the smaller root, so that the choice does not
+	// depend on the (unordered) map iteration order; the set must hold at least one element.
+	// Note: Call CompressAllPaths() first to make sure all paths are compressed and parent pointers are accurate.
+	Type GetLargestComponentRoot() const {
+		ASSERT(!parent.empty());
+		Type largestRoot = parent.front();
+		unsigned maxSize = 0;
+		for (const auto& [root, size] : GetComponentSizes())
+			if (size > maxSize || (size == maxSize && root < largestRoot)) {
+				maxSize = size;
+				largestRoot = root;
+			}
+		return largestRoot;
+	}
+
 	// Get connected components as a vector of component IDs.
 	// Returns the number of components and fills the provided vector where result[i] is the component ID for node i.
 	// Component IDs are sequential integers starting from 0.

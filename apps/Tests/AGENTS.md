@@ -7,7 +7,7 @@ Unit and integration tests for the SFM and MVS libraries. No test framework libr
 ```
 main(argv)
   argv[1] == 0 or missing → UnitTests()      — data structures, math, codecs, mesh and image units
-  argv[1] == 1            → the SFM table    — 97 entries, file by file in pipeline order
+  argv[1] == 1            → the SFM table    — 104 entries, file by file in pipeline order
   argv[1] >= 2            → the MVS tests    — PipelineTest and the mesh/neighbor/cache tests after it
   argv[1] not a number    → MVS::SynthTool() — tool modes (see Synthetic Depth GT)
 ```
@@ -213,6 +213,18 @@ Every block states its contract with `ASSERT`; a call outside it is a bug in the
 | `BentRingTest` | a ring of bent blocks keeps its seams and the final adjustment straightens it, and its far matches join by the closure alone and by the cross-block join alone |
 | `MergeRoundtripTest` | a scene split at the true poses and merged back, in the true frame and moved by random similarities |
 | `HierarchicalCameraAlignmentTest` | the camera alignment of two sub-scenes from each seam direction alone and both together |
+
+**`TestsSFMStarMerge.cpp`** (the star merge, `Scene::ReconstructStarMerge`, `docs/design/StarMergeSFM.md`; all synthetic)
+
+| Test | Covers |
+|------|--------|
+| `StarMembershipTest` | the membership rule: the STARs of a chain and their order, the neighbour cap with a tie at its boundary, the connectivity repair, a graph of several components, `CollectStarPairs`, and the pair scores (`ScoreScenePairs`) |
+| `StarClosureMatchTest` | the closing round of the matching (`MatchConfig::starNeighbours`): a ring of pairs closed by the pairs inside its STARs stores the pairs, matches and feature IDs of one pass over all of them, none matched twice |
+| `StarBlockAdmissionTest` | the star initializer at the reconstruction's evidence angle refuses a short-baseline spoke; at an evidence angle of 0, and in `ReconstructStar`, it is placed and four cameras are recovered within 1 percent |
+| `StarBlockCenterTest` | `ReconstructStar` starts at the STAR's centre and leaves the source scene unchanged; a centre that cannot carry the star fails the STAR |
+| `StarMergeGraphTest` | the merge on synthetic STARs: outliers, images left out with their reasons, joint refinement from a noisy state, the prune (rotations within 1e-3 deg, centres within 1e-4 of the extent) |
+| `StarMergePipelineTest` | `MergeStars` on given STARs (the main group merged, the planted pan pruned, the merged poses bit-identical between two runs, no usable STAR fails) and `Scene::Reconstruct` with the star merge on: 10/10 registered |
+| `StarCorroborationTest` | the weak-image filter with `WeakImageFilterConfig::maxCorroborationAngle`: without it the low-parallax camera is removed; two verified pairs that agree keep it, one, a contradicting, a thin or an invalid one do not |
 
 **`TestsSFMPipeline.cpp`**
 

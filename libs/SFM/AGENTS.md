@@ -121,6 +121,16 @@ Extract features (AKAZE/ORB/SIFT/SIFTGPU) -> Match pairs (VOCABULARY/EXHAUSTIVE/
 ```
 Design: `docs/design/GlobalSolver.md`.
 
+### Star-Merge Reconstruction (`Scene::ReconstructStarMerge`, `StarMergeConfig::enabled`)
+```
+[Match, its closing round matching the pairs inside the STARs (MatchConfig::starNeighbours)]
+-> One STAR per image, itself and its best matched neighbours (BuildSceneStars, StarMerge.h)
+-> Local reconstruction of every STAR around its centre, by ReconstructSubScene as a hierarchical block (ReconstructStar)
+-> Merge on the image graph: rotation, scale, translation averaging, joint refinement, prune (StarMergeGraph.h)
+-> Scene::ReconstructFromPoses on the merged poses -> shared tail (final BA, weak-image filter with two-view corroboration, resection)
+```
+- Design and rules: `docs/design/StarMergeSFM.md`. Tests: `apps/Tests/TestsSFMStarMerge.cpp`, run by `Tests 1`.
+
 ### Known-Poses / Finetune Reconstruction (`Scene::ReconstructKnownPoses`)
 Selected by `ReconstructionConfig::HasKnownPoses()` (a poses file is configured with
 `PoseImportMode::POSES_INTRINSICS` or `POSES`); the imported poses are initialization only.

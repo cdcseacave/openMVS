@@ -347,6 +347,12 @@ void RegisterBindings()
 	// SFM::MatchConfig — pair matching strategy/thresholds
 	class_<SFM::MatchConfig>("MatchConfig");
 
+	// SFM::StarMergeConfig — the star-merge solver
+	class_<SFM::StarMergeConfig>("StarMergeConfig")
+		.def_readwrite("enabled", &SFM::StarMergeConfig::enabled)
+		.def_readwrite("max_neighbours", &SFM::StarMergeConfig::maxNeighbours)
+		.def_readwrite("corroboration_angle", &SFM::StarMergeConfig::corroborationAngle);
+
 	// SFM::ReconstructionConfig — combined pipeline configuration
 	class_<SFM::ReconstructionConfig>("ReconstructionConfig")
 		.def_readwrite("import_cfg", &SFM::ReconstructionConfig::importCfg)
@@ -363,6 +369,7 @@ void RegisterBindings()
 		.def_readwrite("max_fine_reproj_error", &SFM::ReconstructionConfig::maxFineReprojError)
 		.def_readwrite("min_angle_threshold", &SFM::ReconstructionConfig::minAngleThreshold)
 		.def_readwrite("use_global_solver", &SFM::ReconstructionConfig::useGlobalSolver)
+		.def_readwrite("star_merge_cfg", &SFM::ReconstructionConfig::starMergeCfg)
 		.def_readwrite("ba_intrinsic_flags", &SFM::ReconstructionConfig::baIntrinsicFlags)
 		.def_readwrite("th_align_gps", &SFM::ReconstructionConfig::thAlignGPS)
 		.def_readwrite("extract_colors", &SFM::ReconstructionConfig::extractColors);

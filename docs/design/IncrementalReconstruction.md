@@ -29,9 +29,11 @@ other pair; it is a neighbour's evidence, not its inlier count, that lists
 the neighbour in its star. A pair carries a relative pose of unit baseline, so a neighbour's distance to
 the reference is known only through the matches that triangulate: the star's evidence of a pair is its
 weighted inliers times the share of its track-forming matches whose ray angle at the pair's pose reaches
-`StarInitConfig::evidenceMinAngle` (`ImagePair::ComputeShareAboveAngle`; `Scene::ReconstructHierarchical`
+`StarInitConfig::evidenceMinAngle` (`ImagePair::ComputeShareAboveAngle`; `ReconstructionConfig::MakeStarInitConfig`
 sets it to the reconstruction's `minAngleThreshold`, 1.5 degrees by default, the bar the track filter
-applies later). A pair without evidence is no arm of the star, and the neighbours are sorted by evidence
+applies later; at 0, the setting of a STAR of the star merge, every inlier counts). A caller can also give the
+reference view instead of having it chosen (`StarInitConfig::referenceView`, the centre of a STAR: a star that
+view cannot carry fails). A pair without evidence is no arm of the star, and the neighbours are sorted by evidence
 and kept when their evidence reaches `ratioInliersFilter` (0.2) of the mean evidence of the three
 strongest candidates that are not near-duplicates (all candidates when every one is), up to `maxViews`:
 the floor is in the units the neighbours are sorted and compared by, so the strongest candidate always
@@ -275,7 +277,11 @@ and geometric degeneracy (median triangulation angle too small, `minTriangulatio
 The rest form a covisibility graph -- an edge per pair sharing `minCovisibilityCount` (5) inlier tracks
 -- keeping only the largest connected component; a k-core peel then drops images whose independent
 covisibility degree falls under `minCovisDegree` (2), repeating on their neighbours, and the largest
-component is retaken.
+component is retaken. The thresholds are the fields of `WeakImageFilterConfig`. With its
+`maxCorroborationAngle` set (0 by default; the star merge sets 5 degrees for the final pass, `StarMergeSFM.md`)
+no stage removes an image that two verified pairs of at least 15 weighted inliers join to settled images and
+agree with within that angle (`CorroborateImages`): settled are the images that pass the tier verdicts in the
+largest covisibility component on entry, then every image corroborated in an earlier round.
 
 ## Flags
 

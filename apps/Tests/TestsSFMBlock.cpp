@@ -1286,7 +1286,7 @@ bool ResectionFullAdjustmentTest()
 			FilterTracks(arc.scene, FINE_BAR, config.minAngleThreshold, ResectionConfig::multDepthNear, ResectionConfig::multDepthFar);
 			for (size_t t = firstBad; t < arc.scene.tracks.size(); ++t)
 				TEST_CHECK(!arc.scene.tracks[t].IsInlier(), "%s, and a track of image 5 is valid at %g px, so the scene does not pose the problem", c.what, FINE_BAR);
-			const RemovedImages removed = FilterWeaklyConnectedImages(arc.scene, 5, 0.15f, 1.5f, 2);
+			const RemovedImages removed = FilterWeaklyConnectedImages(arc.scene);
 			TEST_CHECK((removed.all.size() == 1 && removed.all[0] == 4) == c.removed && removed.contradicting.empty(), "%s was expected, but the filter removed %u images "
 				"(the first %d, %u contradicting), so the scene does not pose the problem", c.what, removed.all.size(), removed.all.empty() ? -1 : (int)removed.all[0],
 				removed.contradicting.size());
@@ -1501,7 +1501,7 @@ bool ContradictingImagesTest()
 		arc.Pair(a, b, 100, {0, 0, 0, true});
 	arc.Triangulate();
 	static_cast<Pose3D&>(arc.scene.images[5]) = ArcScene::Pose(5 * ArcScene::STEP + CONTRADICTION_DISPLACEMENT);
-	const RemovedImages removed = FilterWeaklyConnectedImages(arc.scene, 5, 0.15f, 1.5f, 2);
+	const RemovedImages removed = FilterWeaklyConnectedImages(arc.scene);
 	String valid;
 	FOREACH(imgIdx, arc.scene.images)
 		if (arc.scene.images[imgIdx].IsValid())

@@ -44,8 +44,9 @@ static bool FixesNoBaselineDirection(const ImagePair& pair, const Scene& scene)
 // The star evidence of the pairs that join the reference view to another view: the pair's weighted
 // inliers times the share of its inliers that triangulate at its own relative pose with a ray angle
 // of at least minAngle degrees, the inliers that measure a distance (a pair of far points fixes no
-// distance, whatever its inlier count; its unit baseline only guesses one); 0 for every other pair
-// and for a pair without a pose or a valid weight, the star does not use them
+// distance, whatever its inlier count; its unit baseline only guesses one), every inlier at a
+// minAngle of 0; 0 for every other pair and for a pair without a pose or a valid weight, the star
+// does not use them
 static UnsignedArr ComputeStarEvidence(const Scene& scene, IIndex refID, float minAngle)
 {
 	UnsignedArr evidence(scene.pairs.size());
@@ -57,7 +58,7 @@ static UnsignedArr ComputeStarEvidence(const Scene& scene, IIndex refID, float m
 			continue;
 		if (!IsPoseLinkPair(pair))
 			continue;
-		const float share = pair.ComputeShareAboveAngle(scene.images[pair.ID1], scene.images[pair.ID2], minAngle);
+		const float share = minAngle > 0.f ? pair.ComputeShareAboveAngle(scene.images[pair.ID1], scene.images[pair.ID2], minAngle) : 1.f;
 		evidence[i] = ROUND2INT<unsigned>(pair.GetNumWeightedInliers() * share);
 	}
 	return evidence;
@@ -329,8 +330,10 @@ bool StarInitializer::Initialize(
 	ASSERT(!scene.IsEmpty() && !scene.pairs.empty() && !scene.tracks.empty());
 	ASSERT(config.minViews >= 2);
 
-	// 1. Select reference view (highest connectivity)
-	const IIndex refID = SelectReferenceView(scene, config.seedViews, config.minViews - 1, config.pairsWeighting);
+	// 1. Select reference view (highest connectivity), unless given
+	ASSERT(config.referenceView == NO_ID || config.referenceView < scene.images.size());
+	const IIndex refID = config.referenceView != NO_ID ? config.referenceView :
+		SelectReferenceView(scene, config.seedViews, config.minViews - 1, config.pairsWeighting);
 	if (refID == NO_ID)
 		return false;
 	// Set reference view to identity pose

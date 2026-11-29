@@ -23,6 +23,7 @@
 #include "SceneCluster.h"
 #include "BundleAdjustment.h"
 #include "GlobalAlignment.h"
+#include "StarMerge.h"
 #include "MatchDense.h"
 #include "ViewGraphTriplets.h"
 #include "PoseIO.h"
@@ -124,6 +125,9 @@ struct SFM_API ReconstructionConfig {
 	ResectionConfig resectionCfg;
 	bool useGlobalSolver{false}; // use global solver instead of hierarchical solver
 
+	// Star merge: one local reconstruction per image, merged by one solve, instead of the hierarchical solver
+	StarMergeConfig starMergeCfg;
+
 	// Global alignment parameters
 	GlobalAlignmentConfig globalAlignmentCfg;
 
@@ -166,6 +170,12 @@ struct SFM_API ReconstructionConfig {
 			(importCfg.importPosesMode == PoseImportMode::POSES_INTRINSICS ||
 			 importCfg.importPosesMode == PoseImportMode::POSES);
 	}
+
+	// The star initializer's and the resection's configuration of every stage that reconstructs with them:
+	// initCfg and resectionCfg with what the reconstruction decides for them (the bundle adjustments derived
+	// from baConfig and baIntrinsicFlags, the evidence angle, the pair weighting the scene was weighted with)
+	StarInitConfig MakeStarInitConfig() const;
+	ResectionConfig MakeResectionConfig() const;
 };
 
 // Translate ReconstructionConfig's intrinsic flags (baIntrinsicFlags) into the matching
@@ -176,6 +186,14 @@ SFM_API void SetBAIntrinsicFlags(BAConfig& baCfg, unsigned baIntrinsicFlags);
 // following at ReconstructionConfig::relativeTranslationSigmaFactor times it, so that every bundle
 // adjustment the reconstruction derives hears the verified pairs on the same terms
 SFM_API void SetBAPairConstraints(BAConfig& baCfg, float relativeRotationSigma);
+
+// Reconstruct a sub-scene on its own (a block of the hierarchical method, a STAR of the star merge): build its
+// tracks, initialize it with the star initializer, register the rest of its images by resection and filter its
+// tracks at the reconstruction's bars. initCfg and resectionCfg are config's (MakeStarInitConfig,
+// MakeResectionConfig) with the caller's choices (the seed or reference views).
+// Returns NULL, or what failed ("no tracks" or "star initialization failed"), the scene left as that step left it.
+SFM_API const char* ReconstructSubScene(Scene& scene, const ReconstructionConfig& config,
+	const StarInitConfig& initCfg, const ResectionConfig& resectionCfg);
 
 
 // Scene contains all data for a Structure-from-Motion reconstruction:
@@ -372,6 +390,20 @@ public:
 	bool ReconstructGlobal(const ReconstructionConfig& config);
 
 	/**
+	 * @brief Run the star-merge reconstruction (StarMerge.h, docs/design/StarMergeSFM.md)
+	 * @param config Reconstruction configuration (config.starMergeCfg)
+	 * @return true if reconstruction completed
+	 *
+	 * Pipeline:
+	 * 1. One STAR per image, itself and its best matched neighbours (BuildSceneStars)
+	 * 2. Reconstruct every STAR on its own and merge the local reconstructions by one solve (MergeStars)
+	 * 3. Build the structure on the merged poses and refine both (ReconstructFromPoses)
+	 *
+	 * The images the merge did not register are left to the resection that closes Reconstruct().
+	 */
+	bool ReconstructStarMerge(const ReconstructionConfig& config);
+
+	/**
 	 * @brief Run a finetune reconstruction starting from the imported camera poses
 	 * @param config Reconstruction configuration (must satisfy config.HasKnownPoses())
 	 * @return true if reconstruction completed
@@ -380,13 +412,25 @@ public:
 	 * 1. Validate the pose import covered the dataset
 	 * 2. Resolve the camera-axes convention of a frames.json import (see DetectFramesConvention)
 	 *    and remember the imported poses
-	 * 3. Build tracks and triangulate them with the imported poses
-	 * 4. Bundle-adjust, re-triangulate the outliers, bundle-adjust again
+	 * 3. Build the structure on the imported poses and refine both (ReconstructFromPoses)
 	 *
 	 * The imported poses are used as initialization only; the result is brought back to the
 	 * input coordinate frame at the end of Reconstruct() by AlignToPriorPoses().
 	 */
 	bool ReconstructKnownPoses(const ReconstructionConfig& config);
+
+	/**
+	 * @brief Reconstruct a scene whose images hold approximate poses (imported ones, the merged ones of the star merge)
+	 * @param config Reconstruction configuration
+	 * @return true if reconstruction completed
+	 *
+	 * Pipeline:
+	 * 1. Build tracks and triangulate them with the poses the images hold, at a permissive bar
+	 * 2. Bundle-adjust, re-triangulate the outliers, bundle-adjust again
+	 *
+	 * The images without a pose are left as they are.
+	 */
+	bool ReconstructFromPoses(const ReconstructionConfig& config);
 
 	/**
 	 * @brief Sample colors for each track from observations

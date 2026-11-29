@@ -47,7 +47,7 @@ struct SFM_API StarInitConfig
 	float ratioInliersFilter{0.2f}; // Floor of a neighbour's evidence: this share (at most 1) of the mean evidence of the three strongest candidates that are not near-duplicates (pairsWeighting; all candidates when every one is) (optional, 0 to disable)
 	float maxReprojError{6.f};      // Maximum reprojection error (pixels)
 	float minAngleThreshold{1.f};   // Minimum triangulation angle (degrees) of the star's first triangulation; the later passes raise it by 0.5 and 1
-	float evidenceMinAngle{1.5f};   // Ray angle a pair's inlier must reach to count as star evidence (degrees): the reconstruction's minAngleThreshold, which Scene sets it from
+	float evidenceMinAngle{1.5f};   // Ray angle a pair's inlier must reach to count as star evidence (degrees): the reconstruction's minAngleThreshold, which Scene sets it from; 0: every inlier counts (a STAR of the star merge, whose short-baseline neighbours the discount would refuse)
 
 	// Refine the focal length in the star's own bundle adjustment (step 7 of Initialize()); the
 	// distortion is left to the resection's global bundle adjustments once the model is large
@@ -58,6 +58,9 @@ struct SFM_API StarInitConfig
 	// The images the reference view is chosen among; empty, every image. The triplet filter fills
 	// it with the largest piece its ceiling leaves (ViewGraphTriplets.h).
 	IIndexArr seedViews;
+	// The reference view, given instead of chosen (the centre of a STAR of the star merge): a star this
+	// view cannot carry fails, no other view takes its place. NO_ID: chosen among seedViews.
+	IIndex referenceView{NO_ID};
 
 	// Base BA settings the mini bundle adjustments derive from (dense-observation weight, GPS
 	// weights, keypoint-confidence gating, ...); the star initializer applies its own local

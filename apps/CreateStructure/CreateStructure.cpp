@@ -99,6 +99,9 @@ bool bSiftGPUCUDA;
 unsigned maxViewsPerCluster;
 unsigned clusterAlignment;
 bool bUseGlobalSolver;
+bool bStarMerge;
+unsigned nStarMaxNeighbours;
+bool bStarMergePrune;
 bool bExtractColors;
 float undistortAlpha;
 String strUndistortExt;
@@ -235,6 +238,9 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 	boost::program_options::options_description solver("Solver, block and merge options");
 	solver.add_options()
 		("use-global-solver", boost::program_options::value<bool>(&OPT::bUseGlobalSolver)->default_value(defaults.useGlobalSolver), "reconstruct with the global solver instead of the hierarchical one")
+		("star-merge", boost::program_options::value<bool>(&OPT::bStarMerge)->default_value(defaults.starMergeCfg.enabled), "reconstruct with the star merge instead of the hierarchical solver: every image and its best matched neighbours (a STAR) are reconstructed on their own, the local reconstructions are merged by one global solve and the merged poses refined (docs/design/StarMergeSFM.md); the matching also matches the pairs inside the STARs")
+		("star-max-neighbours", boost::program_options::value<unsigned>(&OPT::nStarMaxNeighbours)->default_value(defaults.starMergeCfg.maxNeighbours), "star merge: the most neighbours in the STAR of an image, its best matched ones (at least 1)")
+		("star-merge-prune", boost::program_options::value<bool>(&OPT::bStarMergePrune)->default_value(defaults.starMergeCfg.merge.prune), "star merge: leave the cameras of the STARs weakly tied to the rest (sharing fewer than three cameras with them) to the final resection")
 		("max-views-per-cluster", boost::program_options::value(&OPT::maxViewsPerCluster)->default_value(defaults.clusterCfg.maxViewsPerCluster), "maximum images per cluster for hierarchical reconstruction (0=disable clustering)")
 		("cluster-alignment", boost::program_options::value(&OPT::clusterAlignment)->default_value(defaults.globalAlignmentCfg.alignment), "sub-scene alignment method: 0=3D-3D similarity, 1=generalized-camera PnP")
 		("max-link-direction-error", boost::program_options::value(&OPT::fMaxLinkDirectionError)->default_value(defaults.resectionCfg.maxLinkDirectionError), "resection direction check threshold in degrees in [0,90] (0=disabled)")
@@ -405,6 +411,33 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 			LOG("error: --use-global-solver 1 with --import-poses-mode %u (known poses take the known-poses solver, never the global one)", OPT::importPosesMode);
 			return false;
 		}
+	}
+	// the star merge is a solver of its own: it neither clusters nor merges blocks, and known poses and the global
+	// solver exclude it
+	if (OPT::bStarMerge) {
+		for (const char* name: {"max-views-per-cluster", "cluster-alignment"})
+			if (given(name)) {
+				LOG("error: --%s given with --star-merge 1 (the star merge never clusters the images nor merges blocks)", name);
+				return false;
+			}
+		if (OPT::bUseGlobalSolver) {
+			LOG("error: --star-merge 1 with --use-global-solver 1 (choose one solver)");
+			return false;
+		}
+		if (OPT::importPosesMode == static_cast<unsigned>(PoseImportMode::POSES_INTRINSICS) || OPT::importPosesMode == static_cast<unsigned>(PoseImportMode::POSES)) {
+			LOG("error: --star-merge 1 with --import-poses-mode %u (known poses take the known-poses solver, never the star merge)", OPT::importPosesMode);
+			return false;
+		}
+		if (OPT::nStarMaxNeighbours == 0) {
+			LOG("error: --star-max-neighbours 0 (a STAR needs at least one neighbour)");
+			return false;
+		}
+	} else {
+		for (const char* name: {"star-max-neighbours", "star-merge-prune"})
+			if (given(name)) {
+				LOG("error: --%s given without --star-merge 1", name);
+				return false;
+			}
 	}
 	if (OPT::strDenseMatcher == "flexglue" && given("roma2-model")) {
 		LOG("error: --roma2-model given with --dense-matcher flexglue (it belongs to --dense-matcher roma2; the FlexGlue model is --flexglue-model)");
@@ -601,6 +634,9 @@ int main(int argc, LPCTSTR* argv)
 	cfg.resectionCfg.maxLinkDirectionError = OPT::fMaxLinkDirectionError;
 	cfg.viewgraphCfg.maxTwoViewError = 0; // disable pair filtering after ViewGraph calibration
 	cfg.useGlobalSolver = OPT::bUseGlobalSolver;
+	cfg.starMergeCfg.enabled = OPT::bStarMerge;
+	cfg.starMergeCfg.maxNeighbours = OPT::nStarMaxNeighbours;
+	cfg.starMergeCfg.merge.prune = OPT::bStarMergePrune;
 	cfg.thAlignGPS = OPT::thAlignGPS;
 	cfg.baConfig.gpsPositionWeight = OPT::gpsPositionWeight;
 	cfg.baConfig.gpsPositionWeightZ = OPT::gpsPositionWeightZ;

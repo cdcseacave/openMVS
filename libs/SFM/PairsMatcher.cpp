@@ -30,6 +30,7 @@
 #include "VocabularyTree.h"
 #include "GlobalDescriptors.h"
 #include "ViewGraphTriplets.h"
+#include "StarMerge.h"
 #include <PoseLib/poselib.h>
 
 #ifdef _USE_SIFTGPU
@@ -1382,6 +1383,21 @@ PairIdxArr PairsMatcher::CollectVerificationFeedbackPairs(const PairIdxArr& atte
 	return result;
 }
 
+PairIdxArr PairsMatcher::CollectStarClosurePairs(const PairIdxArr& attemptedPairs) const
+{
+	std::unordered_set<PairIdx::PairIndex> attempted;
+	attempted.reserve(attemptedPairs.size() + scene.pairs.size());
+	for (const PairIdx& pair : attemptedPairs)
+		attempted.emplace(pair.idx);
+	for (const ImagePair& pair : scene.pairs)
+		attempted.emplace(MakePairIdx(pair.ID1, pair.ID2).idx);
+	PairIdxArr result;
+	for (const PairIdx& pair : CollectStarPairs(BuildSceneStars(scene, config.starNeighbours, config.weightingCfg.gridSize)))
+		if (!attempted.count(pair.idx))
+			result.push_back(pair);
+	return result;
+}
+
 unsigned PairsMatcher::AddSequentialPairs(const Scene& scene, unsigned overlap, PairIdxArr& pairs)
 {
 	// the neighbour pairs of a sequence without a break
@@ -2189,9 +2205,11 @@ unsigned PairsMatcher::Match(bool& bFatal)
 			return false;
 		return true;
 	};
-	// Snapshot the candidate list before the round runs so verification feedback does not re-propose rejected pairs
+	// Snapshot the candidate list before the round runs (a descriptor round may prune it in place), so that the
+	// rounds that follow do not propose again the pairs it rejected
+	const bool starClosure = config.starNeighbours > 0;
 	PairIdxArr attemptedPairs;
-	if (verificationFeedback)
+	if (verificationFeedback || starClosure)
 		attemptedPairs = pairsToMatch;
 	if (!MatchRound(pairsToMatch, _T("Match image pairs"))) {
 		bFatal = true;
@@ -2201,10 +2219,26 @@ unsigned PairsMatcher::Match(bool& bFatal)
 	// Second round: spend the held-back pair budget on pairs suggested by verified round-1 matches
 	if (verificationFeedback) {
 		PairIdxArr feedbackPairs = CollectVerificationFeedbackPairs(attemptedPairs);
+		if (starClosure)
+			attemptedPairs.Join(feedbackPairs);
 		if (!feedbackPairs.empty() && !MatchRound(feedbackPairs, _T("Match feedback pairs"))) {
 			bFatal = true;
 			return 0;
 		}
+	}
+
+	// Closing round of the star merge: the pairs inside the STARs the matched pairs make, so that a STAR's local
+	// reconstruction holds the pairs among all its images, not only the ones the candidate rounds proposed
+	if (starClosure) {
+		const unsigned numStored = scene.pairs.size();
+		PairIdxArr starPairs = CollectStarClosurePairs(attemptedPairs);
+		const unsigned numStarPairs = (unsigned)starPairs.size();
+		if (!starPairs.empty() && !MatchRound(starPairs, _T("Match star pairs"))) {
+			bFatal = true;
+			return 0;
+		}
+		VERBOSE("Star closure: %u pairs inside the STARs matched, %u stored (%u pairs before)",
+			numStarPairs, scene.pairs.size() - numStored, numStored);
 	}
 	if (vocabularyTree)
 		vocabularyTree->ClearDescriptorsCache(); // anything cached since (the dense round skips the clear above)

@@ -18,13 +18,14 @@ Images → [SFM: poses + sparse points] → [MVS: dense mesh + texture]
 
 These are **different classes in different namespaces**. `SFM::Scene` stores feature descriptors, image pairs, and tracks. `MVS::Scene` stores depth maps, meshes, and textures. At the handoff point, `SFM::Scene` is converted to `MVS::Scene` via the export functions in `InterfaceMVS.h`.
 
-### Three solvers
+### Four solvers
 
-`Scene::Reconstruct` is the entry point: it imports, extracts features, matches, filters the view graph, then calls one of three solvers and runs the shared tail. There is no stand-alone incremental solver; incremental registration runs inside each block of the hierarchical one.
+`Scene::Reconstruct` is the entry point: it imports, extracts features, matches, filters the view graph, then calls one of four solvers and runs the shared tail. There is no stand-alone incremental solver; incremental registration runs inside each block of the hierarchical one.
 
 1. **Hierarchical** (`Scene::ReconstructHierarchical`, the default): Splits into clusters, reconstructs each independently by star initialization and incremental resection, then merges. Handles small scenes (one cluster) and large ones (1000+ images).
 2. **Global** (`Scene::ReconstructGlobal`): Solves all rotations and translations simultaneously. Fastest when it works, but less robust to outliers (design: `docs/design/GlobalSolver.md`).
 3. **Known-poses finetune** (`Scene::ReconstructKnownPoses`): Starts from camera poses that are already known (AR capture, drone flight log, another SfM), triangulates with them and refines. Not a way to reconstruct an unknown scene -- it *requires* the poses.
+4. **Star merge** (`Scene::ReconstructStarMerge`, `--star-merge 1`): Reconstructs one small "STAR" per image (the image and its best matched neighbours), merges all of them by one solve over the image graph, then builds the structure on the merged poses as the known-poses solver does on imported ones. Opt-in; see [Star-Merge Workflow](#star-merge-workflow-scenereconstructstarmerge).
 
 ## Architecture
 
@@ -515,6 +516,34 @@ The log line it emits -- median and maximum camera-center delta, median and maxi
 
 ---
 
+### Star-Merge Workflow (`Scene::ReconstructStarMerge`)
+
+The star merge combines local solutions differently from the hierarchical solver: instead of disjoint clusters grown and placed through seams, every image is the centre of a **STAR** (itself plus up to 25 neighbours), each STAR is reconstructed on its own by the same star initializer and resection a hierarchical block uses (`ReconstructSubScene`), and the overlapping local reconstructions are merged by one solve over the image graph.
+
+```
+matching, its closing round matching the pairs inside the STARs   (MatchConfig::starNeighbours)
+  -> one STAR per image from the matched pairs                     (BuildSceneStars, StarMerge.h)
+  -> local reconstruction of every STAR around its centre          (ReconstructStar, StarMerge.h)
+  -> merge: rotation, scale and translation averaging,
+     joint refinement, prune                                       (StarMergeGraph.h)
+  -> structure and bundle adjustment on the merged poses           (Scene::ReconstructFromPoses)
+  -> shared tail: final BA, weak-image filter, resection, alignment
+```
+
+| Option (`CreateStructure`) | Config | Default | Meaning |
+|---|---|---|---|
+| `--star-merge` | `starMergeCfg.enabled` | 0 | select the solver |
+| `--star-max-neighbours` | `starMergeCfg.maxNeighbours` | 25 | neighbours per STAR |
+| `--star-merge-prune` | `starMergeCfg.merge.prune` | 1 | leave the cameras of weakly tied STARs to the final resection |
+
+```bash
+CreateStructure images/ -o scene.sfm --dense-matcher roma2 --match-mode 4 --star-merge 1
+```
+
+Design, thresholds, tests and open items: [`docs/design/StarMergeSFM.md`](../../docs/design/StarMergeSFM.md).
+
+---
+
 ### Choosing Between Workflows
 
 | Aspect | Hierarchical | Global |
@@ -667,6 +696,10 @@ libs/SFM/
 ├── GlobalTranslationAveraging.h/cpp    # Linear translation solving
 ├── GlobalPositioning.h/cpp             # Translation refinement
 ├── SimilarityTransform.h/cpp           # 7-DOF transform + GPS / prior-pose alignment
+│
+│ # Star merge
+├── StarMerge.h/cpp                     # One STAR per image, its local reconstruction, the solver on a matched scene
+├── StarMergeGraph.h/cpp                # Merge on the image graph: averaging, joint refinement, prune
 │
 │ # Video support
 ├── KeyframeExtractor.h/cpp             # Keyframe selection from video
