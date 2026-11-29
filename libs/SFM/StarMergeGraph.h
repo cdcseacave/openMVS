@@ -32,7 +32,7 @@ namespace SFM {
  *    the edges off the solution are dropped and the rotations solved once more;
  *  - scales: one per STAR, from the image pairs two STARs hold from both sides (GlobalScaleEstimator);
  *  - translations: the camera centres, from the edges and the scales (GlobalTranslationEstimator);
- *    both by RobustAverageGraduated, each keeping the largest component its inliers connect;
+ *    both by robust averaging (RobustAveraging.h), each keeping the largest component its inliers connect;
  *  - joint refinement of the centres and the STAR scales over the edges the rotation stage left (one Ceres
  *    problem), after a walk that places what the two solves above left out;
  *  - prune: the cameras of the STARs weakly tied to the rest are left to the resection.
@@ -45,9 +45,9 @@ struct SFM_API StarMergeGraphConfig
 	// both directions of an image pair (A's STAR holds B and B's holds A) must agree within these, in degrees
 	REAL maxTwoWayRotation{10};
 	REAL maxTwoWayDirection{30};
-	unsigned robustRounds{kRobustRounds}; // rounds of the scale and translation averaging at their target sigma
-	REAL scaleSigmaStart{4}, scaleSigma{1.05};            // graduated sigma of the scale averaging, as ratios (> 1)
-	REAL translationSigmaStart{1}, translationSigma{0.1}; // and of the translation averaging, in edge baselines
+	unsigned robustRounds{kRobustRounds}; // reweighting rounds of the scale and translation averaging
+	REAL scaleSigma{1.05};           // sigma of the scale averaging, as a ratio (> 1)
+	REAL translationSigma{0.1};      // and of the translation averaging, in edge baselines
 	unsigned refineIterations{200};  // joint refinement
 	REAL refineHuber{1e-2};
 	bool prune{true};                // unregister the cameras of the STARs weakly tied to the rest

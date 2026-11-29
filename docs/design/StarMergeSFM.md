@@ -39,7 +39,7 @@ What the method shares with the others:
 | `StarInitConfig::referenceView` | the reference view given instead of chosen (a STAR's centre) |
 | `StarInitConfig::evidenceMinAngle` 0 | every inlier of a pair counts as star evidence |
 | `WeakImageFilterConfig::maxCorroborationAngle` (`Track.cpp`: `CorroborateImages`) | the two-view corroboration of the weak-image filter |
-| `RobustAverageGraduated` (`RobustAveraging.h`) | the graduated sigma of the scale and translation stages |
+| `RobustAverageScales` (`GlobalScaleAveraging.h`), `RobustAverage` (`RobustAveraging.h`) | the robust averaging of the scale and translation stages |
 | `GlobalRotationEstimator`, `GlobalScaleEstimator`, `GlobalTranslationEstimator` | the three solves of the merge |
 | `DisjointSet::GetLargestComponentRoot` | the largest component, in the merge and in the weak-image filter |
 
@@ -76,8 +76,8 @@ The STARs are built once, from the pairs the scene holds when the reconstruction
 
 1. **Two-way check.** An image pair seen from both sides (A's STAR holds B and B's holds A) is dropped when the two views disagree by more than 10 degrees in rotation or 30 degrees in the direction of the baseline.
 2. **Rotations.** One relative rotation per image pair (its edge of larger weight), solved by `GlobalRotationEstimator`, unweighted. The edges more than 5 degrees off the solution are dropped and the rotations solved once more.
-3. **Scales.** One scale per STAR. An image pair two STARs hold from both sides gives the ratio of their scales; the ratios are averaged by `RobustAverageGraduated` around `GlobalScaleEstimator` (sigma from a ratio of 4 down to 1.05) over their largest component. The scales the inlier ratios connect are known; the edges of an outlier ratio are dropped.
-4. **Translations.** Every edge of a STAR of known scale gives the offset of its two centres; the offsets are averaged the same way around `GlobalTranslationEstimator` (sigma from 1 down to 0.1 baselines) over their largest component. The images the inlier offsets connect are placed. Edges under 1 degree of ray angle carry neither scale nor translation evidence.
+3. **Scales.** One scale per STAR. An image pair two STARs hold from both sides gives the ratio of their scales; the ratios are averaged by `RobustAverageScales` (sigma: a ratio of 1.05) over their largest component. The scales the inlier ratios connect are known; the edges of an outlier ratio are dropped.
+4. **Translations.** Every edge of a STAR of known scale gives the offset of its two centres; the offsets are averaged by `RobustAverage` around `GlobalTranslationEstimator` (sigma: 0.1 of the edge's baseline) over their largest component. The images the inlier offsets connect are placed. Edges under 1 degree of ray angle carry neither scale nor translation evidence.
 5. **Joint refinement.** A deterministic walk first gives a scale to the STARs with placed images and places the images the two solves left out. Then one Ceres problem refines every centre and STAR scale over the edges the rotation stage left (residual `offset - s (C_member - C_centre)`, Huber 1e-2 scaled by the edge weight, 200 iterations, one thread).
 6. **Prune.** Two STARs are tied when they share at least `pruneSharedCameras` (3) posed registered cameras. The STARs outside the largest component of that tie graph rest on too few cameras: their centres, and their members no other STAR holds, are left unregistered.
 
@@ -87,7 +87,7 @@ Wherever a stage keeps one connected part, it keeps the largest one. Every other
 
 `MergeStars` gives the merged rotations and centres to the scene's images (intrinsics untouched). A merge that poses fewer than 20% of the images fails the method. `ReconstructFromPoses` then builds the tracks, triangulates them at a permissive bar and runs two bundle adjustments, as for imported poses. The tail of `Scene::Reconstruct` follows as for every method: final bundle adjustment, weak-image filter, resection of the unregistered images, GPS alignment when the images carry it. The frame of the merged poses is the merge's own, so the result is not aligned back to them.
 
-One setting of the tail is the method's (`StarMergeConfig::corroborationAngle`, 5 degrees): the weak-image filter keeps an image that two verified pairs to settled images agree with (`WeakImageFilterConfig::maxCorroborationAngle`). A merged pose can be right while its tracks only have two views, which the filter otherwise reads as no structure. Settled are the images the filter keeps on their own structure and the ones corroborated in an earlier round, so a chain of two-view poses is followed one verified link at a time.
+One setting of the tail is the method's (`StarMergeConfig::corroborationAngle`, 5 degrees): the weak-image filter keeps an image that two verified pairs to settled images agree with (`WeakImageFilterConfig::maxCorroborationAngle`). A merged pose can be right while its tracks only have two views, which the filter otherwise reads as no structure. Settled are the images the filter keeps on their own structure. An image kept this way vouches for no other.
 
 ## Parameters
 

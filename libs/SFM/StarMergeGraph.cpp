@@ -33,6 +33,9 @@ namespace {
 
 // the weight of a scale equation grows with the smaller ray angle of its two edges up to this many degrees
 constexpr REAL kScaleAngleSaturation = 20;
+// A pair of a robust averaging at sigma is an inlier under this many sigmas: there its Geman-McClure factor
+// (sigma^2 / (sigma^2 + r^2))^2 reaches the 1e-3 under which RobustAverageWith sits a pair out
+const REAL kInlierSigmas = SQRT(REAL(1) / SQRT(REAL(1e-3)) - REAL(1));
 // a translation's error is read against its baseline: the smaller of the claimed and the solved one, but not
 // under this share of the claimed one (a claim far too long reads as gross, not as fine)
 constexpr REAL kBaselineFloorRatio = 0.1;
@@ -89,8 +92,7 @@ StarMergeGraph::StarMergeGraph(const StarMergeGraphConfig& _config, IIndex _numI
 	: config(_config), numImages(_numImages), stars(_stars)
 {
 	ASSERT(config.minRayAngle >= 0 && config.maxRotationError > 0 && config.maxTwoWayRotation > 0 && config.maxTwoWayDirection > 0);
-	ASSERT(config.scaleSigma > 1 && config.scaleSigmaStart >= config.scaleSigma);
-	ASSERT(config.translationSigma > 0 && config.translationSigmaStart >= config.translationSigma);
+	ASSERT(config.scaleSigma > 1 && config.translationSigma > 0);
 	ASSERT(config.robustRounds > 0 && config.refineHuber > 0 && config.pruneSharedCameras > 0);
 	#ifndef _RELEASE
 	// one STAR per centre, by size descending, equal sizes by centre descending
@@ -270,21 +272,13 @@ bool StarMergeGraph::SolveScales()
 		return true; // no STAR shares an image pair with another: the walk of the joint stage scales them
 	// 3. robust averaging of the log scales, the residual of an equation the log of the ratio it misses by
 	const REAL sigma = LOGN(config.scaleSigma);
-	GlobalScaleEstimator estimator;
 	std::vector<REAL> scales, residuals;
-	if (!RobustAverageGraduated(equations, LOGN(config.scaleSigmaStart), sigma, config.robustRounds,
-		[&](const std::vector<ScalePair>& active, std::vector<REAL>& s) { return estimator.EstimateScales(active, numImages, s); },
-		[&](size_t i, const std::vector<REAL>& s) {
-			const ScalePair& p = equations[i];
-			return LOGN(p.scaleRatio) - (LOGN(s[p.idxB]) - LOGN(s[p.idxA]));
-		},
-		scales, residuals))
-	{
+	if (!RobustAverageScales(equations, numImages, NO_ID, sigma, config.robustRounds, scales, residuals)) {
 		VERBOSE("error: star merge: scale averaging over %u equations failed", (unsigned)equations.size());
 		return false;
 	}
 	// 4. the outlier equations drop their two edges; the scales the inlier ones connect are known
-	const REAL maxResidual = GemanMcClureInlierError(sigma);
+	const REAL maxResidual = kInlierSigmas * sigma;
 	std::vector<ScalePair> inliers;
 	FOREACH(k, equations) {
 		if (residuals[k] <= maxResidual) {
@@ -345,7 +339,7 @@ bool StarMergeGraph::SolveTranslations()
 		GlobalTranslationEstimator estimator;
 		std::vector<Point3> translations;
 		std::vector<REAL> residuals;
-		if (!RobustAverageGraduated(offsets, config.translationSigmaStart, config.translationSigma, config.robustRounds,
+		if (!RobustAverage(offsets, config.translationSigma, config.robustRounds,
 			[&](const std::vector<TranslationPair>& active, std::vector<Point3>& t) { return estimator.EstimateTranslations(active, numImages, t); },
 			[&](size_t i, const std::vector<Point3>& t) {
 				const TranslationPair& p = offsets[i];
@@ -359,7 +353,7 @@ bool StarMergeGraph::SolveTranslations()
 			return false;
 		}
 		// 4. the images the inlier offsets connect are placed
-		const REAL maxResidual = GemanMcClureInlierError(config.translationSigma);
+		const REAL maxResidual = kInlierSigmas * config.translationSigma;
 		std::vector<TranslationPair> inliers;
 		FOREACH(k, offsets) {
 			const bool inlier = residuals[k] <= maxResidual;
