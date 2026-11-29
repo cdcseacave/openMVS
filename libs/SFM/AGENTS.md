@@ -125,7 +125,7 @@ Design: `docs/design/GlobalSolver.md`.
 ```
 [Match, its closing round matching the pairs inside the STARs (MatchConfig::starNeighbours)]
 -> One STAR per image, itself and its best matched neighbours (BuildSceneStars, StarMerge.h)
--> Local reconstruction of every STAR around its centre, by ReconstructSubScene as a hierarchical block (ReconstructStar)
+-> Local reconstruction of every STAR by the star initializer around its centre, no resection (ReconstructStar)
 -> Merge on the image graph: rotation, scale, translation averaging, joint refinement, prune (StarMergeGraph.h)
 -> Scene::ReconstructFromPoses on the merged poses -> shared tail (final BA, weak-image filter with two-view corroboration, resection)
 ```

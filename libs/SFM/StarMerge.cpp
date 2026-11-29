@@ -20,6 +20,8 @@ using namespace SFM;
 
 namespace {
 
+// the observations an image of a STAR gives to its bundle adjustments, at most (BAConfig::maxObservationsPerImage)
+constexpr unsigned kStarObservationsPerImage = 200;
 // the points of a STAR its ray angles are measured on, at most (the points the centre sees, evenly thinned)
 constexpr size_t kMaxRayAnglePoints = 4096;
 
@@ -246,13 +248,29 @@ const char* SFM::ReconstructStar(const Scene& source, const IIndexArr& star, con
 	block.status.nState.set(Scene::Status::STATE::FEATURES_EXTRACTED);
 	block.status.nState.set(Scene::Status::STATE::MATCHED);
 
-	// reconstructed as a block of the hierarchical method, but around its centre and with every neighbour of
-	// enough inliers: the ray-angle discount of the star's evidence would refuse the short-baseline neighbours,
-	// whose rotations the merge needs
+	// the tracks the centre observes, built from every pair between the STAR's images: the points the poses of
+	// its neighbours are measured on; a track of neighbours only says nothing about the centre and costs as much
+	const IIndex centre = globalToLocal[star.front()];
+	BuildTracks(block, config.minPairWeight, config.trackConflictCfg);
+	TrackArr::IDX numTracks = 0;
+	for (Track& track : block.tracks)
+		if (std::any_of(track.observations.begin(), track.observations.end(), [centre](const Observation& obs) { return obs.imageID == centre; }))
+			block.tracks[numTracks++] = std::move(track);
+	block.tracks.resize(numTracks);
+	if (block.tracks.empty())
+		return "no tracks";
+
+	// the star initializer alone, around the centre: its neighbours placed by their relative poses with it,
+	// scaled against each other and bundle adjusted; no image is added by resection. Every neighbour of enough
+	// inliers is taken: the ray-angle discount of the star's evidence would refuse the short-baseline
+	// neighbours, whose rotations the merge needs. The bundle adjustments fit a few observations per image:
+	// a STAR is the start of the merge, which the reconstruction's own adjustments refine.
 	StarInitConfig initCfg(config.MakeStarInitConfig());
-	initCfg.referenceView = globalToLocal[star.front()];
+	initCfg.referenceView = centre;
 	initCfg.evidenceMinAngle = 0;
-	return ReconstructSubScene(block, config, initCfg, config.MakeResectionConfig());
+	initCfg.baConfig.maxObservationsPerImage = kStarObservationsPerImage;
+	initCfg.baConfig.minObservationsForCap = 0;
+	return StarInitializer::Initialize(block, initCfg) ? NULL : "star initialization failed";
 }
 
 bool SFM::MergeStars(Scene& scene, const ReconstructionConfig& config, const StarMembership& membership)

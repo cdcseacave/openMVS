@@ -171,11 +171,10 @@ struct SFM_API ReconstructionConfig {
 			 importCfg.importPosesMode == PoseImportMode::POSES);
 	}
 
-	// The star initializer's and the resection's configuration of every stage that reconstructs with them:
-	// initCfg and resectionCfg with what the reconstruction decides for them (the bundle adjustments derived
-	// from baConfig and baIntrinsicFlags, the evidence angle, the pair weighting the scene was weighted with)
+	// The star initializer's configuration of every stage that starts from a star (a block of the hierarchical
+	// method, a STAR of the star merge): initCfg with what the reconstruction decides for it (the bundle
+	// adjustment, the evidence angle, the pair weighting the scene was weighted with)
 	StarInitConfig MakeStarInitConfig() const;
-	ResectionConfig MakeResectionConfig() const;
 };
 
 // Translate ReconstructionConfig's intrinsic flags (baIntrinsicFlags) into the matching
@@ -186,14 +185,6 @@ SFM_API void SetBAIntrinsicFlags(BAConfig& baCfg, unsigned baIntrinsicFlags);
 // following at ReconstructionConfig::relativeTranslationSigmaFactor times it, so that every bundle
 // adjustment the reconstruction derives hears the verified pairs on the same terms
 SFM_API void SetBAPairConstraints(BAConfig& baCfg, float relativeRotationSigma);
-
-// Reconstruct a sub-scene on its own (a block of the hierarchical method, a STAR of the star merge): build its
-// tracks, initialize it with the star initializer, register the rest of its images by resection and filter its
-// tracks at the reconstruction's bars. initCfg and resectionCfg are config's (MakeStarInitConfig,
-// MakeResectionConfig) with the caller's choices (the seed or reference views).
-// Returns NULL, or what failed ("no tracks" or "star initialization failed"), the scene left as that step left it.
-SFM_API const char* ReconstructSubScene(Scene& scene, const ReconstructionConfig& config,
-	const StarInitConfig& initCfg, const ResectionConfig& resectionCfg);
 
 
 // Scene contains all data for a Structure-from-Motion reconstruction:

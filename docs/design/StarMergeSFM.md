@@ -11,8 +11,8 @@ Scene::Reconstruct
   Scene::ReconstructStarMerge
     1. BuildSceneStars             one STAR per image                                   StarMerge.h
     2. MergeStars
-         ReconstructStar           every STAR on its own, as a block of the
-                                   hierarchical method, around its centre               StarMerge.h
+         ReconstructStar           every STAR on its own: the star initializer
+                                   around its centre                                    StarMerge.h
          StarMergeGraph::Solve     rotations, scales, translations,
                                    joint refinement, prune                              StarMergeGraph.h
     3. ReconstructFromPoses        structure and bundle adjustment on the merged poses  Scene.cpp
@@ -32,8 +32,9 @@ What the method shares with the others:
 
 | Shared code | Use |
 |---|---|
-| `ReconstructSubScene` (`Scene.cpp`) | the reconstruction of a sub-scene on its own: tracks, star initializer, resection, track filter. A block of the hierarchical method and a STAR both go through it, with their own `StarInitConfig` |
-| `ReconstructionConfig::MakeStarInitConfig`, `MakeResectionConfig` | the star initializer's and the resection's configuration as the reconstruction derives them, for every stage |
+| `StarInitializer::Initialize` | the reconstruction of a STAR: the star a block of the hierarchical method starts from, here with the STAR's centre as its reference view |
+| `ReconstructionConfig::MakeStarInitConfig` | the star initializer's configuration as the reconstruction derives it, for a block and for a STAR |
+| `BAConfig::maxObservationsPerImage`, `minObservationsForCap` | the observation budget of the bundle adjustments, which a STAR sets to 200 per image, always applied. Its tie-break is drawn from the observation counts of the scene and of the solve, so a solve does not depend on the solves other threads ran before it |
 | `Scene::ReconstructFromPoses` | the structure and the bundle adjustments on posed images; `ReconstructKnownPoses` is the import checks followed by it |
 | `StarInitConfig::referenceView` | the reference view given instead of chosen (a STAR's centre) |
 | `StarInitConfig::evidenceMinAngle` 0 | every inlier of a pair counts as star evidence |
@@ -61,10 +62,14 @@ The STARs are built once, from the pairs the scene holds when the reconstruction
 
 ## 2. The local reconstructions
 
-`ReconstructStar` cuts a STAR out of the matched scene as a scene of its own: its images (features shared with the source, which is not changed) and the pairs between them, the local images by scene ID ascending. `ReconstructSubScene` reconstructs it as it reconstructs a block of the hierarchical method. Two settings differ:
+`ReconstructStar` cuts a STAR out of the matched scene as a scene of its own: its images (features shared with the source, which is not changed) and the pairs between them, the local images by scene ID ascending. The star initializer alone reconstructs it: the neighbours are placed by their relative poses with the centre, scaled against each other and bundle adjusted. No image is added by resection, so a STAR holds the centre and images matched with it, nothing else.
 
-- the star initializer's reference view is the centre (`referenceView`). A STAR whose centre cannot carry the star fails and takes no part in the merge;
-- every inlier of a pair counts as evidence (`evidenceMinAngle` 0). The ray-angle discount of a block's star refuses the short-baseline neighbours, whose rotations the merge needs.
+| Setting | Value | Why |
+|---|---|---|
+| Tracks | the ones the centre observes, built from every pair between the STAR's images | the points the neighbours' poses are measured on. A track of neighbours only says nothing about the centre and costs as much. The pairs between neighbours stay: they complete the centre's tracks, which is what fixes the neighbours' scales against each other |
+| Reference view | the centre (`StarInitConfig::referenceView`) | a STAR whose centre cannot carry the star fails and takes no part in the merge |
+| Evidence | every inlier of a pair (`evidenceMinAngle` 0) | the ray-angle discount of a block's star refuses the short-baseline neighbours, whose rotations the merge needs |
+| Bundle adjustments | 200 observations per image (`kStarObservationsPerImage`) | a STAR is the start of the merge, which the reconstruction's own adjustments refine |
 
 `MergeStars` runs the STARs as tasks of the scene's thread pool, each single-threaded. A reconstructed STAR is reduced at once to its record of the merge (`StarMergeGraph::Star`) and freed, so memory does not grow with the number of STARs. The record holds, per posed image, its pose in the STAR's frame, its support (inlier observations) and its ray angle: the median, over the STAR's points that project inside the centre image (4096 at the most, evenly thinned), of the angle between the image's ray and the centre's. A STAR is unusable when its reconstruction failed, when it did not pose its centre and one more image, or when no point projects inside the centre image.
 
@@ -128,11 +133,13 @@ The synthetic cases are in `apps/Tests/TestsSFMStarMerge.cpp` (run by `Tests 1`)
 - STARs chosen by the matching and kept for the reconstruction: a second definition of the membership, which a saved matched scene cannot reproduce.
 - The gauge of the solves and the main component of the prune tied to one fixed image: a weakly tied first image would prune everything else.
 - A separate camera projection in the merge for the ray angles: the block's own cameras are used, so every camera model works.
+- The resection inside a STAR (a STAR reconstructed as a block of the hierarchical method): the same final models at 12 times the processor time of the local stage on b68e320e (269 images, dense matches).
+- The bundle adjustments of a STAR over all its observations: 6.5 times the time of the 200 per image, and STARs that agree no better in the merge.
+- Only the pairs of the centre in a STAR: three times faster again, but the scales of a STAR's neighbours then disagree across STARs (2024 of 2311 scale equations inliers on b68e320e against 2376 of 2378).
 
 ## Open items
 
 - **Hard scenes.** The two real scenes measured are ones the hierarchical solver reconstructs too; the method has no measurement here on captures that solver fails on, nor with the dense matcher. Its bars (25 neighbours, the thresholds of the merge, the corroboration angle) are the ones the method was designed with.
-- **STARs without the resection.** On House the star initializer alone poses 8.8 of the 26 images of a STAR, the resection 24.6; without it the local stage takes 14 s instead of 80 s, the merge registers 83 of the 96 images (430 image pairs instead of 1418) and the final model is the same. Not chosen: the merge of a hard scene lives on the redundancy of its edges, and that is not measured.
 - **STARs of the matching time.** On House 21% of the neighbours differ between the STARs the closing round matched and the STARs the reconstruction builds (502 of 2400), and 6% of the pairs inside the latter were never attempted. Reconstructed with the former, a STAR poses 22.5 images instead of 24.6 and the final model is the same.
 - **Look-alike places.** Two frames of different places that share a distinctive structure pass the two-view verification; in one STAR they give a consistent local reconstruction and the merge folds the two places together. The prune does not catch a well tied wrong STAR.
 - **Pruned cameras with few matches.** A pruned camera comes back only through the tail's resection.

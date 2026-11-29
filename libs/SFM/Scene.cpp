@@ -66,31 +66,6 @@ StarInitConfig ReconstructionConfig::MakeStarInitConfig() const
 	return cfg;
 }
 
-ResectionConfig ReconstructionConfig::MakeResectionConfig() const
-{
-	ResectionConfig cfg = resectionCfg;
-	cfg.pairsWeighting = matchCfg.weightingCfg;
-	BAConfig baCfg = baConfig;
-	SetBAIntrinsicFlags(baCfg, baIntrinsicFlags);
-	cfg.DeriveBAConfigs(baCfg);
-	return cfg;
-}
-
-const char* SFM::ReconstructSubScene(Scene& scene, const ReconstructionConfig& config,
-	const StarInitConfig& initCfg, const ResectionConfig& resectionCfg)
-{
-	BuildTracks(scene, config.minPairWeight, config.trackConflictCfg);
-	if (scene.tracks.empty())
-		return "no tracks";
-	if (!StarInitializer::Initialize(scene, initCfg))
-		return "star initialization failed";
-	// Incrementally resect images into the reconstruction
-	Resection resection(scene, resectionCfg);
-	resection.RegisterImages();
-	FilterTracks(scene, config.maxReprojError, config.minAngleThreshold, config.multDepthNear, config.multDepthFar);
-	return NULL;
-}
-
 void SFM::AdjustMergedScene(Scene& scene, const ReconstructionConfig& cfg)
 {
 	TD_TIMER_STARTD();
@@ -744,6 +719,16 @@ void ExportMatchingCSVs(const Scene& scene, const ReconstructionConfig& config)
 		VERBOSE("warning: failed to export image pairs to CSV file '%s'", config.exportPairsCSV.c_str());
 }
 
+ResectionConfig PrepareResectionConfig(const ReconstructionConfig& config)
+{
+	ResectionConfig resectionCfg = config.resectionCfg;
+	resectionCfg.pairsWeighting = config.matchCfg.weightingCfg;
+	BAConfig resectionBaCfg = config.baConfig;
+	SetBAIntrinsicFlags(resectionBaCfg, config.baIntrinsicFlags);
+	resectionCfg.DeriveBAConfigs(resectionBaCfg);
+	return resectionCfg;
+}
+
 // The posed images a reconstruction from poses needs to start (ReconstructFromPoses): a sanity share of the
 // images, at least two
 unsigned MinPosedImages(size_t numImages)
@@ -957,7 +942,8 @@ bool Scene::Reconstruct(const String& source, const ReconstructionConfig& config
 	if (cfg.starMergeCfg.enabled)
 		weakImageCfg.maxCorroborationAngle = cfg.starMergeCfg.corroborationAngle;
 	const RemovedImages removed = FilterWeaklyConnectedImages(*this, weakImageCfg);
-	Resection resection(*this, cfg.MakeResectionConfig());
+	const ResectionConfig resectionCfg = PrepareResectionConfig(cfg);
+	Resection resection(*this, resectionCfg);
 	resection.ImagesRemoved(removed);
 	if (resection.RegisterImages())
 		FilterWeaklyConnectedImages(*this, weakImageCfg);
@@ -1010,16 +996,28 @@ bool Scene::ReconstructHierarchical(const ReconstructionConfig& config, const II
 	std::vector<Scene>& subScenes = sceneBlocks.blocks;
 	const std::vector<IIndexArr>& localToGlobals = sceneBlocks.localToGlobal;
 
-	const ResectionConfig resectionCfg = config.MakeResectionConfig();
+	const ResectionConfig resectionCfg = PrepareResectionConfig(config);
 
 	// 2. Reconstruct each sub-scene in parallel
 	threadPool.detach_loop(IIndex(0), (IIndex)subScenes.size(), [&](IIndex i) {
 		Scene& subScene = subScenes[i];
 		DEBUG("Reconstructing sub-scene %u with %u images...", i, subScene.images.size());
+
+		// Build tracks
+		BuildTracks(subScene, config.minPairWeight, config.trackConflictCfg);
+
+		// Initialize with star initializer
 		StarInitConfig initCfg = config.MakeStarInitConfig();
 		initCfg.seedViews = SubSceneSeedViews(seeds, localToGlobals, i);
-		if (const char* failure = ReconstructSubScene(subScene, config, initCfg, resectionCfg))
-			VERBOSE("error: sub-scene %u: %s (skipping)", i, failure);
+		if (!StarInitializer::Initialize(subScene, initCfg)) {
+			VERBOSE("error: star initialization failed for sub-scene %u (skipping)", i);
+			return;
+		}
+
+		// Incrementally resect images into the reconstruction
+		Resection resection(subScene, resectionCfg);
+		resection.RegisterImages();
+		FilterTracks(subScene, config.maxReprojError, config.minAngleThreshold, config.multDepthNear, config.multDepthFar);
 	});
 	threadPool.wait();
 

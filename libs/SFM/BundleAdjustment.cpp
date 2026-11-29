@@ -632,11 +632,6 @@ inline uint32_t ObservationCapCell(const Image& img, const cv::KeyPoint& kp, uns
 	return y*gridSize + x;
 }
 
-// Seed of the tie-break drawn below, advanced on every solve: successive adjustments of one
-// reconstruction then take different subsets of the equally ranked observations, so that over a
-// whole reconstruction most of them take part in some solve rather than the same ones every time.
-std::atomic<uint32_t> observationCapSeed{0};
-
 // Decide which observations of each over-budget image take part in the solve: bucket the image's
 // observations on a sqrt(cap) x sqrt(cap) grid scaled to the image and take them round-robin across
 // the cells, which is what spreads the survivors over the frame instead of leaving whole regions of
@@ -699,7 +694,11 @@ ObservationCapStats BuildObservationCap(const Scene& scene, unsigned cap, unsign
 	// [dense | cell | inverted track length | drawn key | keypoint index], so sorting it splits an
 	// image's candidates by kind, groups each kind by cell, and orders each cell as described above
 	const unsigned gridSize = CLAMP((unsigned)CEIL2INT(SQRT((float)cap)), 1u, 256u);
-	std::mt19937 rnd(observationCapSeed.fetch_add(1));
+	// the tie-break is drawn from the observations the scene and this solve hold: successive adjustments of
+	// one reconstruction, between which tracks are triangulated and filtered, then take different subsets
+	// of the equally ranked observations, so that over a whole reconstruction most of them take part in some
+	// solve, while a solve of a given scene draws the same ones whenever and on whichever thread it runs
+	std::mt19937 rnd(sceneObservations + stats.numObservations);
 	obsCap.keep.resize(numImages);
 	std::vector<std::vector<uint64_t>> candidates(numImages);
 	FOREACH(imgID, scene.images) {

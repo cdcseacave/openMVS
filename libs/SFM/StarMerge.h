@@ -28,9 +28,10 @@ struct SFM_API ReconstructionConfig;
  * Star merge -- the STARs and their local reconstructions (docs/design/StarMergeSFM.md)
  *
  * The reconstruction method of Scene::ReconstructStarMerge: every image is the centre of a STAR, itself and
- * its best matched neighbours; each STAR is reconstructed on its own, as a block of the hierarchical method
- * is (ReconstructSubScene), with its centre as the reference view; and the local reconstructions are merged
- * by one solve over the image graph (StarMergeGraph) instead of being grown into each other.
+ * its best matched neighbours; each STAR is reconstructed on its own by the star initializer, with its centre
+ * as the reference view: the neighbours are placed by their relative poses with the centre, nothing is added
+ * by resection; and the local reconstructions are merged by one solve over the image graph (StarMergeGraph)
+ * instead of being grown into each other.
  */
 
 // A matched image pair and what it is worth to the membership of a STAR
@@ -79,8 +80,9 @@ struct SFM_API StarMergeConfig
 
 // The local reconstruction of one STAR: its images (poses invalidated, features shared with the source, which is
 // not changed) and the source's pairs between them as a scene of its own, single-threaded, its local images by
-// scene ID ascending (localToGlobal), reconstructed by ReconstructSubScene with the star initializer's reference
-// view fixed at the centre, star[0], and its neighbours admitted by inlier count (StarInitConfig::evidenceMinAngle 0).
+// scene ID ascending (localToGlobal). Its tracks are the ones the centre, star[0], observes; the star initializer
+// reconstructs it with the centre as its reference view, the neighbours admitted by inlier count
+// (StarInitConfig::evidenceMinAngle 0) and its bundle adjustments held to a few observations per image.
 // Returns NULL, or what failed (the block then holds whatever the failed step left).
 SFM_API const char* ReconstructStar(const Scene& source, const IIndexArr& star, const ReconstructionConfig& config,
 	Scene& block, IIndexArr& localToGlobal);
