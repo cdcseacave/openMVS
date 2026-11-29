@@ -123,7 +123,7 @@ Design: `docs/design/GlobalSolver.md`.
 
 ### Star-Merge Reconstruction (`Scene::ReconstructStarMerge`, `StarMergeConfig::enabled`)
 ```
-[Match, its closing round matching the pairs inside the STARs (MatchConfig::starNeighbours)]
+[Match]
 -> One STAR per image, itself and its best matched neighbours (BuildSceneStars, StarMerge.h)
 -> Local reconstruction of every STAR by the star initializer around its centre, no resection (ReconstructStar)
 -> Merge on the image graph: rotation averaging, centres and STAR scales by a walk and a joint refinement, prune (StarMergeGraph.h)

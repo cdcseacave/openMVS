@@ -6,7 +6,7 @@
 
 ```
 Scene::Reconstruct
-  ExtractFeatures, MatchPairs      matching; its closing round matches the pairs inside the STARs
+  ExtractFeatures, MatchPairs      matching (unchanged)
   view-graph filters               triplet scores, contradiction cut (unchanged)
   Scene::ReconstructStarMerge
     1. BuildSceneStars             one STAR per image                                   StarMerge.h
@@ -25,7 +25,7 @@ The method is opt-in: `ReconstructionConfig::starMergeCfg.enabled`, `CreateStruc
 
 | File | Content |
 |---|---|
-| `StarMerge.h/.cpp` | the STARs (`BuildStarMembership`, `ScoreScenePairs`, `BuildSceneStars`, `CollectStarPairs`), `StarMergeConfig`, the local reconstruction of a STAR (`ReconstructStar`) and the method on a matched scene (`MergeStars`) |
+| `StarMerge.h/.cpp` | the STARs (`BuildStarMembership`, `ScoreScenePairs`, `BuildSceneStars`), `StarMergeConfig`, the local reconstruction of a STAR (`ReconstructStar`) and the method on a matched scene (`MergeStars`) |
 | `StarMergeGraph.h/.cpp` | the merge: `StarMergeGraphConfig` and `StarMergeGraph` (edges, rotations, the walk and the joint refinement of the centres and STAR scales, prune) |
 
 What the method shares with the others:
@@ -38,7 +38,6 @@ What the method shares with the others:
 | `Scene::ReconstructFromPoses` | the structure and the bundle adjustments on posed images; `ReconstructKnownPoses` is the import checks followed by it |
 | `StarInitConfig::referenceView` | the reference view given instead of chosen (a STAR's centre) |
 | `StarInitConfig::evidenceMinAngle` 0 | every inlier of a pair counts as star evidence |
-| `MatchConfig::starNeighbours`, `PairsMatcher::CollectStarClosurePairs` | the closing round of the matching |
 | `WeakImageFilterConfig::maxCorroborationAngle` (`Track.cpp`: `CorroborateImages`) | the two-view corroboration of the weak-image filter |
 | `GlobalRotationEstimator` | the rotations of the merge |
 | `DisjointSet::GetLargestComponentRoot` | the largest component, in the merge and in the weak-image filter |
@@ -56,8 +55,6 @@ What the method shares with the others:
 | Order | STARs by size descending, equal sizes by centre descending: the order the merge accumulates in |
 
 The STARs are built once, from the pairs the scene holds when the reconstruction starts, after the view-graph filters: a pair the contradiction cut removed joins no STAR. A run from images and a run from a saved matched scene build the same STARs.
-
-**The closing round of the matching.** A local reconstruction wants the pairs among all the images of a STAR, not only the ones the candidate rounds proposed. With `MatchConfig::starNeighbours` set (by `Scene::Reconstruct`, to `maxNeighbours`), `PairsMatcher::Match` builds the STARs of the pairs its rounds stored and matches every pair inside them that no round attempted (`CollectStarClosurePairs`), with the same features and the same dense-matcher session. A `--match-images-only` run with `--star-merge 1` stores those pairs too.
 
 ## 2. The local reconstructions
 
@@ -115,7 +112,7 @@ CreateStructure images/ -o scene.sfm --dense-matcher roma2 --match-mode 4 --star
 
 ## Diagnostics
 
-The log reports the membership (STARs, mean size, images over the cap, pairs put back), the closing round of the matching, how many local reconstructions are usable, and how many images the merge registered and pruned. At debug verbosity it adds the counts of unusable STARs and of unregistered images by reason, and at `-v 2` one line per STAR. The local reconstructions run with their debug lines off, since hundreds of them run in parallel.
+The log reports the membership (STARs, mean size, images over the cap, pairs put back), how many local reconstructions are usable, and how many images the merge registered and pruned. At debug verbosity it adds the counts of unusable STARs and of unregistered images by reason, and at `-v 2` one line per STAR. The local reconstructions run with their debug lines off, since hundreds of them run in parallel.
 
 ## Validation
 
@@ -130,7 +127,7 @@ The synthetic cases are in `apps/Tests/TestsSFMStarMerge.cpp` (run by `Tests 1`)
 
 ## Rejected alternatives
 
-- STARs chosen by the matching and kept for the reconstruction: a second definition of the membership, which a saved matched scene cannot reproduce.
+- A closing round of the matching, which matches every pair inside the STARs that the candidate rounds did not propose: no gain in registered images or pose score on five captures (reloads of a matched scene with it against one without: b68e320e 0.9985 against 0.9987, Truck 0.9930 against 0.9926, 935c0f53 0.9923 against 0.9915, dd20ce7c 0.9969 against 0.9968; from images on 5992d620 0.9634 against 0.9708), and the matching of dd20ce7c (597 images) took 64 minutes with it. The matching is the one every method uses; the STARs are built from the pairs it stores.
 - The gauge of the solves and the main component of the prune tied to one fixed image: a weakly tied first image would prune everything else.
 - A separate camera projection in the merge for the ray angles: the block's own cameras are used, so every camera model works.
 - Scale averaging and translation averaging before the joint refinement (robust averaging of the STAR scale ratios, then of the centre offsets, each at a sigma narrowing from wide to tight): the same registered images and pose scores on the six captures measured (b68e320e, Truck, 935c0f53, dd20ce7c, 5992d620, 8d2f4877) as the walk alone, for two more solves and their thresholds.
@@ -141,8 +138,6 @@ The synthetic cases are in `apps/Tests/TestsSFMStarMerge.cpp` (run by `Tests 1`)
 ## Open items
 
 - **Hard scenes.** The two real scenes measured are ones the hierarchical solver reconstructs too; the method has no measurement here on captures that solver fails on, nor with the dense matcher. Its bars (25 neighbours, the thresholds of the merge, the corroboration angle) are the ones the method was designed with.
-- **STARs of the matching time.** On House 21% of the neighbours differ between the STARs the closing round matched and the STARs the reconstruction builds (502 of 2400), and 6% of the pairs inside the latter were never attempted. Reconstructed with the former, a STAR poses 22.5 images instead of 24.6 and the final model is the same.
 - **Look-alike places.** Two frames of different places that share a distinctive structure pass the two-view verification; in one STAR they give a consistent local reconstruction and the merge folds the two places together. The prune does not catch a well tied wrong STAR.
 - **Pruned cameras with few matches.** A pruned camera comes back only through the tail's resection.
 - **Neighbour cap by score only.** A sequence gets no preference for neighbours close in capture order.
-- **Cost of the closing round.** Up to `maxNeighbours^2 / 2` pairs per image are matched on top of the candidate rounds.

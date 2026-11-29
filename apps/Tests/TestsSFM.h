@@ -535,12 +535,8 @@ bool HierarchicalCameraAlignmentTest();
 // TestsSFMStarMerge.cpp ---------------------------------------
 
 // The STARs of the star merge: the membership rule on scored pairs (a chain, a tie at the neighbour cap, the connectivity
-// repair, several components), the pairs inside the STARs and the scores of a scene's pairs
+// repair, several components) and the scores of a scene's pairs
 bool StarMembershipTest();
-
-// The closing round of the matching (MatchConfig::starNeighbours): a ring of pairs closed by the pairs inside its STARs
-// holds what one pass over all of them stores
-bool StarClosureMatchTest();
 
 // The local reconstruction of a STAR admits its neighbours by their inliers, where the evidence by ray angle refuses a
 // short-baseline spoke

@@ -63,9 +63,6 @@ SFM_API std::vector<ScoredPair> ScoreScenePairs(const Scene& scene, int gridSize
 
 // The STARs of a matched scene: the rule on the scores of its pairs
 SFM_API StarMembership BuildSceneStars(const Scene& scene, unsigned maxNeighbours, int gridSize);
-
-// Every image pair inside a STAR, the pairs of two of its neighbours included, once, in (ID1,ID2) order
-SFM_API PairIdxArr CollectStarPairs(const StarMembership& membership);
 /*----------------------------------------------------------------*/
 
 struct SFM_API StarMergeConfig

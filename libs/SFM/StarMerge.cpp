@@ -191,20 +191,6 @@ StarMembership SFM::BuildSceneStars(const Scene& scene, unsigned maxNeighbours, 
 		scene.pairs.size(), membership.numCapped, maxNeighbours, membership.numRepairs);
 	return membership;
 }
-
-PairIdxArr SFM::CollectStarPairs(const StarMembership& membership)
-{
-	std::unordered_set<PairIdx> unique;
-	for (const IIndexArr& star : membership.stars)
-		FOREACH(i, star)
-			for (IIndex j = i + 1; j < star.size(); ++j)
-				unique.insert(MakePairIdx(star[i], star[j]));
-	PairIdxArr pairs(0, (PairIdxArr::IDX)unique.size());
-	for (const PairIdx& pair : unique)
-		pairs.push_back(pair);
-	pairs.Sort();
-	return pairs;
-}
 /*----------------------------------------------------------------*/
 
 

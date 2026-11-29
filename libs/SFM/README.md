@@ -521,7 +521,7 @@ The log line it emits -- median and maximum camera-center delta, median and maxi
 The star merge combines local solutions differently from the hierarchical solver: instead of disjoint clusters grown and placed through seams, every image is the centre of a **STAR** (itself plus up to 25 neighbours), each STAR is reconstructed on its own by the star initializer a hierarchical block starts from, around its centre and without resection, and the overlapping local reconstructions are merged by one solve over the image graph.
 
 ```
-matching, its closing round matching the pairs inside the STARs   (MatchConfig::starNeighbours)
+matching (the one every method uses)
   -> one STAR per image from the matched pairs                     (BuildSceneStars, StarMerge.h)
   -> local reconstruction of every STAR around its centre          (ReconstructStar, StarMerge.h)
   -> merge: rotation averaging, centres and STAR scales by a

@@ -2,12 +2,11 @@
  * TestsSFMStarMerge.cpp
  *
  * Tests of the star merge (Scene::ReconstructStarMerge, docs/design/StarMergeSFM.md), in the order the method
- * runs: the STARs, the closing round of the matching, the local reconstruction of a STAR, the merge, the method
- * end to end, and the two-view corroboration of the final weak-image filter. All synthetic.
+ * runs: the STARs, the local reconstruction of a STAR, the merge, the method end to end, and the two-view
+ * corroboration of the final weak-image filter. All synthetic.
  */
 
 #include "../../libs/SFM.h"
-#include "../../libs/SFM/PairsMatcher.h"
 #include "../../libs/SFM/PairsWeighting.h"
 #include "../../libs/SFM/StarMerge.h"
 #include "Tests.h"
@@ -70,11 +69,10 @@ ReconstructionConfig ExactIntrinsicsConfig()
 
 
 // ===============================================================================
-// The STARs (BuildStarMembership, ScoreScenePairs, CollectStarPairs)
+// The STARs (BuildStarMembership, ScoreScenePairs)
 // ===============================================================================
 
-// The membership rule on synthetic scored pairs: the STARs of a chain and the pairs inside them, the neighbour
-// cap with a tie at its boundary, the repair of two cliques the caps split, a graph of several components, and
+// The membership rule on synthetic scored pairs: the STARs of a chain, the neighbour cap with a tie at its boundary, the repair of two cliques the caps split, a graph of several components, and
 // the scores of a scene's pairs
 bool StarMembershipTest()
 {
@@ -84,10 +82,6 @@ bool StarMembershipTest()
 	TEST_CHECK(m.stars.size() == 4 && StarOf(m, 2) == Indices({2, 1, 3}) && StarOf(m, 1) == Indices({1, 0, 2}) &&
 		StarOf(m, 3) == Indices({3, 2}) && StarOf(m, 0) == Indices({0, 1}), "chain: the STARs");
 	TEST_CHECK(m.stars[0].front() == 2 && m.stars[1].front() == 1 && m.stars[2].front() == 3 && m.stars[3].front() == 0, "chain: the order of the STARs");
-	const PairIdxArr pairs(CollectStarPairs(m));
-	const PairIdx expectedPairs[] = {MakePairIdx(0, 1), MakePairIdx(0, 2), MakePairIdx(1, 2), MakePairIdx(1, 3), MakePairIdx(2, 3)};
-	TEST_CHECK(pairs.size() == 5 && std::equal(pairs.begin(), pairs.end(), expectedPairs),
-		"CollectStarPairs gave %u pairs, not each of the 5 pairs inside the STARs once, in order", (unsigned)pairs.size());
 
 	// cap 25 with a tie at the boundary: image 0 sees 27 images, the last three at an equal score, cut by ID ascending
 	std::vector<ScoredPair> ties;
@@ -147,86 +141,6 @@ bool StarMembershipTest()
 	const StarMembership stars = BuildSceneStars(scene, 3, gridSize);
 	TEST_CHECK(stars.stars == BuildStarMembership(scene.images.size(), scores, 3).stars && stars.numCapped > 0, "the STARs of the scene are not the rule on its scores");
 	return scope.Pass("chain, tie at the cap, connectivity repair, components, pair scores");
-}
-/*----------------------------------------------------------------*/
-
-
-// ===============================================================================
-// The closing round of the matching (MatchConfig::starNeighbours)
-// ===============================================================================
-
-// Five images, each point seen by four of them. A SEQUENTIAL pass matches the ring of the five consecutive pairs;
-// the STAR of every image is then itself and its two ring neighbours, and the closing round matches the pair of
-// those two: the five remaining pairs. The scene holds what one EXHAUSTIVE pass stores -- pairs, matches, feature
-// IDs -- and no pair is matched twice (deterministic: brute-force matcher, one thread, no geometric verification).
-bool StarClosureMatchTest()
-{
-	TestScope scope("StarClosureMatchTest");
-	const auto MakeScene = [](Scene& scene) {
-		scene.cameras.emplace_back(new PinholeCamera(cv::Size(640, 480), 400, 400, 320, 240));
-		std::mt19937 rng(7);
-		std::uniform_real_distribution<float> x(10.f, 630.f), y(10.f, 470.f);
-		std::uniform_int_distribution<int> byte(0, 255);
-		constexpr unsigned numImages = 5, numPoints = 60;
-		cv::Mat pointDescriptors((int)numPoints, 128, CV_8U);
-		for (int r = 0; r < pointDescriptors.rows; ++r)
-			for (int c = 0; c < pointDescriptors.cols; ++c)
-				pointDescriptors.at<uint8_t>(r, c) = (uint8_t)byte(rng);
-		for (unsigned i = 0; i < numImages; ++i) {
-			Image& img = scene.images.emplace_back((IIndex)i, String::FormatString("%u.jpg", i), Pose3D(), 0u, scene.cameras[0]);
-			std::vector<int> rows;
-			for (unsigned p = 0; p < numPoints; ++p)
-				if ((p * 7 + i * 3) % 5 != 0) {
-					img.keypoints.emplace_back(x(rng), y(rng), 10.f);
-					rows.push_back((int)p);
-				}
-			img.descriptors.create((int)rows.size(), 128, CV_8U);
-			for (size_t k = 0; k < rows.size(); ++k)
-				pointDescriptors.row(rows[k]).copyTo(img.descriptors.row((int)k));
-		}
-		scene.status.nState.set(Scene::Status::STATE::FEATURES_EXTRACTED);
-		scene.status.nFeaturesType = FeatureType::SIFT;
-	};
-	MatchConfig config;
-	config.maxEpipolarError = 0;
-	config.minTriangulationAngle = 0;
-	config.reprojThreshold = 0;
-	config.minMatches = 10;
-	config.matchDistance = FLT_MAX;
-	config.descriptorsAreBinary = false;
-	config.useFlannMatcher = false;
-	config.verificationFeedback = false;
-	Scene exhaustive(1), sequential(1), closed(1);
-	MakeScene(exhaustive);
-	MakeScene(sequential);
-	MakeScene(closed);
-	bool bFatal = false;
-	config.mode = MatchConfig::EXHAUSTIVE;
-	TEST_CHECK(PairsMatcher(exhaustive, config).Match(bFatal) == 10 && !bFatal, "one EXHAUSTIVE pass did not store the 10 pairs");
-	config.mode = MatchConfig::SEQUENTIAL;
-	config.matchSequenceOverlap = 1;
-	TEST_CHECK(PairsMatcher(sequential, config).Match(bFatal) == 5 && !bFatal, "the SEQUENTIAL pass did not store the 5 pairs of the ring");
-	config.starNeighbours = 2;
-	{
-		LogCapture log;
-		TEST_CHECK(PairsMatcher(closed, config).Match(bFatal) == 10 && !bFatal, "the closing round did not bring the scene to 10 pairs");
-		TEST_CHECK(log.Contains("Star closure: 5 pairs inside the STARs matched, 5 stored (5 pairs before)"), "the closing round did not match exactly the 5 pairs the ring left");
-	}
-	// the rounds store the pairs in another order than one pass: compare them in (ID1,ID2) order
-	for (Scene* scene : {&exhaustive, &closed})
-		std::sort(scene->pairs.begin(), scene->pairs.end(), [](const ImagePair& a, const ImagePair& b) {
-			return a.ID1 != b.ID1 ? a.ID1 < b.ID1 : a.ID2 < b.ID2;
-		});
-	FOREACH(i, exhaustive.images)
-		TEST_CHECK(exhaustive.images[i].keypoints.size() == closed.images[i].keypoints.size(), "image %u: the keypoints differ", (unsigned)i);
-	FOREACH(p, exhaustive.pairs) {
-		const ImagePair& a = exhaustive.pairs[p];
-		const ImagePair& b = closed.pairs[p];
-		TEST_CHECK(a.ID1 == b.ID1 && a.ID2 == b.ID2 && a.numFilteredInliers == b.numFilteredInliers && a.matches.size() == b.matches.size() &&
-			std::equal(a.matches.begin(), a.matches.end(), b.matches.begin(), [](const DMatch& x, const DMatch& y) { return x.queryIdx == y.queryIdx && x.trainIdx == y.trainIdx; }),
-			"pair %u (%u,%u) differs from the one of the EXHAUSTIVE pass", (unsigned)p, a.ID1, a.ID2);
-	}
-	return scope.Pass("a ring of 5 pairs closed by the 5 pairs inside its STARs: the store of one pass over the 10");
 }
 /*----------------------------------------------------------------*/
 

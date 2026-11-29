@@ -817,9 +817,6 @@ bool Scene::Reconstruct(const String& source, const ReconstructionConfig& config
 		cfg.initCfg.refineFocalLength = false;
 		VERBOSE("Focal length forced at %g px: kept by the star initializer, refined by bundle adjustment", cfg.importCfg.focalLength);
 	}
-	// the star merge has the matching close its STARs: the pairs inside them that the candidate rounds did not propose
-	if (cfg.starMergeCfg.enabled && !cfg.HasKnownPoses())
-		cfg.matchCfg.starNeighbours = cfg.starMergeCfg.maxNeighbours;
 
 	if (!source.empty()) {
 		// Start a new reconstruction from the source list or folder of images
