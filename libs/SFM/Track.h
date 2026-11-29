@@ -238,9 +238,10 @@ struct SFM_API WeakImageFilterConfig {
 	// Two-view corroboration, in degrees (0 = off): an image is kept, whatever its structure, when two verified
 	// pairs join it to settled images and agree with the pose the model gives it within this angle (rotation
 	// and baseline direction, PairDisagreement::Within). Settled are the images the filter keeps on their own
-	// structure (the tiers passed, in the largest covisibility component on entry) and the ones corroborated
-	// before: a pose joined to the model by two-view geometry alone (a merged pose of the star merge) holds no
-	// track of three views, so every stage of the filter would judge it by structure it does not have.
+	// structure (the tiers passed, in the largest covisibility component on entry); a corroborated image
+	// vouches for no other. A pose joined to the model by two-view geometry alone (a merged pose of the star
+	// merge) holds no track of three views, so every stage of the filter would judge it by structure it does
+	// not have.
 	float maxCorroborationAngle{0.f};
 };
 SFM_API RemovedImages FilterWeaklyConnectedImages(Scene& scene, const WeakImageFilterConfig& config = WeakImageFilterConfig());

@@ -754,11 +754,10 @@ static CutJunctionMap MeasureCutJunctions(const Scene& scene, const std::vector<
 }
 
 // The images kept on the word of their verified pairs (WeakImageFilterConfig::maxCorroborationAngle), 1 per such
-// image; none at an angle of 0. Settled starts as the images that pass the tier verdicts and lie in the largest
-// component of the covisibility graph the filter was entered with; every round then settles each image that at
-// least two verified pairs of minInliers weighted inliers join to settled images and agree with (within maxAngle),
-// until a round settles none. A round reads the images settled before it only, so a chain of two-view
-// registrations is followed one verified link at a time and never vouches for itself.
+// image; none at an angle of 0. Settled are the images that pass the tier verdicts and lie in the largest
+// component of the covisibility graph the filter was entered with; an image is kept when at least two verified
+// pairs of minInliers weighted inliers join it to settled images and agree with its pose (within maxAngle). A
+// kept image vouches for no other: a chain of two-view registrations would carry a misplaced group along.
 static std::vector<uint8_t> CorroborateImages(const Scene& scene, const std::vector<uint8_t>& tierDrop,
 	unsigned minCovisibilityCount, uint8_t minInliersPerTrack, float maxAngle, unsigned minInliers)
 {
@@ -775,25 +774,21 @@ static std::vector<uint8_t> CorroborateImages(const Scene& scene, const std::vec
 	std::vector<uint8_t> settled(scene.images.size());
 	FOREACH(imgIdx, scene.images)
 		settled[imgIdx] = scene.images[imgIdx].IsValid() && !tierDrop[imgIdx] && sets.Find(imgIdx) == largestRoot;
+	// count, per image that is not settled, the pairs to settled images that agree with its pose: two keep it
 	UnsignedArr numWitnesses(scene.images.size());
+	numWitnesses.Memset(0);
+	ForEachLink(scene.pairs, [&settled](IIndex imageID) { return settled[imageID] != 0; },
+		[&](IIndex imageID, IIndex neighborID, const ImagePair& pair) {
+			if (!settled[imageID] && scene.images[imageID].IsValid() && pair.GetNumWeightedInliers() >= minInliers &&
+				MeasurePairAgainstModel(scene, pair, imageID, neighborID).Within(maxAngle))
+				++numWitnesses[imageID];
+		});
 	unsigned numCorroborated = 0;
-	// rounds: count, per image not settled yet, the pairs to settled images that agree with its pose; two settle it
-	for (bool settledAny = true; settledAny; ) {
-		numWitnesses.Memset(0);
-		ForEachLink(scene.pairs, [&settled](IIndex imageID) { return settled[imageID] != 0; },
-			[&](IIndex imageID, IIndex neighborID, const ImagePair& pair) {
-				if (!settled[imageID] && scene.images[imageID].IsValid() && pair.GetNumWeightedInliers() >= minInliers &&
-					MeasurePairAgainstModel(scene, pair, imageID, neighborID).Within(maxAngle))
-					++numWitnesses[imageID];
-			});
-		settledAny = false;
-		FOREACH(imgIdx, scene.images)
-			if (numWitnesses[imgIdx] >= 2) {
-				corroborated[imgIdx] = settled[imgIdx] = 1;
-				settledAny = true;
-				++numCorroborated;
-			}
-	}
+	FOREACH(imgIdx, scene.images)
+		if (numWitnesses[imgIdx] >= 2) {
+			corroborated[imgIdx] = 1;
+			++numCorroborated;
+		}
 	DEBUG_EXTRA("Corroboration: %u images vouched for by two verified pairs within %g degrees", numCorroborated, maxAngle);
 	return corroborated;
 }
