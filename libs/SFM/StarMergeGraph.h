@@ -34,8 +34,7 @@ namespace SFM {
  *  - translations: the camera centres, from the edges and the scales (GlobalTranslationEstimator);
  *    both by robust averaging (RobustAveraging.h), each keeping the largest component its inliers connect;
  *  - joint refinement of the centres and the STAR scales over the edges the rotation stage left (one Ceres
- *    problem), after a walk that places what the two solves above left out;
- *  - prune: the cameras of the STARs weakly tied to the rest are left to the resection.
+ *    problem), after a walk that places what the two solves above left out.
  * An image the merge does not register keeps the reason; none is given a default pose.
  */
 struct SFM_API StarMergeGraphConfig
@@ -50,8 +49,6 @@ struct SFM_API StarMergeGraphConfig
 	REAL translationSigma{0.1};      // and of the translation averaging, in edge baselines
 	unsigned refineIterations{200};  // joint refinement
 	REAL refineHuber{1e-2};
-	bool prune{true};                // unregister the cameras of the STARs weakly tied to the rest
-	unsigned pruneSharedCameras{3};  // two STARs sharing this many posed registered cameras are tied
 };
 
 class SFM_API StarMergeGraph
@@ -109,8 +106,7 @@ public:
 		NO_ROTATION,
 		NO_TRANSLATION_EDGE,
 		TRANSLATION_COMPONENT,
-		TRANSLATION_OUTLIER,
-		PRUNED
+		TRANSLATION_OUTLIER
 	};
 	static const char* ToString(Unregistered reason);
 
@@ -136,7 +132,6 @@ public:
 	std::vector<Point3> centres;       // camera centres (registered)
 	std::vector<REAL> starScales;      // by centre image: the STAR's frame over the merged one; 0 when unknown
 	std::vector<Unregistered> reasons; // NO when registered
-	IIndexArr pruned;                  // the images the prune unregistered
 
 private:
 	void BuildEdges();
@@ -145,7 +140,6 @@ private:
 	bool SolveScales();
 	bool SolveTranslations();
 	void WalkUnplaced(const std::vector<uint32_t>& refineEdges);
-	void Prune();
 
 	bool IsRefineEdge(const Edge& edge) const { return edge.postRotation && edge.rayAngle >= config.minRayAngle; }
 	// what an edge observes of the centres: s (C_member - C_centre), s its STAR's scale

@@ -535,22 +535,15 @@ bool HierarchicalCameraAlignmentTest();
 // TestsSFMStarMerge.cpp ---------------------------------------
 
 // The STARs of the star merge: the membership rule on scored pairs (a chain, a tie at the neighbour cap, the connectivity
-// repair, several components) and the scores of a scene's pairs
+// repair)
 bool StarMembershipTest();
 
-// The local reconstruction of a STAR admits its neighbours by their inliers, where the evidence by ray angle refuses a
-// short-baseline spoke
-bool StarBlockAdmissionTest();
-
-// The local reconstruction of a STAR starts at its centre and fails when the centre cannot carry it
-bool StarBlockCenterTest();
-
 // The merge on synthetic STARs of known poses: outliers, images left out with their reasons, the joint refinement
-// from a noisy state, the prune
+// from a noisy state
 bool StarMergeGraphTest();
 
-// MergeStars on given STARs (the main group merged, the weakly tied pan pruned, bit for bit twice) and the method
-// end to end through Scene::Reconstruct on the STARs of the matched pairs
+// On eight matched images: the local reconstruction of a STAR (started at its centre, failing when the centre cannot
+// carry it), MergeStars on the scene's STARs (bit for bit twice) and the method end to end through Scene::Reconstruct
 bool StarMergePipelineTest();
 
 // TestsSFMPipeline.cpp ----------------------------------------

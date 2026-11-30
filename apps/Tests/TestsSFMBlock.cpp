@@ -301,7 +301,9 @@ void SetRayAngles(Scene& scene)
 //    a unit baseline: (0, 1) holds every match of its two views but only 20 track-forming ones (the rest past the strict
 //    filter, raw matches its weighted inliers do not count), (0, 2) every other match, (0, 3) every third. The scale fixed on
 //    (0, 2), the heaviest by weighted inliers, puts view 2 at distance 1 and view 1 at 0.5; fixed on (0, 1), the most
-//    matches, it would put view 1 at 1.
+//    matches, it would put view 1 at 1;
+// 4. the local reconstruction of a STAR of the star merge (ReconstructStar) runs the star at an evidence angle of 0: a
+//    neighbour of enough inliers and no parallax, which the evidence by ray angle refuses, is placed at its distance.
 bool StarInitTest()
 {
 	TestScope scope("StarInitTest");
@@ -526,10 +528,35 @@ bool StarInitTest()
 		TEST_CHECK(ABS(d2 - 1) <= 0.01 && ABS(d1 - 0.5) <= 0.02, "view 1 at %.3f and view 2 at %.3f from the reference (0.5 and 1 expected: the scale fixed on "
 			"(0,2), the pair with the most weighted inliers)", d1, d2);
 	}
+
+	// 4. the STAR of the star merge (ReconstructStar) takes every neighbour of enough inliers: 500 points at depth 6-8 every
+	// view sees, the view 0.08 to the side under the evidence angle, which leaves the star by evidence a view short
+	{
+		Scene fan(BuildFan({{0, REAL(0.08), REAL(0.8), REAL(1.2)}}, {{500, 6, 8, [](IIndex) { return true; }}}, {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}}));
+		const REAL trueRatio = norm(fan.images[1].C) / norm(fan.images[2].C);
+		for (ImagePair& pair : fan.pairs)
+			pair.weightSpatial = pair.weightConnectivity = pair.overlapArea = 1.f;
+		for (Image& image : fan.images)
+			image.InvalidatePose();
+		fan.tracks.clear();
+		ReconstructionConfig config;
+		config.initCfg.refineFocalLength = false;
+		SetBAPairConstraints(config.baConfig, config.relativeRotationSigma);
+		Scene byEvidence(fan), block(1);
+		BuildTracks(byEvidence, config.minPairWeight, config.trackConflictCfg);
+		StarInitConfig initCfg = config.MakeStarInitConfig();
+		initCfg.referenceView = 0;
+		TEST_CHECK(!StarInitializer::Initialize(byEvidence, initCfg), "premise: the star by evidence took the view without parallax");
+		IIndexArr localToGlobal;
+		const char* failure = ReconstructStar(fan, IIndexArr{0, 1, 2, 3}, config, block, localToGlobal);
+		TEST_CHECK(failure == NULL && block.RecomputeCalibratedImages() == 4, "the STAR: %s, %u of 4 views posed", failure ? failure : "reconstructed", block.status.nCalibratedImages);
+		const REAL ratio = norm(block.images[1].C - block.images[0].C) / norm(block.images[2].C - block.images[0].C);
+		TEST_CHECK(ABS(ratio / trueRatio - 1) <= 0.01, "the STAR's view without parallax is at %.4f of the distance of view 2 (%.4f expected)", ratio, trueRatio);
+	}
 	return scope.Pass("the reference view is the heaviest seed view with enough pairs to centre a star; %u far views left out of the star by evidence, near distances "
 		"within %.3f%%, no star without evidence, the keyframe configuration initializes, the star goes on with the neighbours the floor keeps, the star beside a burst of "
 		"%u near-duplicate frames starts with the wider views, no arm is placed from a pair whose baseline direction is under the bar, at either resolution; the scale "
-		"is fixed on the pair with the most weighted inliers", numFar, (maxRatio / minRatio - 1) * 100, numBurst);
+		"is fixed on the pair with the most weighted inliers; a STAR of the star merge takes the view without parallax", numFar, (maxRatio / minRatio - 1) * 100, numBurst);
 }
 /*----------------------------------------------------------------*/
 

@@ -320,9 +320,8 @@ bool SFM::MergeStars(Scene& scene, const ReconstructionConfig& config, const Sta
 				++reasons[String("images: ") + StarMergeGraph::ToString(graph.reasons[i])];
 			}
 		}
-		VERBOSE("Star merge: %u/%u images registered, %u pruned (%s)",
-			(unsigned)std::count(graph.registered.begin(), graph.registered.end(), true), scene.images.size(),
-			graph.pruned.size(), TD_TIMER_GET_FMT().c_str());
+		VERBOSE("Star merge: %u/%u images registered (%s)",
+			(unsigned)std::count(graph.registered.begin(), graph.registered.end(), true), scene.images.size(), TD_TIMER_GET_FMT().c_str());
 	}
 	for (const auto& [reason, count] : reasons)
 		DEBUG("Star merge: %u %s", count, reason.c_str());

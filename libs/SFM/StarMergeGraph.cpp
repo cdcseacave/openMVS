@@ -81,7 +81,6 @@ const char* StarMergeGraph::ToString(Unregistered reason)
 	case Unregistered::NO_TRANSLATION_EDGE: return "no translation edge";
 	case Unregistered::TRANSLATION_COMPONENT: return "another translation component";
 	case Unregistered::TRANSLATION_OUTLIER: return "translation outlier";
-	case Unregistered::PRUNED: return "pruned";
 	}
 	ASSERT("unknown reason" == NULL);
 	return "";
@@ -93,7 +92,7 @@ StarMergeGraph::StarMergeGraph(const StarMergeGraphConfig& _config, IIndex _numI
 {
 	ASSERT(config.minRayAngle >= 0 && config.maxRotationError > 0 && config.maxTwoWayRotation > 0 && config.maxTwoWayDirection > 0);
 	ASSERT(config.scaleSigma > 1 && config.translationSigma > 0);
-	ASSERT(config.robustRounds > 0 && config.refineHuber > 0 && config.pruneSharedCameras > 0);
+	ASSERT(config.robustRounds > 0 && config.refineHuber > 0);
 	#ifndef _RELEASE
 	// one STAR per centre, by size descending, equal sizes by centre descending
 	FOREACH(s, stars) {
@@ -529,68 +528,6 @@ void StarMergeGraph::RefineJoint()
 }
 /*----------------------------------------------------------------*/
 
-// Two STARs are tied when they share at least pruneSharedCameras posed registered cameras. The STARs outside the
-// largest component of that tie graph are suspect: their merge with the rest rests on too few cameras. A suspect
-// STAR unregisters its centre, and its posed members that no other STAR holds through an edge of the refinement.
-void StarMergeGraph::Prune()
-{
-	// the posed registered cameras of every usable STAR
-	const uint32_t numStars = (uint32_t)stars.size();
-	std::vector<IIndexArr> cameras(numStars);
-	std::vector<std::vector<uint32_t>> starsOfImage(numImages);
-	FOREACH(s, stars) {
-		if (stars[s].failure != NULL)
-			continue;
-		for (const Member& member : stars[s].members)
-			if (member.posed && registered[member.image]) {
-				cameras[s].push_back(member.image);
-				starsOfImage[member.image].push_back((uint32_t)s);
-			}
-	}
-	// the tie graph: two STARs sharing enough cameras are tied
-	std::unordered_map<PairIdx, unsigned> numShared; // (STAR a, STAR b), a < b -> the cameras they share
-	for (const std::vector<uint32_t>& holders : starsOfImage)
-		FOREACH(a, holders)
-			for (size_t b = a + 1; b < holders.size(); ++b)
-				++numShared[PairIdx(holders[a], holders[b])];
-	DisjointSet<uint32_t> ties(numStars);
-	for (const auto& [pair, count] : numShared)
-		if (count >= config.pruneSharedCameras)
-			ties.UnionMin(pair.i, pair.j);
-	// the largest component, in STARs holding a camera; ties to the one of the lowest STAR (its root)
-	UnsignedArr sizes(numStars);
-	sizes.Memset(0);
-	FOREACH(s, stars)
-		if (!cameras[s].empty())
-			++sizes[ties.Find((uint32_t)s)];
-	uint32_t mainRoot = NO_ID;
-	FOREACH(root, sizes)
-		if (sizes[root] > 0 && (mainRoot == NO_ID || sizes[root] > sizes[mainRoot]))
-			mainRoot = (uint32_t)root;
-	std::vector<bool> suspect(numStars);
-	FOREACH(s, stars)
-		suspect[s] = !cameras[s].empty() && ties.Find((uint32_t)s) != mainRoot;
-	// the cameras a healthy STAR holds
-	std::vector<bool> held(numImages, false);
-	for (const Edge& edge : edges)
-		if (!suspect[edge.star] && IsRefineEdge(edge) && registered[edge.center] && registered[edge.member] && starScales[edge.center] > 0)
-			held[edge.center] = held[edge.member] = true;
-	// a suspect STAR unregisters its centre and the cameras it alone holds
-	std::vector<bool> drop(numImages, false);
-	FOREACH(s, stars)
-		if (suspect[s])
-			for (const IIndex image : cameras[s])
-				if (image == stars[s].Center() || !held[image])
-					drop[image] = true;
-	FOREACH(i, drop)
-		if (drop[i]) {
-			pruned.push_back((IIndex)i);
-			registered[i] = false;
-			reasons[i] = Unregistered::PRUNED;
-		}
-}
-/*----------------------------------------------------------------*/
-
 bool StarMergeGraph::Solve()
 {
 	registered.assign(numImages, false);
@@ -599,7 +536,6 @@ bool StarMergeGraph::Solve()
 	centres.assign(numImages, Point3::ZERO);
 	starScales.assign(numImages, REAL(0));
 	reasons.assign(numImages, Unregistered::NO);
-	pruned.clear();
 
 	// the edges, and the images none of them reaches
 	BuildEdges();
@@ -631,8 +567,10 @@ bool StarMergeGraph::Solve()
 		if (registered[i])
 			reasons[i] = Unregistered::NO;
 	}
-	if (config.prune)
-		Prune();
+	// Not done here: a prune of the weakly tied STARs (no gain measured, docs/design/StarMergeSFM.md). It would tie
+	// two STARs that share 3 or more registered posed cameras, take the STARs outside the largest component of those
+	// ties as suspect, and unregister a suspect STAR's centre and the cameras no other STAR holds through an edge
+	// of the refinement, leaving them to the resection.
 
 	if (std::find(registered.begin(), registered.end(), true) == registered.end()) {
 		VERBOSE("error: star merge: no image registered");

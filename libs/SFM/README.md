@@ -525,7 +525,7 @@ matching (the one every method uses)
   -> one STAR per image from the matched pairs                     (BuildSceneStars, StarMerge.h)
   -> local reconstruction of every STAR around its centre          (ReconstructStar, StarMerge.h)
   -> merge: rotation, scale and translation averaging,
-     joint refinement, prune                                       (StarMergeGraph.h)
+     joint refinement                                              (StarMergeGraph.h)
   -> structure and bundle adjustment on the merged poses           (Scene::ReconstructFromPoses)
   -> shared tail: final BA, weak-image filter, resection, alignment
 ```
@@ -534,7 +534,6 @@ matching (the one every method uses)
 |---|---|---|---|
 | `--star-merge` | `starMergeCfg.enabled` | 0 | select the solver |
 | `--star-max-neighbours` | `starMergeCfg.maxNeighbours` | 25 | neighbours per STAR |
-| `--star-merge-prune` | `starMergeCfg.merge.prune` | 1 | leave the cameras of weakly tied STARs to the final resection |
 
 ```bash
 CreateStructure images/ -o scene.sfm --dense-matcher roma2 --match-mode 4 --star-merge 1
@@ -699,7 +698,7 @@ libs/SFM/
 │
 │ # Star merge
 ├── StarMerge.h/cpp                     # One STAR per image, its local reconstruction, the solver on a matched scene
-├── StarMergeGraph.h/cpp                # Merge on the image graph: averaging, joint refinement, prune
+├── StarMergeGraph.h/cpp                # Merge on the image graph: averaging, joint refinement
 │
 │ # Video support
 ├── KeyframeExtractor.h/cpp             # Keyframe selection from video

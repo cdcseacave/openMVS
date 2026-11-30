@@ -398,8 +398,6 @@ int main(int argc, LPCTSTR* argv)
 				SFM_TEST(HierarchicalCameraAlignmentTest),
 				// TestsSFMStarMerge.cpp: the star merge
 				SFM_TEST(StarMembershipTest),
-				SFM_TEST(StarBlockAdmissionTest),
-				SFM_TEST(StarBlockCenterTest),
 				SFM_TEST(StarMergeGraphTest),
 				SFM_TEST(StarMergePipelineTest),
 				// TestsSFMPipeline.cpp: whole-pipeline checks

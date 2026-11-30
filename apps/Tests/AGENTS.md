@@ -7,7 +7,7 @@ Unit and integration tests for the SFM and MVS libraries. No test framework libr
 ```
 main(argv)
   argv[1] == 0 or missing → UnitTests()      — data structures, math, codecs, mesh and image units
-  argv[1] == 1            → the SFM table    — 103 entries, file by file in pipeline order
+  argv[1] == 1            → the SFM table    — 100 entries, file by file in pipeline order
   argv[1] >= 2            → the MVS tests    — PipelineTest and the mesh/neighbor/cache tests after it
   argv[1] not a number    → MVS::SynthTool() — tool modes (see Synthetic Depth GT)
 ```
@@ -165,7 +165,7 @@ Every block states its contract with `ASSERT`; a call outside it is a bug in the
 | Test | Covers |
 |------|--------|
 | `TripletStarInitTest` | three-view star initialization with track building and bundle adjustment |
-| `StarInitTest` | the star initializer: reference view, neighbour listing, scale gauge |
+| `StarInitTest` | the star initializer: reference view, neighbour listing, scale gauge; a STAR of the star merge (`ReconstructStar`) takes a neighbour without parallax |
 | `NearDuplicateYardstickTest` | a near-duplicate pair is never the yardstick of connectivity |
 | `ResectionLinkChecksTest` | the checks a resected pose passes: inlier share, composed rotation, quorum, link direction and rotation |
 | `ResectionCandidateOrderTest` | the next image of the resection is the candidate whose verified pairs weigh most |
@@ -218,11 +218,9 @@ Every block states its contract with `ASSERT`; a call outside it is a bug in the
 
 | Test | Covers |
 |------|--------|
-| `StarMembershipTest` | the membership rule: the STARs of a chain and their order, the neighbour cap with a tie at its boundary, the connectivity repair, a graph of several components, and the pair scores (`ScoreScenePairs`) |
-| `StarBlockAdmissionTest` | the star initializer at the reconstruction's evidence angle refuses a short-baseline spoke; at an evidence angle of 0, and in `ReconstructStar`, it is placed and four cameras are recovered within 1 percent |
-| `StarBlockCenterTest` | `ReconstructStar` starts at the STAR's centre and leaves the source scene unchanged; a centre that cannot carry the star fails the STAR |
-| `StarMergeGraphTest` | the merge on synthetic STARs: outliers, images left out with their reasons, joint refinement from a noisy state, the prune (rotations within 1e-3 deg, centres within 1e-4 of the extent) |
-| `StarMergePipelineTest` | `MergeStars` on given STARs (the main group merged, the planted pan pruned, the merged poses bit-identical between two runs, no usable STAR fails) and `Scene::Reconstruct` with the star merge on: 10/10 registered |
+| `StarMembershipTest` | the membership rule: the STARs of a chain and their order, the neighbour cap with a tie at its boundary, the connectivity repair |
+| `StarMergeGraphTest` | the merge on synthetic STARs: outliers, images left out with their reasons, joint refinement from a noisy state (rotations within 1e-3 deg, centres within 1e-4 of the extent) |
+| `StarMergePipelineTest` | on eight matched images: `ReconstructStar` starts at the STAR's centre, leaves the source scene unchanged and fails when the centre cannot carry the star; `MergeStars` on the scene's STARs (true poses, bit-identical between two runs, no usable STAR fails); `Scene::Reconstruct` with the star merge on: 8/8 registered |
 
 **`TestsSFMPipeline.cpp`**
 
