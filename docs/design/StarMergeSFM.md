@@ -126,26 +126,50 @@ The log reports the membership (STARs, mean size, images over the cap, pairs put
 
 ## Validation
 
-Twelve captures, matched once from images with RoMa v2 (`--match-mode 4 --dense-matcher roma2`); the hierarchical method and the star merge each reload that matched scene with the same build, 8 threads, on a machine shared with other jobs (times are indicative). Pose F1, the trusted images registered, and the wall and processor time of the reconstruction:
+Thirty-three captures, each matched once from images (RoMa v2, `--match-mode 4 --dense-matcher roma2`; the two spherical captures with the default matcher); the hierarchical method and the star merge each reload that matched scene with the same build, 8 threads. The fifteen captures marked EXIF focal start from the focal of the image metadata, the others from the capture's own. Pose F1, the trusted images registered and the processor time of the reconstruction; the machine was shared, so the wall times are left out (alone on the machine the star merge takes 203 s on dd20ce7c, 438 s on 26ccbd51, 489 s on Eliot407E and 877 s on alameda):
 
-| Capture | Images | Hierarchical: F1, registered | Star merge: F1, registered | Hierarchical: wall, CPU (s) | Star merge: wall, CPU (s) |
+| Capture | Images | Hierarchical: F1, registered | Star merge: F1, registered | Hierarchical: CPU (s) | Star merge: CPU (s) |
 |---|---|---|---|---|---|
-| b68e320e (interior) | 269 | 0.9984, 269/269 | 0.9987, 269/269 | 454, 921 | 123, 456 |
-| 935c0f53 (interior) | 330 | 0.9918, 324/324 | 0.9915, 324/324 | 310, 665 | 84, 268 |
-| dd20ce7c (interior) | 597 | 0.9968, 597/597 | 0.9968, 597/597 | 527, 1245 | 202, 620 |
-| 1c65aab4 (multi-room) | 517 | 0.9856, 512/517 | 0.9869, 515/517 | 452, 1134 | 296, 853 |
-| 5936fac3 (interior) | 468 | 0.9841, 462/466 | 0.9779, 466/466 | 905, 2400 | 197, 668 |
-| Truck (TnT) | 251 | 0.9945, 250/250 | 0.9930, 250/250 | 351, 773 | 170, 582 |
-| Playground (TnT) | 307 | 0.9648, 307/307 | 0.9616, 307/307 | 394, 882 | 134, 368 |
-| 5992d620 (lidar walk) | 223 | 0.9626, 197/199 | 0.9702, 199/199 | 448, 819 | 118, 408 |
-| 8d2f4877 (lidar walk) | 225 | 0.9297, 201/201 | 0.9306, 201/201 | 258, 640 | 96, 288 |
-| 2678a364 (lidar walk) | 165 | 0.8056, 101/131 | 0.8054, 101/131 | 122, 339 | 69, 202 |
-| bf5c10c9 (EXIF focal) | 276 | 0.9609, 271/272 | 0.9630, 272/272 | 247, 593 | 116, 374 |
-| 4e5c6f6d (EXIF focal, look-alike places) | 302 | 0.9148, 279/292 | see below, 285/292 | 761, 1890 | 163, 431 |
+| 5828945d (EXIF focal) | 238 | 0.9765, 225/228 | 0.9805, 225/228 | 1051 | 694 |
+| 16d09ada (EXIF focal) | 251 | 0.9934, 240/240 | 0.9937, 240/240 | 578 | 368 |
+| bf5c10c9 (EXIF focal) | 276 | 0.9609, 271/272 | 0.9584, 269/272 | 593 | 313 |
+| 4f6511ef (EXIF focal) | 282 | 0.9916, 273/273 | 0.9906, 273/273 | 1056 | 569 |
+| 4e5c6f6d (look-alike places, EXIF focal) | 302 | 0.9148, 279/292 | 0.9232, 258/292 | 1890 | 643 |
+| 6251c9d4 (EXIF focal) | 308 | 0.9890, 299/299 | 0.9900, 299/299 | 857 | 291 |
+| 436c0903 (EXIF focal) | 321 | 0.9951, 321/321 | 0.9958, 321/321 | 742 | 322 |
+| 28618cde (EXIF focal) | 328 | 0.9982, 327/328 | 0.9869, 322/328 | 578 | 758 |
+| f7dbf861 (EXIF focal) | 345 | 0.9975, 343/344 | 0.9990, 344/344 | 520 | 301 |
+| 514c1ce6 (EXIF focal) | 364 | 0.9851, 342/342 | 0.9852, 342/342 | 656 | 707 |
+| 562a749e (EXIF focal) | 465 | 0.9830, 440/441 | 0.9822, 440/441 | 1287 | 933 |
+| 5ada248e (EXIF focal) | 540 | 0.8608, 519/535 | 0.9475, 532/535 | 2363 | 1069 |
+| 17ac94cc (EXIF focal) | 554 | 0.6191, 527/529 | 0.6421, 525/529 | 3467 | 915 |
+| Eliot407E (EXIF focal) | 844 | 0.9931, 844/844 | 0.9929, 844/844 | 1509 | 1214 |
+| 6DCA1E8E (EXIF focal) | 872 | 0.6267, 475/475 | 0.4507, 470/475 | 5689 | 2173 |
+| Truck (TnT) | 251 | 0.9945, 250/250 | 0.9930, 250/250 | 773 | 592 |
+| alameda | 1734 | 0.9970, 1731/1731 | 0.9973, 1731/1731 | 3604 | 1987 |
+| Playground (TnT) | 307 | 0.9648, 307/307 | 0.9616, 307/307 | 882 | 352 |
+| 2678a364 (lidar walk) | 165 | 0.8056, 101/131 | 0.8054, 101/131 | 339 | 180 |
+| 5992d620 (lidar walk) | 223 | 0.9626, 197/199 | 0.9574, 194/199 | 819 | 463 |
+| 8d2f4877 (lidar walk) | 225 | 0.9297, 201/201 | 0.9306, 201/201 | 640 | 271 |
+| b68e320e (interior) | 269 | 0.9984, 269/269 | 0.9987, 269/269 | 921 | 458 |
+| 1ea1bc0e | 375 | 0.9860, 367/367 | 0.9854, 367/367 | 906 | 352 |
+| 5936fac3 (interior) | 468 | 0.9841, 462/466 | 0.9811, 464/466 | 2400 | 844 |
+| dd20ce7c (interior) | 597 | 0.9968, 597/597 | 0.9968, 597/597 | 1245 | 644 |
+| 26ccbd51 | 730 | 0.9764, 721/723 | 0.9714, 713/723 | 2973 | 1569 |
+| Palace | 509 | 0.8197, 497/504 | 0.7912, 485/504 | 2110 | 1745 |
+| Outdoor_004 (spherical) | 824 | 0.8008, 824/824 | 0.8055, 824/824 | 1400 | 988 |
+| Indoor_044 (spherical) | 1087 | 0.7165, 1087/1087 | 0.7189, 1087/1087 | 1439 | 1457 |
+| 935c0f53 (interior) | 330 | 0.9918, 324/324 | 0.9915, 324/324 | 665 | 274 |
+| 6685ec71 | 492 | 0.9970, 492/492 | 0.9971, 492/492 | 931 | 449 |
+| 5e65b613 | 571 | 0.9874, 571/571 | 0.9868, 570/571 | 1138 | 540 |
+| 1c65aab4 (multi-room) | 517 | 0.9856, 512/517 | 0.9869, 515/517 | 1134 | 802 |
 
-- The star merge registers as many trusted images as the hierarchical method or more on every capture, at 1.5 to 4.7 times less wall time.
-- On Truck, Playground and 5936fac3 its accuracy term is lower by 0.003 to 0.02: the poses come out of the same final bundle adjustment, but on the tracks `ReconstructFromPoses` builds over the whole scene (Truck: 1.22 million tracks of 6.3 views against 1.06 million of 4.3).
-- 4e5c6f6d holds a group of about 40 look-alike frames every method misplaces in part: against ARKit the hierarchical method registers 255 right and 30 wrong images, the star merge 254 and 40. Repeats of the star merge on this capture differ by some 15 images of that group, and the pose score's rotation-fitted alignment fails on some of them (F1 0), so the counts are the reading.
+- Over the 33 captures the mean F1 is 0.9327 for the hierarchical method and 0.9296 for the star merge (0.9423 and 0.9445 without 6DCA1E8E), with 15235 and 15195 of the 15323 trusted images registered, at 1.9 times less processor time for the star merge (47155 s against 25237 s; per capture from 0.76 on 28618cde and 0.93 on 514c1ce6, where the prune leaves 179 images to the resection, to 3.8 on 17ac94cc).
+- The F1 of the two methods is within 0.005 on 26 captures and the registered trusted images within 3 on 27. The star merge is ahead on 5ada248e (0.9475 against 0.8608, 13 more images) and 17ac94cc, and behind on 6DCA1E8E, Palace (0.7912 against 0.8197, 12 fewer images) and 28618cde (5 fewer images).
+- 6DCA1E8E is the one capture the star merge gets wrong: against the capture's two GLUEMAP references (which disagree with each other) it registers 164 right and 420 wrong images, and 289 and 295, where the hierarchical method registers 465 and 111, and 522 and 54.
+- 4e5c6f6d holds a group of about 40 look-alike frames: against ARKit the hierarchical method registers 255 right and 30 wrong images, the star merge 261 and 3, leaving 21 more trusted images unregistered.
+- On Truck, Playground and 5936fac3 the accuracy term of the star merge is lower by 0.002 to 0.003: the poses come out of the same final bundle adjustment, but on the tracks `ReconstructFromPoses` builds over the whole scene (Truck: 1.22 million tracks of 6.3 views against 1.06 million of 4.3).
+- The runs repeat: two more runs of the star merge on six captures give the registered, right and wrong counts within one image and F1 within 0.0006.
 
 On Windows (MSVC, ONNX Runtime 1.23 on an RTX 4070), House, 96 images: matched once with RoMa v2 in 5 minutes, the hierarchical method reloads the matched scene in 1m23s and the star merge in 55 s (the 96 STARs in 2 s; 83 images merged, the other 13 resected by the tail), both with 96/96 images registered, rotations 0.004 degrees apart on average (0.022 at the most). From images with FlexGlue the star merge registers 96/96 in 5m00s.
 
@@ -176,8 +200,9 @@ Each measured on reloads of one matched scene per capture; F1 is the pose F1 abo
 
 ## Open items
 
-- **The prune.** It changed no final result on the twelve captures. On 2678a364 it leaves 46 weakly tied images out of the merge, which the tail then fails to register either way, and the run takes half the processor time.
+- **The prune.** It acts on 10 of the 33 captures (300 images: 179 on 514c1ce6, 46 on 2678a364, 41 on alameda, 19 on Palace, 7 or fewer on six others). Without it (`--star-merge-prune 0`) the 33 captures end with 15211 trusted images registered against 15195, 12840 right and 719 wrong against 12827 and 709, and a mean F1 of 0.9303 against 0.9296: the prune removes 2 wrong images on 5828945d and 8 on Palace, and costs 12 right ones on 4e5c6f6d and 1 on 5e65b613. The processor time is equal in total; it halves on 2678a364, and grows 1.8 times on 514c1ce6 and 1.3 times on alameda, where the resection registers again what the prune left out.
+- **6DCA1E8E** (872 images, EXIF focal): the merge registers 853 images and the result is wrong for most of them (see Validation); the hierarchical method reconstructs the capture.
+- **A joint adjustment of all the STARs** (measured with an experimental build, not in the code): one bundle adjustment over every STAR's poses and points, the STARs tied only by the intrinsics they share, each centre held fixed, before the merge. 0.37 to 6.7 million residuals, 4 to 26 iterations, 7 to 133 s (alameda, alone on the machine: 124 s against 78 s for all its 1733 STARs). Over the 33 captures the mean F1 is 0.9296 with it and without, within 0.002 on 29 captures, the final focal within 0.4 px of the one without on every capture, for 18% more processor time. With the wider set of intrinsics (`--refine-intrinsics 2`) the result is the final adjustment's, with or without the joint one: 0.983 against 0.962 on Playground and 0.831 against 0.791 on Palace, but 0.863 against 0.997 on alameda, 0.964 against 0.993 on Truck and 0.911 against 0.957 on 5992d620.
 - **Look-alike places.** Two frames of different places that share a distinctive structure pass the two-view verification; in one STAR they give a consistent local reconstruction and the merge folds the two places together (4e5c6f6d). The prune does not catch a well tied wrong STAR.
 - **Accuracy on Truck, Playground and 5936fac3**, a little under the hierarchical method's (see Validation): the tracks of `ReconstructFromPoses` are the place to look.
 - **Neighbour cap by score only.** A sequence gets no preference for neighbours close in capture order.
-- **Unknown focal without a lens fit.** A STAR refines its own focal like any star; with the lens fit off and a focal far from the truth, the STARs would each calibrate differently. Not measured.
