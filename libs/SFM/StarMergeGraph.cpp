@@ -31,14 +31,15 @@ using namespace SFM;
 
 namespace {
 
-// the weight of a scale equation grows with the smaller ray angle of its two edges up to this many degrees
-constexpr REAL kScaleAngleSaturation = 20;
 // A pair of a robust averaging at sigma is an inlier under this many sigmas: there its Geman-McClure factor
 // (sigma^2 / (sigma^2 + r^2))^2 reaches the 1e-3 under which RobustAverageWith sits a pair out
 const REAL kInlierSigmas = SQRT(REAL(1) / SQRT(REAL(1e-3)) - REAL(1));
 // a translation's error is read against its baseline: the smaller of the claimed and the solved one, but not
 // under this share of the claimed one (a claim far too long reads as gross, not as fine)
 constexpr REAL kBaselineFloorRatio = 0.1;
+// a scale equation needs the distances of this many points the two STARs share, and weighs fully from this many
+constexpr size_t kMinSharedDepths = 16;
+constexpr REAL kFullSharedDepths = 64;
 
 // Per node, whether it lies in the largest connected component of the graph of the given pairs, ties to the
 // component of the lowest node; no node when there is no pair
@@ -233,62 +234,90 @@ bool StarMergeGraph::SolveRotations()
 	return true;
 }
 
-// Scales, one per STAR (the node is its centre image): an image pair two STARs both hold gives the ratio of
-// their scales, the baseline in the one over the same baseline in the other; robustly averaged over the largest
-// component of those equations. The scales the inlier equations connect are known; the edges of an outlier
-// equation are dropped.
+// Scales, one per STAR (the node is its centre image): an image two STARs both pose gives the ratio of their
+// scales, the median ratio of the distances from the image of the points both STARs keep; robustly averaged over
+// the largest component of those equations. The scales the inlier equations connect are known. A distance needs
+// no baseline: the ratio holds where the camera turns on the spot and the baselines are too short to measure.
 bool StarMergeGraph::SolveScales()
 {
-	// 1. one equation per image pair seen from both sides: scale(centre's STAR) / scale(member's STAR) =
-	// the baseline in the centre's STAR over the baseline in the member's; weighted by the weaker edge and,
-	// up to kScaleAngleSaturation, by the smaller ray angle
-	std::vector<ScalePair> pairs;
-	std::vector<PairIdx> pairEdges; // the two edges of every equation
-	FOREACH(i, edges) {
-		const Edge& edge = edges[i];
-		if (edge.state != EdgeState::ALIVE || edge.reverse == NO_ID || edge.reverse < i)
+	// 1. the STARs posing every image
+	struct Holder { uint32_t star, member; };
+	std::vector<std::vector<Holder>> holders(numImages);
+	FOREACH(s, stars) {
+		if (stars[s].failure != NULL)
 			continue;
-		const Edge& reverse = edges[edge.reverse];
-		if (reverse.state != EdgeState::ALIVE || edge.rayAngle < config.minRayAngle || reverse.rayAngle < config.minRayAngle)
-			continue;
-		const REAL weight = MINF(edge.weight, reverse.weight) * MINF3(kScaleAngleSaturation, edge.rayAngle, reverse.rayAngle) / kScaleAngleSaturation;
-		if (weight <= 0)
-			continue;
-		// the estimators weigh a row by its weight, so the least squares by its square
-		pairs.emplace_back(edge.member, edge.center, norm(edge.relPose.C) / norm(reverse.relPose.C), (float)SQRT(weight));
-		pairEdges.emplace_back((uint32_t)i, edge.reverse);
+		FOREACH(k, stars[s].members) {
+			const Member& member = stars[s].members[k];
+			if (member.posed && !member.depths.empty())
+				holders[member.image].push_back({(uint32_t)s, (uint32_t)k});
+		}
 	}
-	// 2. the equations of the largest component: a scale is only known relative to the others of its component
+	const auto DepthsOf = [this](const Holder& holder) -> const Member::DepthArr& {
+		return stars[holder.star].members[holder.member].depths;
+	};
+	// 2. one equation per image and every STAR posing it, against the hub of the image (the STAR centred at it,
+	// else the one keeping the most samples of it): scale(hub) / scale(other) = the median ratio of the distances
+	// of the features both keep; at least kMinSharedDepths of them, weighed fully from kFullSharedDepths
+	std::vector<ScalePair> pairs;
+	CLISTDEF0(REAL) logRatios;
+	for (IIndex c = 0; c < numImages; ++c) {
+		const std::vector<Holder>& held = holders[c];
+		if (held.size() < 2)
+			continue;
+		size_t hub = 0;
+		FOREACH(h, held) {
+			if (stars[held[h].star].Center() == c) {
+				hub = h;
+				break;
+			}
+			if (DepthsOf(held[h]).size() > DepthsOf(held[hub]).size())
+				hub = h;
+		}
+		const Member::DepthArr& a = DepthsOf(held[hub]);
+		FOREACH(h, held) {
+			if (h == hub)
+				continue;
+			const Member::DepthArr& b = DepthsOf(held[h]);
+			logRatios.clear();
+			for (size_t i = 0, j = 0; i < a.size() && j < b.size(); ) {
+				if (a[i].feature < b[j].feature)
+					++i;
+				else if (b[j].feature < a[i].feature)
+					++j;
+				else {
+					ASSERT(a[i].depth > 0 && b[j].depth > 0);
+					logRatios.push_back(LOGN(REAL(a[i].depth) / REAL(b[j].depth)));
+					++i; ++j;
+				}
+			}
+			if (logRatios.size() < kMinSharedDepths)
+				continue;
+			// the estimators weigh a row by its weight, so the least squares by its square
+			pairs.emplace_back(stars[held[h].star].Center(), stars[held[hub].star].Center(), EXP(logRatios.GetNth(logRatios.size() / 2)),
+				(float)SQRT(MINF(REAL(1), REAL(logRatios.size()) / kFullSharedDepths)));
+		}
+	}
+	// 3. the equations of the largest component: a scale is only known relative to the others of its component
 	const std::vector<bool> inComponent(LargestComponent(numImages, pairs));
 	std::vector<ScalePair> equations;
-	std::vector<PairIdx> equationEdges;
-	FOREACH(k, pairs)
-		if (inComponent[pairs[k].idxA]) {
-			equations.push_back(pairs[k]);
-			equationEdges.push_back(pairEdges[k]);
-		}
+	for (const ScalePair& pair : pairs)
+		if (inComponent[pair.idxA])
+			equations.push_back(pair);
 	if (equations.empty())
-		return true; // no STAR shares an image pair with another: the walk of the joint stage scales them
-	// 3. robust averaging of the log scales, the residual of an equation the log of the ratio it misses by
+		return true; // no two STARs pose one image: the walk of the joint stage scales them
+	// 4. robust averaging of the log scales, the residual of an equation the log of the ratio it misses by
 	const REAL sigma = LOGN(config.scaleSigma);
 	std::vector<REAL> scales, residuals;
 	if (!RobustAverageScales(equations, numImages, NO_ID, sigma, config.robustRounds, scales, residuals)) {
 		VERBOSE("error: star merge: scale averaging over %u equations failed", (unsigned)equations.size());
 		return false;
 	}
-	// 4. the outlier equations drop their two edges; the scales the inlier ones connect are known
+	// 5. the scales the inlier equations connect are known
 	const REAL maxResidual = kInlierSigmas * sigma;
 	std::vector<ScalePair> inliers;
-	FOREACH(k, equations) {
-		if (residuals[k] <= maxResidual) {
+	FOREACH(k, equations)
+		if (residuals[k] <= maxResidual)
 			inliers.push_back(equations[k]);
-			continue;
-		}
-		// the two STARs disagree on the length of this baseline: neither edge places a centre
-		for (const uint32_t i : {equationEdges[k].i, equationEdges[k].j})
-			if (edges[i].state == EdgeState::ALIVE)
-				edges[i].state = EdgeState::SCALE_OUTLIER;
-	}
 	const std::vector<bool> known(LargestComponent(numImages, inliers));
 	FOREACH(i, known)
 		if (known[i])

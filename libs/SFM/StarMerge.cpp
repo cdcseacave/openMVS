@@ -24,6 +24,18 @@ namespace {
 constexpr unsigned kStarObservationsPerImage = 200;
 // the points of a STAR its ray angles are measured on, at most (the points the centre sees, evenly thinned)
 constexpr size_t kMaxRayAnglePoints = 4096;
+// the point distances a posed image of a STAR keeps for the scale equations of the merge, at most
+constexpr size_t kMaxDepthSamples = 256;
+
+// a fixed mix of a feature index: an image keeps the depth samples of least mix, so the same features in every
+// STAR, spread over the image whatever order its features come in
+uint32_t FeatureMix(uint32_t feature)
+{
+	uint32_t key = feature * 0x9E3779B1u;
+	key ^= key >> 16;
+	key *= 0x85EBCA6Bu;
+	return key ^ (key >> 13);
+}
 
 // the local index of a scene image in a block (localToGlobal is sorted)
 IIndex LocalOf(const IIndexArr& localToGlobal, IIndex globalID)
@@ -33,9 +45,9 @@ IIndex LocalOf(const IIndexArr& localToGlobal, IIndex globalID)
 	return (IIndex)(it - localToGlobal.begin());
 }
 
-// One STAR of the merge from its local reconstruction: the pose and the support (inlier observations) of every
-// posed image and, of every one but the centre, the median over the block's points the centre sees of the angle
-// its ray makes with the centre's. The STAR takes no part in the merge when its reconstruction failed, when it
+// One STAR of the merge from its local reconstruction: the pose, the support (inlier observations) and a sample
+// of the point distances of every posed image and, of every one but the centre, the median over the block's
+// points the centre sees of the angle its ray makes with the centre's. The STAR takes no part in the merge when its reconstruction failed, when it
 // did not pose its centre and another image, or when the centre sees none of its points.
 StarMergeGraph::Star MakeStar(const IIndexArr& star, const Scene& block, const IIndexArr& localToGlobal, const char* failure)
 {
@@ -51,11 +63,21 @@ StarMergeGraph::Star MakeStar(const IIndexArr& star, const Scene& block, const I
 	UnsignedArr support(block.images.size());
 	support.Memset(0);
 	Point3Arr points;
+	// the distance of every inlier point from every posed image observing it
+	typedef StarMergeGraph::Member::DepthArr DepthArr;
+	std::vector<DepthArr> depths(block.images.size());
 	for (const Track& track : block.tracks) {
 		if (!track.IsInlier())
 			continue;
-		for (const Observation& obs : track)
+		for (const Observation& obs : track) {
 			++support[obs.imageID];
+			const Image& image = block.images[obs.imageID];
+			if (image.IsValid()) {
+				const float depth = (float)norm(track.position - image.C);
+				ASSERT(depth > 0);
+				depths[obs.imageID].push_back({obs.featureID, depth});
+			}
+		}
 		if (centre.IsValid()) {
 			const auto [projection, valid] = centre.ProjectPoint(track.position);
 			if (valid && Image8U::isInside(projection, centre.GetSize()))
@@ -73,6 +95,18 @@ StarMergeGraph::Star MakeStar(const IIndexArr& star, const Scene& block, const I
 		member.posed = true;
 		member.pose = Pose3D(image.R, image.C);
 		member.support = support[local];
+		// its kMaxDepthSamples samples of least mix, by feature
+		DepthArr& own = depths[local];
+		typedef StarMergeGraph::Member::Depth Depth;
+		if (own.size() > kMaxDepthSamples) {
+			std::nth_element(own.begin(), own.begin() + kMaxDepthSamples, own.end(), [](const Depth& a, const Depth& b) {
+				const uint32_t mixA(FeatureMix(a.feature)), mixB(FeatureMix(b.feature));
+				return mixA != mixB ? mixA < mixB : a.feature < b.feature;
+			});
+			own.resize(kMaxDepthSamples);
+		}
+		std::sort(own.begin(), own.end(), [](const Depth& a, const Depth& b) { return a.feature < b.feature; });
+		member.depths.Swap(own);
 		++numPosed;
 	}
 	if (!centre.IsValid())

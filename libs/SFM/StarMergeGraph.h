@@ -30,7 +30,8 @@ namespace SFM {
  * STAR's frame and a weight (the member's support over that of the best supported member). The stages:
  *  - rotations: one relative rotation per image pair (its edge of larger weight) by GlobalRotationEstimator;
  *    the edges off the solution are dropped and the rotations solved once more;
- *  - scales: one per STAR, from the image pairs two STARs hold from both sides (GlobalScaleEstimator);
+ *  - scales: one per STAR, from the images two STARs both pose: the distances of the points both see from
+ *    the image (GlobalScaleEstimator);
  *  - translations: the camera centres, from the edges and the scales (GlobalTranslationEstimator);
  *    both by robust averaging (RobustAveraging.h), each keeping the largest component its inliers connect;
  *  - joint refinement of the centres and the STAR scales over the edges the rotation stage left (one Ceres
@@ -39,7 +40,7 @@ namespace SFM {
  */
 struct SFM_API StarMergeGraphConfig
 {
-	REAL minRayAngle{1};             // degrees; an edge under it carries no scale or translation evidence
+	REAL minRayAngle{1};             // degrees; an edge under it carries no translation evidence
 	REAL maxRotationError{5};        // degrees; an edge farther from the averaged rotations is dropped
 	// both directions of an image pair (A's STAR holds B and B's holds A) must agree within these, in degrees
 	REAL maxTwoWayRotation{10};
@@ -62,6 +63,12 @@ public:
 		Pose3D pose;      // in the STAR's frame (posed)
 		REAL support{0};  // its inlier observations: the weight of its edge, relative to the STAR's best
 		REAL rayAngle{0}; // degrees; the median angle its rays make with the centre's on the STAR's points
+		// a sample of the STAR's points this image sees (posed): the feature and the distance (> 0) of its point
+		// from the camera centre, in the STAR's units, by feature ascending; every STAR keeps the same features
+		// of an image (the ones of least mix, see MakeStar), so two STARs share most of their samples
+		struct Depth { uint32_t feature; float depth; };
+		typedef CLISTDEF0(Depth) DepthArr;
+		DepthArr depths;
 	};
 	// One STAR; the STARs are given by size (members) descending, equal sizes by centre descending, each
 	// centre once: every stage accumulates over them in order
@@ -80,7 +87,6 @@ public:
 		TWO_WAY_INCONSISTENT,
 		ROTATION_INCONSISTENT,
 		ROTATION_UNSOLVED,
-		SCALE_OUTLIER,
 		LOW_RAY_ANGLE,
 		SCALE_UNKNOWN,
 		OTHER_COMPONENT,

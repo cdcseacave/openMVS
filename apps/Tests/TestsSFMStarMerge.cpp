@@ -80,9 +80,9 @@ bool StarMembershipTest()
 
 // The merge (StarMergeGraph) on synthetic STARs of known poses: 32 ring cameras, each the centre of a STAR of eight
 // ring neighbours, a far pair 32/33, 34 (its STAR failed) and 35 (its STAR did not pose it).
-// 1. STARs in random frames of their own (a similarity each) with a member of an outlier rotation and two degenerate
-//    members without support: rotations within 1e-3 degrees, centres within 1e-4 of the extent, the STAR scales,
-//    and the images left out unregistered with their reasons.
+// 1. STARs in random frames of their own (a similarity each) with a member of an outlier rotation, a member of
+//    outlier point distances and two degenerate members without support: rotations within 1e-3 degrees, centres
+//    within 1e-4 of the extent, the STAR scales, and the images left out unregistered with their reasons.
 // 2. The joint refinement from a noisy state: centres off by 2% of the extent, STAR scales by exp(N(0, 0.2)), two
 //    images not placed and two STAR scales unknown (the walk gives them).
 bool StarMergeGraphTest()
@@ -108,6 +108,13 @@ bool StarMergeGraphTest()
 			members.push_back((IIndex)((int)i + d + (int)numRing) % numRing);
 	}
 	starMembers.insert(starMembers.end(), {{32, 33}, {33, 32}, {34, 0, 1}, {35, 2, 3}});
+	// the points every image sees, feature p of every image observing point p: around the ring's target and the far one
+	constexpr uint32_t numPoints = 32;
+	std::vector<Point3> ringPoints(numPoints), farPoints(numPoints);
+	for (uint32_t p = 0; p < numPoints; ++p) {
+		ringPoints[p] = RandomNormal(rng) * 0.5;
+		farPoints[p] = farTarget + RandomNormal(rng) * 0.5;
+	}
 	std::vector<Star> stars;
 	std::vector<REAL> trueScales(numImages, 0);
 	std::uniform_int_distribution<int> support(100, 5000);
@@ -136,6 +143,10 @@ bool StarMergeGraphTest()
 				member.support = 0;
 			}
 			member.pose = Pose3D(RMatrix(pose.R * Q.t()), CMatrix(Q * Point3(pose.C) * scale + q));
+			// the distances of its points in the STAR's units; an outlier: those of 9 in the STAR of 8, 1.5 times too long
+			if (member.posed)
+				for (uint32_t p = 0; p < numPoints; ++p)
+					member.depths.push_back({p, float(norm((m < 32 ? ringPoints : farPoints)[p] - Point3(truth[m].C)) * scale * (center == 8 && m == 9 ? 1.5 : 1))});
 		}
 		if (center >= 34)
 			star.failure = center == 34 ? "star initialization failed" : "centre not posed";
