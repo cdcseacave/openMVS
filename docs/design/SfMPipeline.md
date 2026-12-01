@@ -181,7 +181,7 @@ Solver.
 | `--use-global-solver 1` with `--max-views-per-cluster` or `--cluster-alignment` given | refused naming the option: the global solver never clusters or merges | `CreateStructure.cpp:Application::Initialize` (`Scene.cpp:Scene::ReconstructGlobal` reads neither) |
 | `--use-global-solver 1`: the triplet seed views | ignored, and not refused (the triplet filter's options still act on the view graph before the solver): only `ReconstructHierarchical` receives the seed views | `Scene.cpp:Scene::Reconstruct` (the solver choice) |
 | `--star-merge 1` with `--use-global-solver 1`, known poses, `--max-views-per-cluster` or `--cluster-alignment` given | refused naming the option: the star merge is a solver of its own and never clusters or merges blocks | `CreateStructure.cpp:Application::Initialize` |
-| `--star-max-neighbours` given without `--star-merge 1` | refused naming the option | `CreateStructure.cpp:Application::Initialize` |
+| `--star-max-neighbours` or `--star-fix-intrinsics` given without `--star-merge 1` | refused naming the option | `CreateStructure.cpp:Application::Initialize` |
 | `--star-merge 1`: the triplet seed views | ignored: every STAR starts at its centre | `StarMerge.cpp:ReconstructStar` |
 | known poses (import mode 1 or 2 with a poses file) with `--use-global-solver 1` | refused: `ReconstructKnownPoses` is chosen first, so the global solver would never run | `CreateStructure.cpp:Application::Initialize`, `Scene.cpp:Scene::Reconstruct` (the solver choice) |
 | known poses with the cluster options or the star initializer | ignored: the known-poses solver never clusters, merges or builds a star | `Scene.cpp` (`Scene::ReconstructGlobal`) |

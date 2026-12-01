@@ -69,6 +69,7 @@ struct SFM_API StarMergeConfig
 {
 	bool enabled{false};        // reconstruct by Scene::ReconstructStarMerge
 	unsigned maxNeighbours{25}; // the most neighbours in the STAR of an image (BuildStarMembership), at least 1
+	bool fixIntrinsics{true};   // a STAR keeps the intrinsics of the matching stage; false: its last adjustment refines the focal
 	StarMergeGraphConfig merge; // the merge of the local reconstructions
 };
 

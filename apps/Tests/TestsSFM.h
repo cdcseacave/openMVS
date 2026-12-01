@@ -543,7 +543,8 @@ bool StarMembershipTest();
 bool StarMergeGraphTest();
 
 // On eight matched images: the local reconstruction of a STAR (started at its centre, failing when the centre cannot
-// carry it), MergeStars on the scene's STARs (bit for bit twice) and the method end to end through Scene::Reconstruct
+// carry it, keeping the scene's focal unless told to refine it), MergeStars on the scene's STARs (bit for bit twice)
+// and the method end to end through Scene::Reconstruct
 bool StarMergePipelineTest();
 
 // TestsSFMPipeline.cpp ----------------------------------------

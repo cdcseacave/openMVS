@@ -207,6 +207,7 @@ bool StarMergeGraphTest()
 // Eight synthetic images, matched, their poses removed.
 // 1. ReconstructStar starts at the STAR's centre, wherever the centre lies among its images, and leaves the scene it
 //    was cut from as it was; a centre that cannot carry the star fails the STAR: no other view takes its place.
+//    A STAR keeps the scene's focal (StarMergeConfig::fixIntrinsics), or refines it when told to.
 // 2. MergeStars on the STARs of the scene under a cap that binds: every image at its true pose, two runs bit for
 //    bit the same; STARs that cannot be reconstructed fail the merge.
 // 3. Scene::Reconstruct with the star merge on: every image is registered at its true pose.
@@ -273,6 +274,23 @@ bool StarMergePipelineTest()
 			if ((onePair.pairs[i].ID1 == 5 || onePair.pairs[i].ID2 == 5) && onePair.pairs[i].ID1 != 0)
 				onePair.pairs.RemoveAt(i);
 		TEST_CHECK(ReconstructStar(onePair, star, config, failed, localToGlobal) != NULL, "a centre of one pair carried its STAR, or another view took its place");
+		// the focal 3% off: a STAR keeps it (StarMergeConfig::fixIntrinsics), or its last adjustment brings it closer
+		PinholeCamera* camera = dynamic_cast<PinholeCamera*>(static_cast<Camera*>(matched.cameras[0]));
+		TEST_CHECK(camera != NULL, "fixture: the camera is not a pinhole");
+		const REAL trueFocal = camera->fx;
+		camera->fx = camera->fy = trueFocal * 1.03;
+		ReconstructionConfig refine(config);
+		refine.initCfg.refineFocalLength = true;
+		REAL focals[2];
+		for (const bool fix : {false, true}) {
+			refine.starMergeCfg.fixIntrinsics = fix;
+			Scene block(1);
+			TEST_CHECK(ReconstructStar(matched, star, refine, block, localToGlobal) == NULL, "the STAR of the focal 3%% off failed (fixIntrinsics %d)", (int)fix);
+			focals[fix] = dynamic_cast<const PinholeCamera*>(block.images[0].pCamera)->fx;
+		}
+		camera->fx = camera->fy = trueFocal;
+		TEST_CHECK(focals[1] == trueFocal * 1.03 && ABS(focals[0] - trueFocal) < 0.015 * trueFocal,
+			"the focal of the STAR: %g kept, %g refined, from %g (true %g)", focals[1], focals[0], trueFocal * 1.03, trueFocal);
 	}
 	// 2. the merge of the scene's STARs
 	{

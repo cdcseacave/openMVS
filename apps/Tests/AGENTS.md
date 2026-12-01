@@ -220,7 +220,7 @@ Every block states its contract with `ASSERT`; a call outside it is a bug in the
 |------|--------|
 | `StarMembershipTest` | the membership rule: the STARs of a chain and their order, the neighbour cap with a tie at its boundary, the connectivity repair |
 | `StarMergeGraphTest` | the merge on synthetic STARs: outliers, images left out with their reasons, joint refinement from a noisy state (rotations within 1e-3 deg, centres within 1e-4 of the extent) |
-| `StarMergePipelineTest` | on eight matched images: `ReconstructStar` starts at the STAR's centre, leaves the source scene unchanged and fails when the centre cannot carry the star; `MergeStars` on the scene's STARs (true poses, bit-identical between two runs, no usable STAR fails); `Scene::Reconstruct` with the star merge on: 8/8 registered |
+| `StarMergePipelineTest` | on eight matched images: `ReconstructStar` starts at the STAR's centre, leaves the source scene unchanged, fails when the centre cannot carry the star and keeps the scene's focal (refines it with `fixIntrinsics` off); `MergeStars` on the scene's STARs (true poses, bit-identical between two runs, no usable STAR fails); `Scene::Reconstruct` with the star merge on: 8/8 registered |
 
 **`TestsSFMPipeline.cpp`**
 

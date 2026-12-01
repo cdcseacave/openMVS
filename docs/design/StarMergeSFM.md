@@ -79,7 +79,9 @@ The STARs are built once, from the pairs the scene holds when the reconstruction
 | Reference view | the centre (`StarInitConfig::referenceView`) | a STAR whose centre cannot carry the star fails and takes no part in the merge |
 | Evidence | every inlier of a pair (`evidenceMinAngle` 0) | the ray-angle discount of a block's star refuses the short-baseline neighbours, whose rotations the merge needs |
 | Bundle adjustments | 200 observations per image (`kStarObservationsPerImage`) | a STAR is the start of the merge, which the reconstruction's own adjustments refine |
-| Intrinsics | a copy of the scene's cameras per STAR; the first adjustment (10 iterations) keeps them, the second (25) refines the focal unless one was forced (`--focal-length`), never the lens | the copies go with the STAR: the scene keeps the calibration of the matching stage until its own adjustments |
+| Intrinsics | a copy of the scene's cameras per STAR, kept as the matching stage calibrated them (`fixIntrinsics`): both adjustments of the star initializer hold them | every STAR measures its poses with the one calibration the scene's own adjustments start from; a STAR of a few views does not improve it (below) |
+
+With `--star-fix-intrinsics 0` the second adjustment of a STAR (25 iterations) refines the focal of its copy, unless `--focal-length` forced one; the copy goes with the STAR. Measured on the fifteen captures that start from the EXIF focal (the others force theirs): F1 within 0.001 of the default on eleven of them and the registered images within two on all; 5ada248e 0.9475 against 0.9589, 4e5c6f6d 0.9448 against 0.9234, 17ac94cc 0.6421 against 0.5447 at the same right and wrong counts, 6DCA1E8E 0.4525 against 0.3156. The focals the STARs refine scatter around their start without approaching the final value (6DCA1E8E: 868 STARs between 766 and 804 px from the 5th to the 95th percentile around the 784.5 px the lens fit gave, 773 after the final adjustment).
 
 `MergeStars` runs the STARs as tasks of the scene's thread pool, each single-threaded. A reconstructed STAR is reduced at once to its record of the merge (`StarMergeGraph::Star`) and freed, so memory does not grow with the number of STARs. The record holds, per posed image, its pose in the STAR's frame, its support (inlier observations) and its ray angle: the median, over the STAR's points that project inside the centre image (4096 at the most, evenly thinned), of the angle between the image's ray and the centre's. A STAR is unusable when its reconstruction failed, when it did not pose its centre and one more image, or when no point projects inside the centre image.
 
@@ -105,6 +107,7 @@ Wherever a stage keeps one connected part, it keeps the largest one. Every other
 |---|---|---|
 | `--star-merge` | `starMergeCfg.enabled` | 0 |
 | `--star-max-neighbours` | `starMergeCfg.maxNeighbours` | 25 |
+| `--star-fix-intrinsics` | `starMergeCfg.fixIntrinsics` | 1 |
 
 The thresholds of the merge are the fields of `StarMergeGraphConfig` (`starMergeCfg.merge`). None of them is on the command line.
 
@@ -129,21 +132,21 @@ Thirty-three captures, each matched once from images (RoMa v2, `--match-mode 4 -
 
 | Capture | Images | Hierarchical: F1, registered | Star merge: F1, registered | Hierarchical: CPU (s) | Star merge: CPU (s) |
 |---|---|---|---|---|---|
-| 5828945d (EXIF focal) | 238 | 0.9765, 225/228 | 0.9799, 225/228 | 1051 | 670 |
-| 16d09ada (EXIF focal) | 251 | 0.9934, 240/240 | 0.9937, 240/240 | 578 | 367 |
-| bf5c10c9 (EXIF focal) | 276 | 0.9609, 271/272 | 0.9584, 269/272 | 593 | 332 |
-| 4f6511ef (EXIF focal) | 282 | 0.9916, 273/273 | 0.9906, 273/273 | 1056 | 542 |
-| 4e5c6f6d (look-alike places, EXIF focal) | 302 | 0.9148, 279/292 | 0.9448, 270/292 | 1890 | 835 |
-| 6251c9d4 (EXIF focal) | 308 | 0.9890, 299/299 | 0.9900, 299/299 | 857 | 295 |
-| 436c0903 (EXIF focal) | 321 | 0.9951, 321/321 | 0.9958, 321/321 | 742 | 322 |
-| 28618cde (EXIF focal) | 328 | 0.9982, 327/328 | 0.9869, 322/328 | 578 | 777 |
-| f7dbf861 (EXIF focal) | 345 | 0.9975, 343/344 | 0.9990, 344/344 | 520 | 309 |
-| 514c1ce6 (EXIF focal) | 364 | 0.9851, 342/342 | 0.9849, 342/342 | 656 | 385 |
-| 562a749e (EXIF focal) | 465 | 0.9830, 440/441 | 0.9822, 440/441 | 1287 | 934 |
-| 5ada248e (EXIF focal) | 540 | 0.8608, 519/535 | 0.9475, 532/535 | 2363 | 1058 |
-| 17ac94cc (EXIF focal) | 554 | 0.6191, 527/529 | 0.6421, 525/529 | 3467 | 875 |
-| Eliot407E (EXIF focal) | 844 | 0.9931, 844/844 | 0.9929, 844/844 | 1509 | 1226 |
-| 6DCA1E8E (EXIF focal) | 872 | 0.6267, 475/475 | 0.4525, 471/475 | 5689 | 2147 |
+| 5828945d (EXIF focal) | 238 | 0.9765, 225/228 | 0.9786, 224/228 | 1051 | 935 |
+| 16d09ada (EXIF focal) | 251 | 0.9934, 240/240 | 0.9937, 240/240 | 578 | 392 |
+| bf5c10c9 (EXIF focal) | 276 | 0.9609, 271/272 | 0.9583, 269/272 | 593 | 336 |
+| 4f6511ef (EXIF focal) | 282 | 0.9916, 273/273 | 0.9906, 273/273 | 1056 | 498 |
+| 4e5c6f6d (look-alike places, EXIF focal) | 302 | 0.9148, 279/292 | 0.9234, 270/292 | 1890 | 775 |
+| 6251c9d4 (EXIF focal) | 308 | 0.9890, 299/299 | 0.9900, 299/299 | 857 | 278 |
+| 436c0903 (EXIF focal) | 321 | 0.9951, 321/321 | 0.9957, 321/321 | 742 | 303 |
+| 28618cde (EXIF focal) | 328 | 0.9982, 327/328 | 0.9864, 322/328 | 578 | 655 |
+| f7dbf861 (EXIF focal) | 345 | 0.9975, 343/344 | 0.9990, 344/344 | 520 | 282 |
+| 514c1ce6 (EXIF focal) | 364 | 0.9851, 342/342 | 0.9853, 342/342 | 656 | 344 |
+| 562a749e (EXIF focal) | 465 | 0.9830, 440/441 | 0.9821, 440/441 | 1287 | 802 |
+| 5ada248e (EXIF focal) | 540 | 0.8608, 519/535 | 0.9589, 532/535 | 2363 | 1245 |
+| 17ac94cc (EXIF focal) | 554 | 0.6191, 527/529 | 0.5447, 525/529 | 3467 | 639 |
+| Eliot407E (EXIF focal) | 844 | 0.9931, 844/844 | 0.9929, 844/844 | 1509 | 1219 |
+| 6DCA1E8E (EXIF focal) | 872 | 0.6267, 475/475 | 0.3156, 469/475 | 5689 | 1992 |
 | Truck (TnT) | 251 | 0.9945, 250/250 | 0.9930, 250/250 | 773 | 585 |
 | alameda | 1734 | 0.9970, 1731/1731 | 0.9974, 1731/1731 | 3604 | 1547 |
 | Playground (TnT) | 307 | 0.9648, 307/307 | 0.9616, 307/307 | 882 | 351 |
@@ -163,12 +166,12 @@ Thirty-three captures, each matched once from images (RoMa v2, `--match-mode 4 -
 | 5e65b613 | 571 | 0.9874, 571/571 | 0.9878, 571/571 | 1138 | 531 |
 | 1c65aab4 (multi-room) | 517 | 0.9856, 512/517 | 0.9869, 515/517 | 1134 | 786 |
 
-- Over the 33 captures the mean F1 is 0.9327 for the hierarchical method and 0.9303 for the star merge (0.9423 and 0.9452 without 6DCA1E8E), with 15235 and 15211 of the 15323 trusted images registered, at 1.9 times less processor time for the star merge (47155 s against 24970 s; per capture from 0.74 on 28618cde to 4.0 on 17ac94cc).
-- The F1 of the two methods is within 0.005 on 25 captures and the registered trusted images within 3 on 27. The star merge is ahead on 5ada248e (0.9475 against 0.8608, 13 more images), 4e5c6f6d and 17ac94cc, and behind on 6DCA1E8E, Palace (0.7920 against 0.8197, 9 fewer images), 26ccbd51 (9 fewer images) and 28618cde (5 fewer images).
-- 6DCA1E8E is the one capture the star merge gets wrong (see Open items): against the capture's two GLUEMAP references (which disagree with each other) it registers 165 right and 420 wrong images, and 288 and 297, where the hierarchical method registers 465 and 111, and 522 and 54.
-- 4e5c6f6d holds a group of about 40 look-alike frames: against ARKit the hierarchical method registers 255 right and 30 wrong images, the star merge 273 and 3, leaving 9 more trusted images unregistered.
+- Over the 33 captures the mean F1 is 0.9327 for the hierarchical method and 0.9228 for the star merge (0.9423 and 0.9418 without 6DCA1E8E), with 15235 and 15208 of the 15323 trusted images registered, at 1.9 times less processor time for the star merge (47155 s against 24591 s; per capture from 0.88 on 28618cde to 5.4 on 17ac94cc).
+- The F1 of the two methods is within 0.005 on 25 captures and the registered trusted images within 3 on 27. The star merge is ahead on 5ada248e (0.9589 against 0.8608, 13 more images) and 4e5c6f6d, and behind on 6DCA1E8E, 17ac94cc (0.5447 against 0.6191), Palace (0.7920 against 0.8197, 9 fewer images), 26ccbd51 (9 fewer images) and 28618cde (5 fewer images).
+- 6DCA1E8E is the one capture the star merge gets wrong (see Open items): against the capture's two GLUEMAP references (which disagree with each other) it registers 91 right and 494 wrong images, and 228 and 357, where the hierarchical method registers 465 and 111, and 522 and 54.
+- 4e5c6f6d holds a group of about 40 look-alike frames: against ARKit the hierarchical method registers 255 right and 30 wrong images, the star merge 272 and 3, leaving 9 more trusted images unregistered.
 - On Truck, Playground and 5936fac3 the accuracy term of the star merge is lower by 0.002 to 0.003: the poses come out of the same final bundle adjustment, but on the tracks `ReconstructFromPoses` builds over the whole scene (Truck: 1.22 million tracks of 6.3 views against 1.06 million of 4.3).
-- The runs repeat: two more runs of the star merge on six captures give the registered, right and wrong counts within one image and F1 within 0.0003.
+- The runs repeat: two more runs of the star merge (focal refined in the STARs) on six captures give the registered, right and wrong counts within one image and F1 within 0.0003.
 
 On Windows (MSVC, ONNX Runtime 1.23 on an RTX 4070), House, 96 images: matched once with RoMa v2 in 5 minutes, the hierarchical method reloads the matched scene in 1m23s and the star merge in 55 s (the 96 STARs in 2 s; 83 images merged, the other 13 resected by the tail), both with 96/96 images registered, rotations 0.004 degrees apart on average (0.022 at the most). From images with FlexGlue the star merge registers 96/96 in 5m00s.
 
@@ -192,7 +195,6 @@ Each measured on reloads of one matched scene per capture; F1 is the pose F1 abo
 - **Only the pairs of the centre in a STAR**: three times faster again, but the scales of a STAR's neighbours then disagree across STARs (2024 of 2311 scale equations inliers on b68e320e against 2376 of 2378).
 - **No floor on a neighbour's evidence** (`StarInitConfig::ratioInliersFilter` 0 instead of its 0.2): a STAR then poses nearly all its members instead of 55 to 80% of them, for the same F1 within 0.002 on eight captures and a quarter to a half more time in the local stage.
 - **40 neighbours per STAR**: equal on three hard captures, but 4e5c6f6d folds (123 wrong images against 40): more neighbours let more look-alike pairs in. 12 neighbours score as 25 on the four hard captures measured.
-- **A STAR that keeps the scene's focal** (no focal refinement in its second bundle adjustment), on the fifteen captures that start from the EXIF focal: F1 within 0.001 on eleven of them and the registered images within two on all; 5ada248e 0.9589 against 0.9475, 4e5c6f6d 0.9234 against 0.9448, 17ac94cc 0.5447 against 0.6421 at the same right and wrong counts, 6DCA1E8E 0.3156 against 0.4525. The lens fit of the view-graph stage has calibrated the camera before any STAR runs (4e5c6f6d: 1229 to 857 px, 847 after the final adjustment); the focals the STARs then refine scatter around that start without approaching the final value (6DCA1E8E: 868 STARs between 766 and 804 px from the 5th to the 95th percentile around the 784.5 px they start from, 773 after the final adjustment).
 - **A prune of the weakly tied STARs** after the joint refinement (two STARs tied when they share 3 posed registered cameras; the STARs outside the largest component of the ties unregister their centre and the cameras they alone hold): it acts on 10 of the 33 captures (300 images: 179 on 514c1ce6, 46 on 2678a364, 41 on alameda, 19 on Palace). With it the 33 captures end with 15195 trusted images registered against 15211, 12827 right and 709 wrong against 12840 and 719, and a mean F1 of 0.9296 against 0.9303: it removes 2 wrong images on 5828945d and 8 on Palace, and costs 12 right ones on 4e5c6f6d and 1 on 5e65b613, at the same processor time in total.
 - **A joint adjustment of all the STARs** before the merge (one bundle adjustment over every STAR's poses and points, the STARs tied only by the intrinsics they share, each centre held fixed): 0.37 to 6.7 million residuals, 4 to 26 iterations, 7 to 133 s (alameda, alone on the machine: 124 s against 78 s for all its 1733 STARs). Over the 33 captures the mean F1 is the same with it and without, within 0.002 on 29 captures, the final focal within 0.4 px of the one without on every capture, for 18% more processor time. With the wider set of intrinsics (`--refine-intrinsics 2`) the result is the final adjustment's, with or without the joint one: 0.983 against 0.962 on Playground and 0.831 against 0.791 on Palace, but 0.863 against 0.997 on alameda, 0.964 against 0.993 on Truck and 0.911 against 0.957 on 5992d620.
 - **The parts the scale and translation averaging leave out, averaged on their own and joined** (the two stages run again over the STARs left out, each part brought to the merged frame by the weighted median scale and offset of the centres it shares with it, before the walk): on 6DCA1E8E the joint refinement then starts at a cost of 8.8 instead of 71 and the result is no better (98 right and 484 wrong images against 165 and 420); 4e5c6f6d ends with 254 right and 22 wrong images against 273 and 3; 28618cde, 5ada248e, 2678a364, 5992d620 and Palace are unchanged.

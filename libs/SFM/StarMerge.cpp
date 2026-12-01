@@ -256,6 +256,10 @@ const char* SFM::ReconstructStar(const Scene& source, const IIndexArr& star, con
 	initCfg.evidenceMinAngle = 0;
 	initCfg.baConfig.maxObservationsPerImage = kStarObservationsPerImage;
 	initCfg.baConfig.minObservationsForCap = 0;
+	// the calibration of the matching stage is the scene's until its own adjustments: a STAR of a few views does
+	// not improve it (its refined copy goes with the STAR)
+	if (config.starMergeCfg.fixIntrinsics)
+		initCfg.refineFocalLength = false;
 	return StarInitializer::Initialize(block, initCfg) ? NULL : "star initialization failed";
 }
 

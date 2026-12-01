@@ -101,6 +101,7 @@ unsigned clusterAlignment;
 bool bUseGlobalSolver;
 bool bStarMerge;
 unsigned nStarMaxNeighbours;
+bool bStarFixIntrinsics;
 bool bExtractColors;
 float undistortAlpha;
 String strUndistortExt;
@@ -239,6 +240,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 		("use-global-solver", boost::program_options::value<bool>(&OPT::bUseGlobalSolver)->default_value(defaults.useGlobalSolver), "reconstruct with the global solver instead of the hierarchical one")
 		("star-merge", boost::program_options::value<bool>(&OPT::bStarMerge)->default_value(defaults.starMergeCfg.enabled), "reconstruct with the star merge instead of the hierarchical solver: every image and its best matched neighbours (a STAR) are reconstructed on their own, the local reconstructions are merged by one global solve and the merged poses refined (docs/design/StarMergeSFM.md)")
 		("star-max-neighbours", boost::program_options::value<unsigned>(&OPT::nStarMaxNeighbours)->default_value(defaults.starMergeCfg.maxNeighbours), "star merge: the most neighbours in the STAR of an image, its best matched ones (at least 1)")
+		("star-fix-intrinsics", boost::program_options::value<bool>(&OPT::bStarFixIntrinsics)->default_value(defaults.starMergeCfg.fixIntrinsics), "star merge: a STAR keeps the intrinsics of the matching stage (0: its bundle adjustment refines the focal, unless --focal-length forces one)")
 		("max-views-per-cluster", boost::program_options::value(&OPT::maxViewsPerCluster)->default_value(defaults.clusterCfg.maxViewsPerCluster), "maximum images per cluster for hierarchical reconstruction (0=disable clustering)")
 		("cluster-alignment", boost::program_options::value(&OPT::clusterAlignment)->default_value(defaults.globalAlignmentCfg.alignment), "sub-scene alignment method: 0=3D-3D similarity, 1=generalized-camera PnP")
 		("max-link-direction-error", boost::program_options::value(&OPT::fMaxLinkDirectionError)->default_value(defaults.resectionCfg.maxLinkDirectionError), "resection direction check threshold in degrees in [0,90] (0=disabled)")
@@ -430,9 +432,12 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 			LOG("error: --star-max-neighbours 0 (a STAR needs at least one neighbour)");
 			return false;
 		}
-	} else if (given("star-max-neighbours")) {
-		LOG("error: --star-max-neighbours given without --star-merge 1");
-		return false;
+	} else {
+		for (const char* name: {"star-max-neighbours", "star-fix-intrinsics"})
+			if (given(name)) {
+				LOG("error: --%s given without --star-merge 1", name);
+				return false;
+			}
 	}
 	if (OPT::strDenseMatcher == "flexglue" && given("roma2-model")) {
 		LOG("error: --roma2-model given with --dense-matcher flexglue (it belongs to --dense-matcher roma2; the FlexGlue model is --flexglue-model)");
@@ -631,6 +636,7 @@ int main(int argc, LPCTSTR* argv)
 	cfg.useGlobalSolver = OPT::bUseGlobalSolver;
 	cfg.starMergeCfg.enabled = OPT::bStarMerge;
 	cfg.starMergeCfg.maxNeighbours = OPT::nStarMaxNeighbours;
+	cfg.starMergeCfg.fixIntrinsics = OPT::bStarFixIntrinsics;
 	cfg.thAlignGPS = OPT::thAlignGPS;
 	cfg.baConfig.gpsPositionWeight = OPT::gpsPositionWeight;
 	cfg.baConfig.gpsPositionWeightZ = OPT::gpsPositionWeightZ;

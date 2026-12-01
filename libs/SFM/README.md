@@ -534,6 +534,7 @@ matching (the one every method uses)
 |---|---|---|---|
 | `--star-merge` | `starMergeCfg.enabled` | 0 | select the solver |
 | `--star-max-neighbours` | `starMergeCfg.maxNeighbours` | 25 | neighbours per STAR |
+| `--star-fix-intrinsics` | `starMergeCfg.fixIntrinsics` | 1 | a STAR keeps the intrinsics of the matching stage (0: refines its focal) |
 
 ```bash
 CreateStructure images/ -o scene.sfm --dense-matcher roma2 --match-mode 4 --star-merge 1
