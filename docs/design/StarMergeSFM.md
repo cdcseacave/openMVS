@@ -81,7 +81,7 @@ The STARs are built once, from the pairs the scene holds when the reconstruction
 | Bundle adjustments | 200 observations per image (`kStarObservationsPerImage`) | a STAR is the start of the merge, which the reconstruction's own adjustments refine |
 | Intrinsics | a copy of the scene's cameras per STAR, kept as the matching stage calibrated them (`fixIntrinsics`): both adjustments of the star initializer hold them | every STAR measures its poses with the one calibration the scene's own adjustments start from; a STAR of a few views does not improve it (below) |
 
-With `--star-fix-intrinsics 0` the second adjustment of a STAR (25 iterations) refines the focal of its copy, unless `--focal-length` forced one; the copy goes with the STAR. Measured on the fifteen captures that start from the EXIF focal (the others force theirs): F1 within 0.001 of the default on eleven of them and the registered images within two on all; 5ada248e 0.9475 against 0.9589, 4e5c6f6d 0.9448 against 0.9234, 17ac94cc 0.6421 against 0.5447 at the same right and wrong counts, 6DCA1E8E 0.4525 against 0.3156. The focals the STARs refine scatter around their start without approaching the final value (6DCA1E8E: 868 STARs between 766 and 804 px from the 5th to the 95th percentile around the 784.5 px the lens fit gave, 773 after the final adjustment).
+With `fixIntrinsics` off (a configuration field, no command-line option) the second adjustment of a STAR (25 iterations) refines the focal of its copy, unless `--focal-length` forced one; the copy goes with the STAR. Measured on the fifteen captures that start from the EXIF focal (the others force theirs): F1 within 0.001 of the default on eleven of them and the registered images within two on all; 5ada248e 0.9475 against 0.9589, 4e5c6f6d 0.9448 against 0.9234, 17ac94cc 0.6421 against 0.5447 at the same right and wrong counts, 6DCA1E8E 0.4525 against 0.3156. The focals the STARs refine scatter around their start without approaching the final value (6DCA1E8E: 868 STARs between 766 and 804 px from the 5th to the 95th percentile around the 784.5 px the lens fit gave, 773 after the final adjustment).
 
 `MergeStars` runs the STARs as tasks of the scene's thread pool, each single-threaded. A reconstructed STAR is reduced at once to its record of the merge (`StarMergeGraph::Star`) and freed, so memory does not grow with the number of STARs. The record holds, per posed image, its pose in the STAR's frame, its support (inlier observations) and its ray angle: the median, over the STAR's points that project inside the centre image (4096 at the most, evenly thinned), of the angle between the image's ray and the centre's. A STAR is unusable when its reconstruction failed, when it did not pose its centre and one more image, or when no point projects inside the centre image.
 
@@ -107,7 +107,6 @@ Wherever a stage keeps one connected part, it keeps the largest one. Every other
 |---|---|---|
 | `--star-merge` | `starMergeCfg.enabled` | 0 |
 | `--star-max-neighbours` | `starMergeCfg.maxNeighbours` | 25 |
-| `--star-fix-intrinsics` | `starMergeCfg.fixIntrinsics` | 1 |
 
 The thresholds of the merge are the fields of `StarMergeGraphConfig` (`starMergeCfg.merge`). None of them is on the command line.
 
