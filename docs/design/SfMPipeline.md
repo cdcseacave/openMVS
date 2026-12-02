@@ -31,7 +31,7 @@ flags say are done (see "Saved-scene resume").
 | 2 | Features | the images | keypoints and descriptors per image | `--detector-type` (AKAZE, ORB, SIFT, SIFTGPU; default SIFTGPU), `--max-features-per-cell`, `--min-features-per-cell`, `--siftgpu-cuda`, `--siftgpu-darkness-adaptivity`, `--spherical-bottom-band`, `--import-openmvg-dir`, `--export-openmvg-dir` | `Scene.cpp:Scene::ExtractFeatures` (`FeaturesExtractor.cpp:FeaturesExtractor::Extract`) | `FeatureExtraction.md`, `SiftGPUFeatureExtraction.md` |
 | 3 | Retrieval and pair selection | features (and, for RETRIEVAL, global descriptors) | the candidate pairs to match | `--match-mode` (default 1 VOCABULARY), `--vocab-max-pairs` (50), `--match-sequence-overlap` (3), `--match-verification-feedback` (1), `--dense-matcher` with `--match-mode 4` | `PairsMatcher.cpp:PairsMatcher::Match` (`CollectVocabularyPairs`, `CollectRetrievalPairs`, `CollectKnownPosePairs`, `CollectVerificationFeedbackPairs`) | `PairSelection.md` |
 | 4 | Matching | the candidate pairs | for each pair, matches between keypoints | `--dense-match` (default 0) selects the dense pass; otherwise descriptor matching. The dense pass is sized by `--dense-*` (`--roma2-model` for RoMa2 only), `--dense-matcher`, `--flexglue-model`, `--dense-min-covisibility` | descriptors: `PairsMatcher.cpp:PairsMatcher::MatchPairsBatch`; dense: `MatchDense.cpp:MatchPairsDense`; both from `Scene.cpp:Scene::MatchPairs` | `PairSelection.md`, `DenseMatching.md` |
-| 5 | Pair verification, lens fit, focal calibration | matched pairs | inlier matches and a relative pose per verified pair; the radial lens of every pinhole camera without one; focals of cameras that do not trust theirs | `--release-descriptors`; the lens fit has no option | `PairsMatcher.cpp:PairsMatcher::GeometricFilter` (inside stage 4), then `LensFit.cpp:CalibrateFocalsAndFitLenses` and `MatchDense.cpp:SwitchPlanarTwinsDense` (both from `Scene::MatchPairs`) | `TwoViewVerificationAndLens.md`, `DenseMatching.md` (planar twin switch) |
+| 5 | Pair verification, focal and lens stage | matched pairs | inlier matches and a relative pose per verified pair; the focal of every pinhole camera that does not trust its own or trusts one its pairs contradict; the radial lens of every pinhole camera without one | `--release-descriptors`; the focal and lens stage has no option | `PairsMatcher.cpp:PairsMatcher::GeometricFilter` (inside stage 4), then `LensFit.cpp:CalibrateFocalsAndFitLenses` and `MatchDense.cpp:SwitchPlanarTwinsDense` (both from `Scene::MatchPairs`) | `TwoViewVerificationAndLens.md`, `DenseMatching.md` (planar twin switch) |
 | 6 | Pair weighting | verified pairs | the composite weight of each pair | `--export-pairs-csv` writes the pairs right after this step | `PairsWeighting.cpp:ComputePairsWeights`, called by `WeighAndExportPairs` in `Scene.cpp` (from `FilterViewGraph`, or alone for a scene loaded at `PAIRS_FILTERED`) | `PairWeight.md` |
 | 7 | View-graph filtering and the contradiction cut | the weighted view graph | triplet scores per pair, the seed views (`Scene::seedViews`), a view graph with the contradicted pairs removed (or repaired, `ImagePair::returnedByRepair`), and the `PAIRS_FILTERED` state | `--filter-triplets` (1), `--triplet-cut` (0), `--triplet-min-score` (0.3), `--triplet-second-face-score` (0.75), `--max-pair-direction-residual` (45; 0 = rotation stage only), `--repair-contradicted-pairs` (1), `--image-sequence` (0) | `ViewGraphTriplets.cpp:FilterPairsByTriplets`, then `ContradictionCut.cpp:FilterPairsByContradiction`; both from `FilterViewGraph` in `Scene.cpp` | `TripletScores.md`, `ContradictionCut.md`; weights again in `PairWeight.md` |
 | 8 | Solver choice | the filtered view graph | a calibrated scene | known poses imported (modes 1 and 2) take `ReconstructKnownPoses`; else `--star-merge 1` takes `ReconstructStarMerge`; else `--use-global-solver` takes `ReconstructGlobal`; else `ReconstructHierarchical` (default) | `Scene.cpp:Scene::Reconstruct`, the ternary after the `matchImagesOnly` return | this document; `GlobalSolver.md` for `ReconstructGlobal`, `StarMergeSFM.md` for `ReconstructStarMerge` |
@@ -166,7 +166,7 @@ Camera type and the rest of the pipeline.
 |---|---|---|
 | spherical images and `--focal-length`, `--k1`, `--k2` | refused: "spherical cameras not supported for forced parameters" | `Scene.cpp` (`Scene::Import`) |
 | spherical image whose width is not twice its height | that image fails to load ("equirectangular input requires width == 2 * height") and is left without a camera; the import itself does not return an error for it | `Image.cpp` (`Image::LoadMetadata`), `Scene.cpp` (`Scene::Import`) |
-| spherical cameras and the lens fit, view-graph focal calibration | ignored: both skip every non-pinhole camera | `LensFit.cpp` (`FitLensesFromPairs`), `ViewGraphCalibrator.cpp` (`ViewGraphCalibrator::Reset`) |
+| spherical cameras and the focal and lens stage | ignored: it reads pinhole cameras only | `LensFit.cpp` (`MakeCameras`) |
 | spherical cameras and `--refine-intrinsics` | ignored for them: a spherical camera has no intrinsics block in the bundle adjustment | `SphericalCameras.md` |
 | perspective images and `--spherical-bottom-band` | ignored option | option help text |
 | spherical images and `--export-pose-quality` | supported, with a warning that the rows do not correlate with the cube-map faces of the MVS export | `BundleAdjustment.cpp` (`ExportPoseUncertaintyCSV`) |
@@ -208,11 +208,11 @@ The state flags (`Scene::Status::STATE`) and what they decide:
 | Flag | Value | Set by | Effect when set on a loaded scene |
 |---|---|---|---|
 | `FEATURES_EXTRACTED` | 1 | `ExtractFeatures` | feature extraction is skipped ("features already extracted"); `--detector-type`, `--max-features-per-cell`, `--min-features-per-cell`, `--siftgpu-*`, `--spherical-bottom-band` are not read for this scene |
-| `MATCHED` | 2 | `MatchPairs`, so `scene_matched.sfm` | pair selection and matching are skipped; `--match-mode`, `--vocab-max-pairs`, `--match-sequence-overlap` (in a sequence run the view-graph filter still reads these two for the neighbours), `--match-verification-feedback`, `--dense-*` (`--roma2-model` for RoMa2 only) matching options, `--dense-matcher` are not read (but a missing model path is still refused, see the table above); missing relative poses are computed and the lens fit, focal calibration and planar twin switch run again; without `PAIRS_FILTERED`, stages 6 and 7 run (once) |
+| `MATCHED` | 2 | `MatchPairs`, so `scene_matched.sfm` | pair selection and matching are skipped; `--match-mode`, `--vocab-max-pairs`, `--match-sequence-overlap` (in a sequence run the view-graph filter still reads these two for the neighbours), `--match-verification-feedback`, `--dense-*` (`--roma2-model` for RoMa2 only) matching options, `--dense-matcher` are not read (but a missing model path is still refused, see the table above); missing relative poses are computed and the focal and lens stage and the planar twin switch run again; without `PAIRS_FILTERED`, stages 6 and 7 run (once) |
 | `CALIBRATED` | 4 | the end of the solver, after `Reconstruct` filters and triangulates | `Reconstruct` returns false at once; see the table above |
 | `GEO_ALIGN` | 8 | `AlignToGPS` | GPS-prior refinement runs only when this is set and `--gps-position-weight` is positive |
 | `GLOBAL_DESCRIPTORS` | 16 | `ComputeGlobalDescriptors` | RETRIEVAL does not describe the images again, unless the stored descriptors have the size of another dense matcher |
-| `PAIRS_FILTERED` | 32 | `FilterViewGraph` (stage 7), so every `--match-images-only` output and `scene_pre_reconstruction.sfm` | stages 2 to 7 are skipped: no extraction, matching, lens fit or view-graph filter runs; the pairs are only weighed with the run's configuration (stage 6) and exported; the stored seed views reach the star initializer. The view-graph options (`--filter-triplets`, `--triplet-*`, `--max-pair-direction-residual`, `--repair-contradicted-pairs`, `--image-sequence`, `--sequence-max-gap`) are not read for this scene (a sequence run with a warning) |
+| `PAIRS_FILTERED` | 32 | `FilterViewGraph` (stage 7), so every `--match-images-only` output and `scene_pre_reconstruction.sfm` | stages 2 to 7 are skipped: no extraction, matching, focal and lens stage or view-graph filter runs; the pairs are only weighed with the run's configuration (stage 6) and exported; the stored seed views reach the star initializer. The view-graph options (`--filter-triplets`, `--triplet-*`, `--max-pair-direction-residual`, `--repair-contradicted-pairs`, `--image-sequence`, `--sequence-max-gap`) are not read for this scene (a sequence run with a warning) |
 
 Options read only for a fresh scene (they act in `Scene::Import` on a new image list): the image source list, `--camera-type`,
 `--default-focal-ratio`, the camera merge. Options applied to a resumed scene too: `-f`, `--k1`, `--k2`,
@@ -236,7 +236,6 @@ structs of `libs/SFM`:
 |---|---|---|
 | minimum composite weight for a pair to form tracks and to enter the contradiction cut | 1.22 | `Scene.h:ReconstructionConfig::minPairWeight` |
 | minimum composite weight for a pair to be an edge of the clustering graph | 0.9 | `SceneCluster.h:ClusterConfig::minPairWeight` |
-| minimum composite weight for a pair to give a focal residual | 0.9 | `ViewGraphCalibrator.h:ViewGraphCalibratorConfig::minPairWeight` |
 | triangulation reprojection bar, coarse and fine | 4 px and 2 px | `Scene.h:ReconstructionConfig::maxReprojError`, `maxFineReprojError` |
 | minimum triangulation angle | 1.5 degrees in the merged scene's and the final filters, 1.0 while a block starts and grows | `Scene.h:ReconstructionConfig::minAngleThreshold`, `Resection.h:ResectionConfig::minAngleThreshold`, `StarInitializer.h:StarInitConfig::minAngleThreshold` |
 | clusters aim at | 133 images (two thirds of 200), floor 53 | `SceneCluster.h:ClusterConfig` |
@@ -246,9 +245,6 @@ structs of `libs/SFM`:
 | full bundle adjustment every | 25, 50, 100 registered images | `Resection.h:ResectionConfig::fullBAEvery` |
 | pair constraints in bundle adjustment: allowed distance of the model's relative pose from a verified pair | 1 degree rotation, 2 degrees baseline direction | `Scene.h:ReconstructionConfig::relativeRotationSigma` |
 
-`CreateStructure` sets `cfg.viewgraphCfg.maxTwoViewError = 0` (`CreateStructure.cpp` (`main`)), which disables the pair
-filtering of the view-graph focal calibration.
-
 ## Invariants
 
 - The order of stages 1 to 7 is the same for every solver; the solver choice (stage 8) is made once, after the view graph
@@ -256,7 +252,7 @@ filtering of the view-graph focal calibration.
 - Pair weights are recomputed at the start of stage 6, so a saved scene's weights never reach a reconstruction.
 - The view-graph filters run once on a scene's pairs: `PAIRS_FILTERED` is set by them and only by them, and a scene in
   that state is neither matched nor filtered again (`FilterViewGraph` asserts it).
-- Every consumer of pair geometry runs after the lens fit and the planar twin switch (`Scene::MatchPairs`).
+- Every consumer of pair geometry runs after the focal and lens stage and the planar twin switch (`Scene::MatchPairs`).
 - Stages 8c and 8d run only when stage 8a produced more than one block (`SceneBlocks::IsSplit`).
 - `CALIBRATED` is set by the tail of `Reconstruct` whenever the solver returned true, whatever number of images it
   registered.

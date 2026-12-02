@@ -99,15 +99,15 @@ struct SFM_API MatchConfig
 	// Hamming (true) vs L2 on quantized bytes (false).
 	bool descriptorsAreBinary; // set by DefaultsForFeatureType
 
-	bool viewGraphCalibrationEnabled = true;  // Enable view graph calibration
-	// The radial lens fit from pairs (LensFit.h), run after the view-graph calibration on every
-	// pinhole camera that has no lens and trusts its focal; no command-line flag, and its settings are constants
-	bool lensFitEnabled = true;            // fit the lens of every camera that has none
-	// constant: pairs a camera's fit reads at most, heaviest first
+	// The focal and lens stage of the matching (LensFit.h): no command-line flag, and its settings are constants
+	bool viewGraphCalibrationEnabled = true; // estimate the focal of every camera that does not trust its own, or trusts one its pairs contradict
+	bool lensFitEnabled = true;              // fit the lens of every camera that has none
+	// constant: pairs a camera's calibration reads at most, heaviest first
 	static constexpr unsigned lensFitMaxPairs = 150;
-	// constant: eligible pairs a camera needs to be fitted: fits stop failing at 8-10 pairs, 20 leaves a margin
-	static constexpr unsigned lensFitMinPairs = 20;
-	// constant: verified sparse matches each pair contributes, and the least an eligible pair holds
+	// constant: pairs a camera's fit needs: from 6 on, the worst lens over 20 synthetic scenes of each of three lenses is 3 px off
+	// (5 px with 3 pairs) and the worst focal 0.7% (2.2%)
+	static constexpr unsigned lensFitMinPairs = 6;
+	// constant: matches each pair contributes to the joint fit, and the least a pair of the stage holds
 	static constexpr unsigned lensFitMatchesPerPair = 200;
 	// constant: degrees: a pair turning less moves its points too little across the frame for the lens to show
 	static constexpr float lensFitMinRotation = 5.f;
@@ -115,12 +115,10 @@ struct SFM_API MatchConfig
 	static constexpr float lensFitMaxRotation = 45.f;
 	// constant: pixels: the soft L1 scale of the Sampson error, quadratic below it and linear above
 	static constexpr float lensFitLossScale = 1.f;
-	// constant: the median error must fall this fraction below the poses' own refinement at the starting lens for the lens to be kept
+	// constant: the median error must fall this fraction below what the poses explain without a lens for the lens to be kept
 	static constexpr float lensFitMinErrorDrop = 0.10f;
-	// constant: median error must fall this fraction below the fixed-focal fit to accept a free-focal move
+	// constant: the median error must fall this fraction below the fit that holds a trusted focal for the focal to move
 	static constexpr float lensFitFocalMinErrorDrop = 0.10f;
-	// constant: maximum pose re-estimation + joint lens fit rounds, stopping once no pose is replaced
-	static constexpr unsigned lensFitRounds = 10;
 	bool useCUDA = true; // use CUDA for SiftMatchGPU if available (otherwise OpenGL)
 
 	// Pairs weighting parameters

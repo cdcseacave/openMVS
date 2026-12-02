@@ -9,7 +9,7 @@ main(argv)
   argv[1] == 0 or missing → UnitTests()      — data structures, math, codecs, mesh and image units
   argv[1] == 1            → the SFM table    — 100 entries, file by file in pipeline order
   argv[1] >= 2            → the MVS tests    — PipelineTest and the mesh/neighbor/cache tests after it
-  argv[1] not a number    → MVS::SynthTool() — tool modes (see Synthetic Depth GT)
+  argv[1] not a number    → SFM::CalibTool() (modes calib*) or MVS::SynthTool() — tool modes (see Tool modes)
 ```
 
 A test returns `false` on failure, and `main()` then prints `ERROR: <name> failed!` and returns `EXIT_FAILURE` at once.
@@ -127,12 +127,9 @@ Every block states its contract with `ASSERT`; a call outside it is a bug in the
 | Test | Covers |
 |------|--------|
 | `LensMatchingTest` | the matchers and the re-verification through a lens the camera knows |
-| `LensFitRecoveryTest` | `FitLensesFromPairs` recovers the lenses that rendered the pairs |
-| `LensFitFocalTest` | the lens fit's focal check corrects a rejected trusted focal and keeps a right one |
-| `LensFitLimitsTest` | what the lens fit refuses or leaves alone |
-| `LensFitStageTest` | the lens stage of the matching (`FitLensesAndReverifyPairs`) brings pairs to their true rotation |
-| `LensFitUntrustedFocalTest` | an untrusted focal fitted with its lens from the import focal, and its fallbacks |
-| `ViewGraphCalibratorTest` | focal refinement over the view graph |
+| `CalibrationSyntheticTest` | the focal and lens stage (`CalibrateFocalsAndFitLenses`) recovers the focals and lenses that rendered synthetic pairs, from right, wrong and guessed focals |
+| `CalibrationStageTest` | what the stage leaves alone (few pairs, a given lens, its switches) and the pairs verified again at their true rotation |
+| `ViewGraphCalibratorTest` | the focal of a camera from the fundamental matrices of its pairs (`CalibrateFocalsFromViewGraph`) |
 
 **`TestsSFMViewGraph.cpp`**
 
@@ -314,7 +311,14 @@ Tests sphfuse <verbosity> [panoWidth=512] [numPanos=3] [faces=1] [fusionFilter=2
 Tests evaldepth <gt.dmap|gtFolder> <est.dmap|estFolder> [pinhole|spherical]
 Tests evalcloud <cloud.ply|scene.mvs> <gtFolder> [evalWidth] [th1% th2% th3%]
 Tests facescene <scene.mvs> <gtFolder> <outFolder> <panoWidth> [faceSize]   # cube-face baseline of a spherical scene
+Tests calib-match <verbosity> <images> <out.sfm> [threads]                 # the images matched by the default pipeline, the focal and lens stage off
+Tests calib <verbosity> <matched.sfm> <out.txt> <focal px> <trusted 0|1> [threads] [jitter] [seed] [lensfit=1]
 ```
+`calib` is the benchmark of the focal and lens stage on real captures (`docs/design/TwoViewVerificationAndLens.md`,
+Validation): every pinhole camera of the matched scene is given the focal (times `exp(jitter N(0,1))` per camera), no
+lens, trusted or not; every pair is verified again through those cameras; `CalibrateFocalsAndFitLenses` runs, and
+`out.txt` receives the stage's seconds, every image's camera and every posed pair's relative pose, for a driver that
+holds the reference calibration to score.
 
 ## Logging Convention
 

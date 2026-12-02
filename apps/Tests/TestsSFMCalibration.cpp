@@ -366,27 +366,17 @@ bool LensMatchingTest()
 
 namespace {
 
-// One synthetic camera of the lens fit's scenes: its frame, focal and TRUE lens
+// One synthetic camera of the calibration scenes: its frame, focal and TRUE lens
 struct LensTestCamera {
 	int width, height;
 	REAL focal, k1, k2;
 };
-// A: a strong barrel lens, 164 px at the corner (Playground's is 72 px); B: another device, a mild
-// pincushion of 22 px; P: A's frame without a lens -- the cameras the prototype's synthetic scenes
-// were drawn with (lens_fit_synthetic.py), whose measurements set the bars below
+// A: a strong barrel lens, 164 px at the corner; B: another device, a mild pincushion of 22 px; P: A's frame without
+// a lens; PINCUSHION: A's frame through a pincushion of +160 px at the corner (k1 alone)
 const LensTestCamera LENS_TEST_A{1920, 1080, REAL(1400), REAL(-0.20), REAL(0.05)};
 const LensTestCamera LENS_TEST_B{1280, 960, REAL(900), REAL(0.06), REAL(-0.03)};
 const LensTestCamera LENS_TEST_P{1920, 1080, REAL(1400), REAL(0), REAL(0)};
-// A's frame through a pincushion of +160 px at the corner (k1 alone), which a fit from no lens falls short
-// of in 42 of 100 scenes of 40 pairs
 const LensTestCamera LENS_TEST_PINCUSHION{1920, 1080, REAL(1400), REAL(0.37664), REAL(0)};
-// A's frame through a lens too faint to matter, 1e-3 px at the corner: exact positions through it
-// leave the poses alone an error at the level of float rounding, which a fitted lens can still lower
-// by more than MatchConfig::lensFitMinErrorDrop, and for which no lens may be kept
-const LensTestCamera LENS_TEST_FAINT{1920, 1080, REAL(1400), REAL(-1.5e-6), REAL(0)};
-// A given k1 (k2 0) that folds camera B's lens at 0.41 of its focal from the centre, 365 px, well inside
-// its frame (its corner lies at 0.89): past the fold its undistortion has no answer
-constexpr REAL LENS_TEST_FOLDING_K1 = REAL(-0.9);
 
 // The focal a camera of a lens scene is given, and whether it is trusted (a calibration, a forced focal) or not (an EXIF
 // 35 mm-equivalent focal, the import's default)
@@ -410,36 +400,10 @@ constexpr REAL LENS_TEST_NOISE_PX = REAL(0.5);               // Gaussian noise o
 constexpr REAL LENS_TEST_OUTLIER_SHARE = REAL(0.05);         // share of a pair's second-view positions replaced by random ones
 constexpr unsigned LENS_TEST_RADII = 64;                     // radii the displacement curves are compared at
 constexpr REAL LENS_TEST_REACH_PERCENTILE = REAL(0.99);      // a camera's reach: this quantile of its matched keypoints' radii
-// the bars: within the reach of its matches a lens is recovered to 2 px (over 30 seeds of these scenes
-// the 90th percentile is 1.25 px for one camera, 1.69 px for one beside a held lens; 2 px is 1.2% of the
-// 164 px lens and far under a fit that fails, 3.4 px and more), except the strong lens fitted from cross
-// pairs alone, whose second unknown lens leaves 3.35 median, 3.80 p90 in the prototype: 5 px for it
+// the bars: within the reach of its matches a lens is recovered to 2 px (1.2% of the 164 px lens; the stage's worst over
+// the scenes of CalibrationSyntheticTest is 0.8 px), and a focal to 1% (its worst is 0.2%)
 constexpr REAL LENS_TEST_MAX_ERROR_PX = REAL(2);
-// the focal check's bar: a focal the check moved lands within 1% of the true one
 constexpr REAL LENS_TEST_FOCAL_MAX_ERROR = REAL(0.01);
-// The import's default focal of a camera with no EXIF focal, a ratio of its long side (ImportConfig::defaultFocalRatio)
-constexpr REAL LENS_TEST_DEFAULT_FOCAL_RATIO = REAL(1.2);
-// The share of its sparse inliers a pair keeps when verified again while one of its cameras still has an unknown focal
-constexpr double LENS_TEST_MIN_INLIER_SHARE = 0.9;
-// The focal camera B is given in LensFitFocalTest's estimated case, a scale of the true one: 4% short, where the free
-// fit lowers the median error 8% (0.371 -> 0.340 px), under the bar a trusted focal is held to
-constexpr REAL LENS_TEST_ESTIMATED_FOCAL_SCALE = REAL(0.96);
-constexpr REAL LENS_TEST_CROSS_MAX_ERROR_PX = REAL(5);
-// The scene of LensFitRecoveryTest's slow case, and the rounds of pose re-estimation its fit takes more
-// than: its first joint fit reaches 63 px of the 164 at the corner, 18 of its 40 pairs keeping their
-// pinhole baselines reversed, and the rounds then replace 2, 4, 6 and 3 poses before one replaces none
-// (5 rounds; 3 leave the lens 6.7 px off within reach). Over 100 seeds of this scene no fit that ends
-// takes more than 5 rounds
-constexpr unsigned LENS_TEST_SLOW_SEED = 32;
-constexpr unsigned LENS_TEST_SLOW_MIN_ROUNDS = 3;
-// The scenes of LensFitRecoveryTest's fits held short from no lens: camera A's, whose first joint fit stops
-// at 52 px of the 164 at the corner, 19 of its 40 pairs keeping their pinhole baselines more than 90 deg
-// off and each then explained best by its pose at that lens, so that no round of pose re-estimation
-// replaces one (86 px off within reach); and the pincushion's, whose first joint fit stops at 70 px of the
-// 160 (71 px off). Each fails the check, and the fit started again from its lens doubled reaches the
-// lens
-constexpr unsigned LENS_TEST_HELD_SEED = 14;
-constexpr unsigned LENS_TEST_PINCUSHION_SEED = 7;
 
 // A rotation of `deg` degrees about `axis` (normalized here), Rodrigues
 Matrix3x3 LensTestRotation(Point3 axis, REAL deg)
@@ -624,368 +588,17 @@ REAL LensCurveError(const Scene& scene, unsigned idxCamera, const LensTestCamera
 }
 } // namespace
 
-// A scene of a lens test and what the library made of it. The cases of a lens test are independent scenes and fits, so each runs on a
-// thread of its own (RunConcurrently) and the checks, which end the test at the first failure, are made afterwards in the order of
-// the cases, each with its own message.
-struct LensTestFit {
-	Scene scene;
-	LensFitReport report;
-	bool solved = false;          // CalibrateFocalsAndFitLenses' result
-	std::vector<double> measured; // what the case took before or after the fit, for its checks
-
-	explicit LensTestFit(unsigned numThreads) : scene(numThreads) {}
+// One case of CalibrationSyntheticTest: a synthetic capture, what its cameras are given, and what the stage must make of them
+struct CalibrationCase {
+	const char* name;
+	std::vector<LensTestCamera> cameras; // the true ones
+	std::vector<LensTestPairs> pairs;
+	unsigned seed;
+	std::vector<LensTestGiven> given;    // the focal each camera starts from, and whether it trusts it
+	std::vector<bool> fitted;            // whether each camera's lens must be fitted and kept
 };
-// A job builds its scene (with the given thread count, which the lens fit and the matcher read from the scene) and fits it. Contract: a
-// job touches only the objects it creates itself and the library calls the lens tests make (BuildLensTestScene, FitLensesFromPairs,
-// FitLensesAndReverifyPairs, CalibrateFocalsAndFitLenses), which keep no mutable static state, draw from no global random generator
-// (every draw is from a std::mt19937 seeded in the job or from PoseLib's per-call seed) and write no file; a job makes no TEST_CHECK
-// and captures no object another job writes.
-typedef std::function<LensTestFit(unsigned numThreads)> LensTestJob;
-static std::vector<LensTestFit> RunConcurrently(const std::vector<LensTestJob>& jobs)
-{
-	ASSERT(!jobs.empty());
-	// the machine's cores are shared by the jobs, so that N cases do not each start as many threads as there are cores
-	const unsigned numThreads = MAXF(1u, std::thread::hardware_concurrency()/(unsigned)jobs.size());
-	const int numOpenCVThreads = cv::getNumThreads(); // ComputeRelativePoses sets it process-wide, from each scene's thread count
-	#ifdef _USE_OPENMP
-	const int numOpenMPThreads = omp_get_max_threads(); // a Scene sets it (here: when a fit is moved out of its job) to its own thread count
-	#endif
-	std::vector<std::future<LensTestFit>> futures;
-	for (const LensTestJob& job : jobs)
-		futures.push_back(std::async(std::launch::async, job, numThreads));
-	std::vector<LensTestFit> fits;
-	for (std::future<LensTestFit>& future : futures)
-		fits.push_back(future.get());
-	cv::setNumThreads(numOpenCVThreads);
-	#ifdef _USE_OPENMP
-	omp_set_num_threads(numOpenMPThreads);
-	#endif
-	return fits;
-}
-// the job of a scene of `cameras` built by BuildLensTestScene and fitted by FitLensesFromPairs (the cameras in `calibrated` held)
-static LensTestJob FitJob(const std::vector<LensTestCamera>& cameras, const std::vector<LensTestPairs>& pairs, unsigned seed,
-	REAL givenFocalScale = REAL(1), const std::unordered_set<size_t>& calibrated = {})
-{
-	return [=](unsigned numThreads) {
-		LensTestFit fit(numThreads);
-		std::unordered_map<PairIdx, Pose3D> truePoses;
-		BuildLensTestScene(fit.scene, cameras, pairs, seed, truePoses, LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, givenFocalScale);
-		std::unordered_set<CameraPtr> calibratedCameras;
-		for (const size_t idxCamera : calibrated)
-			calibratedCameras.insert(fit.scene.cameras[idxCamera]);
-		fit.report = FitLensesFromPairs(fit.scene, MatchConfig(), calibratedCameras);
-		return fit;
-	};
-}
-
-// The lens fit from pairs recovers the lenses that rendered them: one camera from 40 pairs that turn
-// and move, to LENS_TEST_MAX_ERROR_PX over the radii its matches reach, the lens set on the camera;
-// the same from a scene whose first joint fit falls far short of the lens, which the rounds of pose
-// re-estimation reach after more than LENS_TEST_SLOW_MIN_ROUNDS of them, and from scenes whose
-// first joint fit from no lens is held short of it, a barrel lens and a pincushion, which the check
-// tells and the fit started again from the lens reached so far scaled reaches; a first fit that
-// reaches its lens passes the check and runs no other start;
-// two cameras with different lenses joined only by 40 cross pairs, each fitted, the weak lens to
-// LENS_TEST_MAX_ERROR_PX and the strong one to LENS_TEST_CROSS_MAX_ERROR_PX
-bool LensFitRecoveryTest()
-{
-	TestScope scope("LensFitRecoveryTest");
-	const std::vector<LensTestFit> fits(RunConcurrently({
-		FitJob({LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 40}}, 7),
-		// one camera whose first joint fit falls far short of its lens: each round of pose re-estimation through the lens so far turns a
-		// few more pairs right and takes the lens further, until a round replaces no pose
-		FitJob({LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 40}}, LENS_TEST_SLOW_SEED),
-		// one camera whose first joint fit from no lens is held short of its lens by the pairs whose pinhole poses it cannot turn: a
-		// barrel lens, and a pincushion
-		FitJob({LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 40}}, LENS_TEST_HELD_SEED),
-		FitJob({LENS_TEST_PINCUSHION}, {{0, 0, LensTestMotion::TURN, 40}}, LENS_TEST_PINCUSHION_SEED),
-		FitJob({LENS_TEST_A, LENS_TEST_B}, {{0, 1, LensTestMotion::TURN, 40}}, 11)}));
-	{
-		const LensTestFit& fit = fits[0];
-		const LensFitOutcome& outcome = fit.report.cameras[0];
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		TEST_CHECK(outcome.status == LensFitOutcome::FITTED && camera.k1 == outcome.k1 && camera.k2 == outcome.k2 && camera.k3 == 0 && camera.p1 == 0 && camera.p2 == 0,
-			"one camera, status %u, lens %g %g on the camera, median %.3f -> %.3f px over %u pairs",
-			(unsigned)outcome.status, camera.k1, camera.k2, outcome.medianBefore, outcome.medianAfter, outcome.numPairs);
-		const REAL error = LensCurveError(fit.scene, 0, LENS_TEST_A);
-		TEST_CHECK(error <= LENS_TEST_MAX_ERROR_PX, "one camera, the fitted lens (%g, %g) is %.2f px off the true one within its matches' reach", camera.k1, camera.k2, error);
-		TEST_CHECK(fit.report.numStarts == 1, "one camera, its fit ran %u starts where its first passes the check", fit.report.numStarts);
-		VERBOSE("LensFitRecoveryTest: one camera, k1 %.4f k2 %.4f (true -0.20 0.05), %.2f px off within reach, median %.3f -> %.3f px, %.1f s",
-			camera.k1, camera.k2, error, outcome.medianBefore, outcome.medianAfter, fit.report.seconds);
-	}
-	{
-		const LensTestFit& fit = fits[1];
-		const LensFitOutcome& outcome = fit.report.cameras[0];
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		TEST_CHECK(outcome.status == LensFitOutcome::FITTED, "one camera recovered slowly, status %u, median %.3f -> %.3f px over %u pairs",
-			(unsigned)outcome.status, outcome.medianBefore, outcome.medianAfter, outcome.numPairs);
-		const REAL error = LensCurveError(fit.scene, 0, LENS_TEST_A);
-		TEST_CHECK(error <= LENS_TEST_MAX_ERROR_PX, "one camera recovered slowly, the fitted lens (%g, %g) is %.2f px off the true one within its matches' reach after %u rounds of pose re-estimation",
-			camera.k1, camera.k2, error, (unsigned)fit.report.reestimatedPoses.size());
-		TEST_CHECK(fit.report.reestimatedPoses.size() > LENS_TEST_SLOW_MIN_ROUNDS, "one camera recovered slowly, its fit took only %u rounds of pose re-estimation, the fixture does not exercise them",
-			(unsigned)fit.report.reestimatedPoses.size());
-		VERBOSE("LensFitRecoveryTest: one camera recovered slowly, %.2f px off within reach after %u rounds of pose re-estimation, %.1f s",
-			error, (unsigned)fit.report.reestimatedPoses.size(), fit.report.seconds);
-	}
-	for (const bool pincushion : {false, true}) {
-		const LensTestFit& fit = fits[2 + pincushion];
-		const char* const name = pincushion ? "a pincushion held short from no lens" : "one camera held short from no lens";
-		const LensTestCamera& lens = pincushion ? LENS_TEST_PINCUSHION : LENS_TEST_A;
-		const LensFitOutcome& outcome = fit.report.cameras[0];
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		TEST_CHECK(outcome.status == LensFitOutcome::FITTED, "%s, status %u, median %.3f -> %.3f px over %u pairs", name, (unsigned)outcome.status,
-			outcome.medianBefore, outcome.medianAfter, outcome.numPairs);
-		const REAL error = LensCurveError(fit.scene, 0, lens);
-		TEST_CHECK(error <= LENS_TEST_MAX_ERROR_PX, "%s, the fitted lens (%g, %g) is %.2f px off the true one within its matches' reach", name, camera.k1, camera.k2, error);
-		TEST_CHECK(fit.report.numStarts >= 2, "%s, its fit ran %u start, the check let the first through", name, fit.report.numStarts);
-		VERBOSE("LensFitRecoveryTest: %s, k1 %.4f k2 %.4f (true %.4f %.4f), %.2f px off within reach, %.1f s", name, camera.k1, camera.k2, lens.k1, lens.k2, error, fit.report.seconds);
-	}
-	{
-		const LensTestFit& fit = fits[4];
-		TEST_CHECK(fit.report.cameras[0].status == LensFitOutcome::FITTED && fit.report.cameras[1].status == LensFitOutcome::FITTED, "two cameras, statuses %u %u",
-			(unsigned)fit.report.cameras[0].status, (unsigned)fit.report.cameras[1].status);
-		const REAL errorA = LensCurveError(fit.scene, 0, LENS_TEST_A), errorB = LensCurveError(fit.scene, 1, LENS_TEST_B);
-		TEST_CHECK(errorA <= LENS_TEST_CROSS_MAX_ERROR_PX && errorB <= LENS_TEST_MAX_ERROR_PX, "two cameras joined by cross pairs only, %.2f and %.2f px off the true lenses within reach", errorA, errorB);
-		VERBOSE("LensFitRecoveryTest: two cameras from cross pairs only, %.2f and %.2f px off within reach", errorA, errorB);
-	}
-	return scope.Pass("one camera, the slow and the held-short scenes, two cameras from cross pairs");
-}
-
-// The focal check of the lens fit corrects a trusted focal its pairs clearly reject and leaves a right
-// one exactly as it is: the strong barrel lens of camera A given a focal 20% short and 20% long of the
-// one its pairs were rendered with, and a camera without a lens given one 15% short, each take a focal
-// within LENS_TEST_FOCAL_MAX_ERROR of the true one, the lens fitted at it within LENS_TEST_MAX_ERROR_PX
-// of the true one over its matches' reach; so do the scenes whose fit from no lens is held short of the
-// lens (LENS_TEST_PINCUSHION_SEED's pincushion given a focal 15% short and 15% long, LENS_TEST_HELD_SEED's
-// barrel given one 15% short), whose held fit fails the check of a fit until it restarts, and that barrel
-// given a focal 20% short, whose free fit from no lens stalls 16% short while its held fit passes the
-// check; camera B's mild lens given a focal 4% short keeps it while it is trusted (the free fit lowers the
-// median error under lensFitFocalMinErrorDrop) and takes the free fit's within the same bars where it is
-// an untrusted start (an estimate); given its true focal, the camera keeps it bit for bit and the lens
-// comes out as true within the same bar
-bool LensFitFocalTest()
-{
-	TestScope scope("LensFitFocalTest");
-	struct Variant {
-		const char* name;
-		LensTestCamera camera;
-		REAL givenFocalScale;
-		unsigned seed;
-	};
-	const Variant moved[] = {
-		{"a strong lens, the focal 20% short", LENS_TEST_A, REAL(0.8), 7},
-		{"a strong lens, the focal 20% long", LENS_TEST_A, REAL(1.2), 7},
-		{"no lens, the focal 15% short", LENS_TEST_P, REAL(0.85), 7},
-		{"a pincushion held short from no lens, the focal 15% short", LENS_TEST_PINCUSHION, REAL(0.85), LENS_TEST_PINCUSHION_SEED},
-		{"a pincushion held short from no lens, the focal 15% long", LENS_TEST_PINCUSHION, REAL(1.15), LENS_TEST_PINCUSHION_SEED},
-		{"a strong lens held short from no lens, the focal 15% short", LENS_TEST_A, REAL(0.85), LENS_TEST_HELD_SEED},
-		{"a strong lens whose free fit from no lens stalls, the focal 20% short", LENS_TEST_A, REAL(0.8), LENS_TEST_HELD_SEED},
-	};
-	constexpr size_t numMoved = sizeof(moved)/sizeof(moved[0]);
-	std::vector<LensTestJob> jobs;
-	for (const Variant& variant : moved)
-		jobs.push_back(FitJob({variant.camera}, {{0, 0, LensTestMotion::TURN, 40}}, variant.seed, variant.givenFocalScale));
-	// camera B's mild lens given a focal 4% short: trusted, the focal is a prior the bar protects, and the free fit's median error falls
-	// 8% (under lensFitFocalMinErrorDrop), so it is kept; an untrusted start, an unknown, the check takes the free fit's focal and the
-	// lens is fitted at it
-	jobs.push_back(FitJob({LENS_TEST_B}, {{0, 0, LensTestMotion::TURN, 40}}, 7, LENS_TEST_ESTIMATED_FOCAL_SCALE));
-	jobs.push_back(FitJob({LENS_TEST_B}, {{0, 0, LensTestMotion::TURN, 40}}, 7, LENS_TEST_ESTIMATED_FOCAL_SCALE, {0}));
-	// the true focal given
-	jobs.push_back(FitJob({LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 40}}, 7));
-	const std::vector<LensTestFit> fits(RunConcurrently(jobs));
-	for (size_t i = 0; i < numMoved; ++i) {
-		const Variant& variant = moved[i];
-		const LensTestFit& fit = fits[i];
-		const LensFitOutcome& outcome = fit.report.cameras[0];
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		const REAL focalError = ABS(camera.fx/variant.camera.focal - REAL(1));
-		TEST_CHECK(outcome.focalMoved && camera.fx == camera.fy && focalError <= LENS_TEST_FOCAL_MAX_ERROR,
-			"%s, focal %s %g -> %g (true %g, %.2f%% off), median %.3f held, %.3f free", variant.name, outcome.focalMoved ? "moved" : "kept",
-			outcome.focalBefore, camera.fx, variant.camera.focal, 100*focalError, outcome.medianFocalHeld, outcome.medianFocalFree);
-		REAL lensError = 0;
-		if (variant.camera.k1 != 0 || variant.camera.k2 != 0) {
-			TEST_CHECK(outcome.status == LensFitOutcome::FITTED, "%s, lens status %u at the moved focal", variant.name, (unsigned)outcome.status);
-			lensError = LensCurveError(fit.scene, 0, variant.camera);
-			TEST_CHECK(lensError <= LENS_TEST_MAX_ERROR_PX, "%s, the lens (%g, %g) at the moved focal %g is %.2f px off the true one",
-				variant.name, camera.k1, camera.k2, camera.fx, lensError);
-		}
-		VERBOSE("LensFitFocalTest: %s, focal %g -> %g (true %g, %.2f%% off), lens %.2f px off, median %.3f held, %.3f free, %.1f s",
-			variant.name, outcome.focalBefore, camera.fx, variant.camera.focal, 100*focalError, lensError,
-			outcome.medianFocalHeld, outcome.medianFocalFree, fit.report.seconds);
-	}
-	for (const bool estimated : {false, true}) {
-		const LensTestFit& fit = fits[numMoved + estimated];
-		const LensFitOutcome& outcome = fit.report.cameras[0];
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		const REAL focalError = ABS(camera.fx/LENS_TEST_B.focal - REAL(1));
-		const REAL lensError = outcome.status == LensFitOutcome::FITTED ? LensCurveError(fit.scene, 0, LENS_TEST_B) : REAL(0);
-		const bool right = estimated ?
-			outcome.focalMoved && camera.fx == camera.fy && focalError <= LENS_TEST_FOCAL_MAX_ERROR &&
-				outcome.status == LensFitOutcome::FITTED && lensError <= LENS_TEST_MAX_ERROR_PX :
-			!outcome.focalMoved && camera.fx == LENS_TEST_ESTIMATED_FOCAL_SCALE*LENS_TEST_B.focal;
-		TEST_CHECK(right, "a mild lens given a focal 4%% short, %s: focal %s %g -> %g (true %g, %.2f%% off), lens status %u, %.2f px off, median %.3f held, %.3f free",
-			estimated ? "estimated" : "trusted", outcome.focalMoved ? "moved" : "kept", outcome.focalBefore, camera.fx,
-			LENS_TEST_B.focal, 100*focalError, (unsigned)outcome.status, lensError, outcome.medianFocalHeld, outcome.medianFocalFree);
-		VERBOSE("LensFitFocalTest: a mild lens given a focal 4%% short, %s: focal %s %g -> %g (true %g, %.2f%% off), lens %.2f px off, median %.3f held, %.3f free",
-			estimated ? "estimated" : "trusted", outcome.focalMoved ? "moved" : "kept", outcome.focalBefore, camera.fx,
-			LENS_TEST_B.focal, 100*focalError, lensError, outcome.medianFocalHeld, outcome.medianFocalFree);
-	}
-	{
-		// the true focal given: kept bit for bit, and the lens the true one
-		const LensTestFit& fit = fits[numMoved + 2];
-		const LensFitOutcome& outcome = fit.report.cameras[0];
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		const REAL lensError = outcome.status == LensFitOutcome::FITTED ? LensCurveError(fit.scene, 0, LENS_TEST_A) : REAL(0);
-		TEST_CHECK(!outcome.focalMoved && camera.fx == LENS_TEST_A.focal && camera.fy == LENS_TEST_A.focal && outcome.focalBefore == LENS_TEST_A.focal &&
-			outcome.status == LensFitOutcome::FITTED && lensError <= LENS_TEST_MAX_ERROR_PX,
-			"the true focal, %s, focal %g, lens status %u, %.2f px off the true one, median %.3f held, %.3f free",
-			outcome.focalMoved ? "moved" : "kept", camera.fx, (unsigned)outcome.status, lensError, outcome.medianFocalHeld, outcome.medianFocalFree);
-		VERBOSE("LensFitFocalTest: the true focal kept (the free fit reached %g), lens %.2f px off, median %.3f held, %.3f free",
-			outcome.focalFree, lensError, outcome.medianFocalHeld, outcome.medianFocalFree);
-	}
-	return scope.Pass("the seven moved-focal scenes, a mild lens given a focal 4%% short trusted and estimated, the true focal kept");
-}
-
-// The lens fit leaves a camera it cannot take as it is, and refuses what no lens explains:
-// - refusals: pairs of a camera without a lens (its median error does not fall), forward pairs that hide a strong lens (the
-//   acceptance refuses rather than keep a lens the pairs cannot tell, folding or not), and exact positions (the error is float
-//   rounding), without a lens or through one too faint to matter, which the error drop alone would keep; every refused camera is left
-//   without a lens;
-// - a camera the fit cannot hold leaves it with every pair it has: one under the minimum of eligible pairs, one whose given lens has
-//   terms past k1 and k2, one whose focal is not trusted and one whose given lens folds within its frame are each left as they are, and
-//   the camera they pair with is fitted from its own pairs alone (those of the 30 it is built with that pass the fit's per-pair bars),
-//   to LENS_TEST_MAX_ERROR_PX; a camera given its true lens as k1, k2 alone is held, its lens untouched, and its cross pairs, either
-//   camera first, join the fitted camera's own
-bool LensFitLimitsTest()
-{
-	TestScope scope("LensFitLimitsTest");
-	struct Refusal {
-		const char* name;
-		LensTestCamera camera;
-		LensTestMotion motion;
-		REAL noisePx, outlierShare;
-		bool mayFold; // refused as FOLDS is right too, not only as NO_ERROR_DROP
-	};
-	const Refusal refusals[] = {
-		{"no lens", LENS_TEST_P, LensTestMotion::TURN, LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, false},
-		{"forward pairs", LENS_TEST_A, LensTestMotion::FORWARD, LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, true},
-		{"no noise", LENS_TEST_P, LensTestMotion::TURN, REAL(0), REAL(0), false},
-		{"a faint lens", LENS_TEST_FAINT, LensTestMotion::TURN, REAL(0), REAL(0), false},
-	};
-	constexpr size_t numRefusals = sizeof(refusals)/sizeof(refusals[0]);
-	struct Held {
-		enum class Kind {
-			CROSS_UNDER_MINIMUM, // camera B as built, with too few cross pairs to be fitted
-			FULLER_LENS,         // camera B given a lens with a tangential term besides k1, k2
-			FOLDING_LENS,        // camera B given a k1, k2 lens that folds within its frame
-			UNTRUSTED,           // camera B's focal not trusted
-			HELD_LENS            // camera B given its true lens, k1, k2 alone
-		};
-		const char* name;
-		Kind kind;
-		unsigned numCross, numCrossReversed; // cross pairs built with camera A's image first, and with camera B's
-		LensFitOutcome::Status expected;     // camera B's
-	};
-	const Held helds[] = {
-		{"under the minimum", Held::Kind::CROSS_UNDER_MINIMUM, 10, 0, LensFitOutcome::TOO_FEW_PAIRS},
-		{"a fuller given lens", Held::Kind::FULLER_LENS, 30, 0, LensFitOutcome::EXCLUDED},
-		{"a given lens that folds", Held::Kind::FOLDING_LENS, 30, 0, LensFitOutcome::EXCLUDED},
-		{"an untrusted focal", Held::Kind::UNTRUSTED, 30, 0, LensFitOutcome::EXCLUDED},
-		{"a held lens", Held::Kind::HELD_LENS, 15, 15, LensFitOutcome::HELD},
-	};
-	const MatchConfig config;
-	std::vector<LensTestJob> jobs;
-	for (const Refusal& refusal : refusals)
-		jobs.push_back([=](unsigned numThreads) {
-			LensTestFit fit(numThreads);
-			std::unordered_map<PairIdx, Pose3D> truePoses;
-			BuildLensTestScene(fit.scene, {refusal.camera}, {{0, 0, refusal.motion, 30}}, 13, truePoses, refusal.noisePx, refusal.outlierShare);
-			fit.report = FitLensesFromPairs(fit.scene, MatchConfig());
-			return fit;
-		});
-	for (const Held& held : helds)
-		jobs.push_back([=](unsigned numThreads) {
-			LensTestFit fit(numThreads);
-			Scene& scene = fit.scene;
-			std::unordered_map<PairIdx, Pose3D> truePoses;
-			BuildLensTestScene(scene, {LENS_TEST_A, LENS_TEST_B}, {{0, 0, LensTestMotion::TURN, 30},
-				{0, 1, LensTestMotion::TURN, held.numCross}, {1, 0, LensTestMotion::TURN, held.numCrossReversed}}, 17, truePoses);
-			PinholeCamera& cameraB = *static_cast<PinholeCamera*>(scene.cameras[1]);
-			switch (held.kind) {
-			case Held::Kind::FULLER_LENS:
-				cameraB.SetDistortion(LENS_TEST_B.k1, LENS_TEST_B.k2, REAL(1e-4), 0);
-				break;
-			case Held::Kind::FOLDING_LENS:
-				cameraB.SetDistortion(LENS_TEST_FOLDING_K1, 0, 0, 0);
-				break;
-			case Held::Kind::UNTRUSTED:
-				cameraB.trustIntrinsics = false;
-				break;
-			case Held::Kind::HELD_LENS:
-				cameraB.SetDistortion(LENS_TEST_B.k1, LENS_TEST_B.k2, 0, 0);
-				break;
-			default:
-				break;
-			}
-			// camera A's pairs the fit can read, its own and those across to camera B in either order: the pinhole verification leaves
-			// some under MatchConfig::lensFitMatchesPerPair sparse inliers through the strong lens
-			unsigned numOwnPairs = 0, numCrossAFirst = 0, numCrossBFirst = 0;
-			for (const ImagePair& pair : scene.pairs) {
-				if (!pair.relativePose.has_value() || !pair.HasValidWeight() || pair.GetNumFilteredInliers() < MatchConfig().lensFitMatchesPerPair)
-					continue;
-				const REAL angle = RotationErrorDeg(pair.relativePose->R, RMatrix::IDENTITY);
-				if (angle < MatchConfig().lensFitMinRotation || angle > MatchConfig().lensFitMaxRotation)
-					continue;
-				const bool onA1 = scene.images[pair.ID1].pCamera == scene.cameras[0];
-				const bool onA2 = scene.images[pair.ID2].pCamera == scene.cameras[0];
-				if (onA1 && onA2)
-					++numOwnPairs;
-				else if (onA1)
-					++numCrossAFirst;
-				else if (onA2)
-					++numCrossBFirst;
-			}
-			fit.measured = {(double)numOwnPairs, (double)numCrossAFirst, (double)numCrossBFirst, cameraB.k1, cameraB.k2, cameraB.p1};
-			fit.report = FitLensesFromPairs(scene, MatchConfig());
-			return fit;
-		});
-	const std::vector<LensTestFit> fits(RunConcurrently(jobs));
-	for (size_t i = 0; i < numRefusals; ++i) {
-		const Refusal& variant = refusals[i];
-		const LensTestFit& fit = fits[i];
-		const LensFitOutcome& outcome = fit.report.cameras[0];
-		TEST_CHECK(outcome.numEligiblePairs >= config.lensFitMinPairs, "%s, only %u eligible pairs, the fixture does not reach the fit", variant.name, outcome.numEligiblePairs);
-		TEST_CHECK((outcome.status == LensFitOutcome::NO_ERROR_DROP || (variant.mayFold && outcome.status == LensFitOutcome::FOLDS)) && !fit.scene.cameras[0]->HasDistortion(),
-			"%s, status %u, lens %g %g kept, median %.4g -> %.4g px", variant.name, (unsigned)outcome.status, outcome.k1, outcome.k2, outcome.medianBefore, outcome.medianAfter);
-		VERBOSE("LensFitLimitsTest: %s refused (status %u), median %.4g -> %.4g px", variant.name, (unsigned)outcome.status, outcome.medianBefore, outcome.medianAfter);
-	}
-	for (size_t i = 0; i < sizeof(helds)/sizeof(helds[0]); ++i) {
-		const Held& variant = helds[i];
-		const LensTestFit& fit = fits[numRefusals + i];
-		const unsigned numOwnPairs = (unsigned)fit.measured[0], numCrossAFirst = (unsigned)fit.measured[1], numCrossBFirst = (unsigned)fit.measured[2];
-		const PinholeCamera& cameraB = *static_cast<const PinholeCamera*>(fit.scene.cameras[1]);
-		const LensFitOutcome& a = fit.report.cameras[0];
-		const LensFitOutcome& b = fit.report.cameras[1];
-		TEST_CHECK(numOwnPairs >= config.lensFitMinPairs, "%s, camera A has only %u eligible pairs of its own, the fixture does not reach the fit", variant.name, numOwnPairs);
-		const bool held = variant.kind == Held::Kind::HELD_LENS;
-		TEST_CHECK(!held || (numCrossAFirst != 0 && numCrossBFirst != 0), "%s, %u and %u eligible cross pairs with camera A's and camera B's image first, the fixture does not reach both orders",
-			variant.name, numCrossAFirst, numCrossBFirst);
-		const unsigned numExpectedPairs = numOwnPairs + (held ? numCrossAFirst + numCrossBFirst : 0u);
-		TEST_CHECK(b.status == variant.expected && cameraB.k1 == fit.measured[3] && cameraB.k2 == fit.measured[4] && cameraB.p1 == fit.measured[5],
-			"%s, camera B status %u (expected %u), lens %g %g %g; camera A status %u over %u pairs",
-			variant.name, (unsigned)b.status, (unsigned)variant.expected, cameraB.k1, cameraB.k2, cameraB.p1, (unsigned)a.status, a.numPairs);
-		TEST_CHECK(a.status == LensFitOutcome::FITTED && a.numPairs == numExpectedPairs, "%s, camera A status %u over %u pairs, expected fitted over %u (%u of its own)",
-			variant.name, (unsigned)a.status, a.numPairs, numExpectedPairs, numOwnPairs);
-		const REAL error = LensCurveError(fit.scene, 0, LENS_TEST_A);
-		TEST_CHECK(error <= LENS_TEST_MAX_ERROR_PX, "%s, camera A %.2f px off its true lens within reach", variant.name, error);
-		VERBOSE("LensFitLimitsTest: %s, camera B status %u, camera A fitted over %u pairs (%u of its own), k1 %.4f k2 %.4f, %.2f px off within reach",
-			variant.name, (unsigned)b.status, a.numPairs, numOwnPairs, a.k1, a.k2, error);
-	}
-	return scope.Pass("four refusals and five cameras the fit cannot hold left as they are, the camera beside them fitted");
-}
-
-// The lens stage's bars: every pair verified again lands within LENS_STAGE_MAX_ROTATION_DEG of its true rotation and, in the median,
-// LENS_STAGE_MAX_DIRECTION_DEG of its true baseline direction
+// The stage's bars on a scene's pairs: every pair verified again lands within LENS_STAGE_MAX_ROTATION_DEG of its true rotation and, in
+// the median, LENS_STAGE_MAX_DIRECTION_DEG of its true baseline direction
 constexpr REAL LENS_STAGE_MAX_ROTATION_DEG = REAL(0.5);
 constexpr REAL LENS_STAGE_MAX_DIRECTION_DEG = REAL(0.5);
 constexpr REAL LENS_STAGE_MIN_PINHOLE_ERROR_DEG = REAL(1); // the fixture: the pinhole's median rotation error must reach this
@@ -1009,185 +622,157 @@ static bool LensStageErrors(const Scene& scene, const std::unordered_map<PairIdx
 	return true;
 }
 
-// The lens stage of the matching (FitLensesAndReverifyPairs) verifies the pairs of a camera again at what it fitted:
-// - the lens: on 40 pairs of camera A verified through the pinhole, whose rotations come out degrees off, the lens is fitted and set
-//   and every pair verified again through it lands within LENS_STAGE_MAX_ROTATION_DEG of its true rotation and, in the median,
-//   LENS_STAGE_MAX_DIRECTION_DEG of its true baseline direction; a second run, the camera now carrying its lens, holds it and fits
-//   nothing;
-// - the focal, even where no lens is kept at it: a camera without a lens, given a focal 15% short of the one its 40 pairs were
-//   rendered with, has them verified through the short focal (rotations degrees off); the focal check moves its focal to the true one
-//   and the fit keeps no lens (there is none), and the pairs then come out within the same bars.
-bool LensFitStageTest()
+// The focal and lens stage of the matching (CalibrateFocalsAndFitLenses) on synthetic captures whose cameras only their pairs can
+// tell. Every camera must end within LENS_TEST_FOCAL_MAX_ERROR of its true focal, trusting it, with square pixels; a lens that must be
+// fitted ends within LENS_TEST_MAX_ERROR_PX of the true one over the radii its matches reach and is set on the camera as k1, k2 alone,
+// and a camera whose lens must not be kept ends with none:
+// - the lens beside a right focal: the strong barrel of camera A (three scenes whose pinhole poses leave many baselines reversed),
+//   a strong pincushion, and two cameras with different lenses joined by cross pairs alone;
+// - a trusted focal that is wrong: 20% either way and 5% short with a strong barrel, 15% either way with a strong pincushion,
+//   15% short without a lens;
+// - a focal that is not trusted, from half to 1.65 times the true one, with a strong lens, a mild one and none; two cameras at once;
+// - no lens to find: a camera without one, exactly as it was (its true focal bit for bit), and pairs that advance along the optical
+//   axis, which hide the lens.
+bool CalibrationSyntheticTest()
 {
-	TestScope scope("LensFitStageTest");
-	REAL pinholeRotation, worstRotation, pinholeDirection, medianDirection, unused;
-	{
+	TestScope scope("CalibrationSyntheticTest");
+	const LensTestMotion TURN = LensTestMotion::TURN;
+	const std::vector<LensTestPairs> own{{0, 0, TURN, 40}};
+	const std::vector<CalibrationCase> cases = {
+		{"a strong barrel", {LENS_TEST_A}, own, 7, {{1, true}}, {true}},
+		{"a strong barrel, seed 32", {LENS_TEST_A}, own, 32, {{1, true}}, {true}},
+		{"a strong barrel, seed 14", {LENS_TEST_A}, own, 14, {{1, true}}, {true}},
+		{"a strong pincushion", {LENS_TEST_PINCUSHION}, own, 7, {{1, true}}, {true}},
+		{"two cameras joined by cross pairs alone", {LENS_TEST_A, LENS_TEST_B}, {{0, 1, TURN, 40}}, 11, {{1, true}, {1, true}}, {true, true}},
+		{"a strong barrel, the trusted focal 20% short", {LENS_TEST_A}, own, 7, {{REAL(0.8), true}}, {true}},
+		{"a strong barrel, the trusted focal 20% long", {LENS_TEST_A}, own, 7, {{REAL(1.2), true}}, {true}},
+		{"a strong barrel, the trusted focal 5% short", {LENS_TEST_A}, own, 7, {{REAL(0.95), true}}, {true}},
+		{"a strong pincushion, the trusted focal 15% short", {LENS_TEST_PINCUSHION}, own, 7, {{REAL(0.85), true}}, {true}},
+		{"a strong pincushion, the trusted focal 15% long", {LENS_TEST_PINCUSHION}, own, 7, {{REAL(1.15), true}}, {true}},
+		{"no lens, the trusted focal 15% short", {LENS_TEST_P}, own, 7, {{REAL(0.85), true}}, {false}},
+		{"a strong barrel, the focal a guess 20% short", {LENS_TEST_A}, own, 7, {{REAL(0.8), false}}, {true}},
+		{"a strong barrel, the focal a guess 65% long", {LENS_TEST_A}, own, 14, {{REAL(1.65), false}}, {true}},
+		{"a strong barrel, the focal a guess of half", {LENS_TEST_A}, own, 32, {{REAL(0.5), false}}, {true}},
+		{"a mild lens, the focal a guess 30% short", {LENS_TEST_B}, own, 7, {{REAL(0.7), false}}, {true}},
+		{"no lens, the focal a guess 50% long", {LENS_TEST_P}, own, 7, {{REAL(1.5), false}}, {false}},
+		{"two cameras with pairs of their own and cross pairs, both focals guesses", {LENS_TEST_A, LENS_TEST_B},
+			{{0, 0, TURN, 30}, {1, 1, TURN, 30}, {0, 1, TURN, 20}}, 11, {{REAL(1.3), false}, {REAL(0.7), false}}, {true, true}},
+		{"no lens", {LENS_TEST_P}, own, 7, {{1, true}}, {false}},
+		{"pairs that advance along the optical axis", {LENS_TEST_A}, {{0, 0, LensTestMotion::FORWARD, 40}}, 7, {{1, true}}, {false}},
+	};
+	for (const CalibrationCase& test : cases) {
 		Scene scene;
 		std::unordered_map<PairIdx, Pose3D> truePoses;
-		BuildLensTestScene(scene, {LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 40}}, 23, truePoses);
-		TEST_CHECK(LensStageErrors(scene, truePoses, pinholeRotation, unused, pinholeDirection) && pinholeRotation >= LENS_STAGE_MIN_PINHOLE_ERROR_DEG,
-			"through the pinhole the pairs are only %.2f deg off (median), the fixture does not exercise the lens", pinholeRotation);
-		MatchConfig config;
-		PairsMatcher matcher(scene, config);
-		const LensFitReport report = FitLensesAndReverifyPairs(matcher);
-		TEST_CHECK(report.cameras[0].status == LensFitOutcome::FITTED && scene.cameras[0]->HasDistortion(), "the lens was not fitted (status %u)", (unsigned)report.cameras[0].status);
-		TEST_CHECK(LensStageErrors(scene, truePoses, unused, worstRotation, medianDirection), "a pair lost its pose when verified again through the lens");
-		TEST_CHECK(worstRotation <= LENS_STAGE_MAX_ROTATION_DEG && medianDirection <= LENS_STAGE_MAX_DIRECTION_DEG,
-			"through the fitted lens the pairs are up to %.2f deg off in rotation, %.2f deg in baseline direction (median)", worstRotation, medianDirection);
-		const LensFitReport again = FitLensesAndReverifyPairs(matcher);
-		TEST_CHECK(again.cameras[0].status == LensFitOutcome::HELD && again.FittedCameras().empty(), "a second run fitted the camera again (status %u)", (unsigned)again.cameras[0].status);
-		VERBOSE("LensFitStageTest: rotation median %.2f -> worst %.2f deg, baseline direction median %.2f -> %.2f deg", pinholeRotation, worstRotation, pinholeDirection, medianDirection);
+		BuildLensTestScene(scene, test.cameras, test.pairs, test.seed, truePoses, LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, REAL(1), test.given);
+		PairsMatcher matcher(scene, MatchConfig());
+		const LensFitReport report(CalibrateFocalsAndFitLenses(matcher, ViewGraphCalibratorConfig()));
+		FOREACH(c, test.cameras) {
+			const PinholeCamera& camera = *static_cast<const PinholeCamera*>(scene.cameras[c]);
+			const LensFitOutcome& outcome = report.cameras[c];
+			const REAL focalError = ABS(camera.fx/test.cameras[c].focal - REAL(1));
+			const REAL lensError = LensCurveError(scene, (unsigned)c, test.cameras[c]);
+			VERBOSE("CalibrationSyntheticTest: %s, camera %u: focal %g -> %g (true %g, %.2f%% off), lens %s %.4f %.4f (true %.4f %.4f, %.2f px off), median %.3f -> %.3f px over %u pairs, %.1f s",
+				test.name, (unsigned)c, outcome.focalBefore, camera.fx, test.cameras[c].focal, 100*focalError, outcome.status == LensFitOutcome::FITTED ? "fitted" : "not kept",
+				outcome.k1, outcome.k2, test.cameras[c].k1, test.cameras[c].k2, lensError, outcome.medianBefore, outcome.medianAfter, outcome.numPairs, report.seconds);
+			TEST_CHECK(camera.TrustIntrinsics() && camera.fx == camera.fy && focalError <= LENS_TEST_FOCAL_MAX_ERROR && outcome.focal == camera.fx,
+				"%s, camera %u: focal %g -> %g, true %g (%.2f%% off)", test.name, (unsigned)c, outcome.focalBefore, camera.fx, test.cameras[c].focal, 100*focalError);
+			if (test.fitted[c])
+				TEST_CHECK(outcome.status == LensFitOutcome::FITTED && camera.k1 == outcome.k1 && camera.k2 == outcome.k2 && camera.k3 == 0 && camera.p1 == 0 && camera.p2 == 0 &&
+					lensError <= LENS_TEST_MAX_ERROR_PX, "%s, camera %u: lens status %u, %g %g on the camera, %.2f px off the true one within its matches' reach",
+					test.name, (unsigned)c, (unsigned)outcome.status, camera.k1, camera.k2, lensError);
+			else
+				TEST_CHECK(outcome.status != LensFitOutcome::FITTED && !camera.HasDistortion(), "%s, camera %u: a lens was kept (status %u, %g %g)",
+					test.name, (unsigned)c, (unsigned)outcome.status, camera.k1, camera.k2);
+			if (!test.fitted[c] && test.given[c].trusted && test.given[c].focalScale == 1)
+				TEST_CHECK(camera.fx == test.cameras[c].focal && report.ChangedCameras().empty(), "%s, camera %u: the right focal %g became %g", test.name, (unsigned)c, test.cameras[c].focal, camera.fx);
+		}
 	}
-	{
-		Scene scene;
-		std::unordered_map<PairIdx, Pose3D> truePoses;
-		BuildLensTestScene(scene, {LENS_TEST_P}, {{0, 0, LensTestMotion::TURN, 40}}, 7, truePoses,
-			LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, REAL(0.85));
-		TEST_CHECK(LensStageErrors(scene, truePoses, pinholeRotation, unused, unused) && pinholeRotation >= LENS_STAGE_MIN_PINHOLE_ERROR_DEG,
-			"through the short focal the pairs are only %.2f deg off (median), the fixture does not exercise the focal", pinholeRotation);
-		size_t numInliersBefore = 0;
-		for (const ImagePair& pair : scene.pairs)
-			numInliersBefore += pair.GetNumFilteredInliers();
-		MatchConfig config;
-		PairsMatcher matcher(scene, config);
-		const LensFitReport report = FitLensesAndReverifyPairs(matcher);
-		const LensFitOutcome& outcome = report.cameras[0];
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(scene.cameras[0]);
-		const REAL focalError = ABS(camera.fx/LENS_TEST_P.focal - REAL(1));
-		TEST_CHECK(outcome.focalMoved && outcome.status != LensFitOutcome::FITTED && !camera.HasDistortion() && focalError <= LENS_TEST_FOCAL_MAX_ERROR,
-			"focal %s to %g (true %g, %.2f%% off), lens status %u: the fixture needs the focal moved and no lens kept",
-			outcome.focalMoved ? "moved" : "kept", camera.fx, LENS_TEST_P.focal, 100*focalError, (unsigned)outcome.status);
-		TEST_CHECK(LensStageErrors(scene, truePoses, unused, worstRotation, medianDirection), "a pair lost its pose when verified again at the moved focal");
-		size_t numInliersAfter = 0;
-		for (const ImagePair& pair : scene.pairs)
-			numInliersAfter += pair.GetNumFilteredInliers();
-		TEST_CHECK(worstRotation <= LENS_STAGE_MAX_ROTATION_DEG && medianDirection <= LENS_STAGE_MAX_DIRECTION_DEG,
-			"at the moved focal %g the pairs are up to %.2f deg off in rotation (%.2f deg median through the short focal %g), %.2f deg in baseline direction (median); sparse inliers %zu -> %zu",
-			camera.fx, worstRotation, pinholeRotation, outcome.focalBefore, medianDirection, numInliersBefore, numInliersAfter);
-		VERBOSE("LensFitStageTest: focal %g -> %g, rotation median %.2f -> worst %.2f deg, baseline direction median %.2f deg, sparse inliers %zu -> %zu",
-			outcome.focalBefore, camera.fx, pinholeRotation, worstRotation, medianDirection, numInliersBefore, numInliersAfter);
-	}
-	return scope.Pass("the lens fitted and held on a second run, the moved focal verifying the pairs again within %.1f deg", LENS_STAGE_MAX_ROTATION_DEG);
+	return scope.Pass("%u scenes", (unsigned)cases.size());
 }
 
-// A camera that does not trust its focal is fitted with its lens straight from the focal it was imported with by the focal
-// and lens stage (CalibrateFocalsAndFitLenses): trusted at it, its pairs posed from their F there, its focal free in the lens
-// fit with no bar, then its pairs verified through E at the focal and lens fitted. Camera A's strong barrel given a focal 20%
-// short (an EXIF 35 mm-equivalent focal of the full sensor on a cropped frame) and given the import's default 1.2 times its
-// long side (65% long) is fitted from that start to LENS_TEST_FOCAL_MAX_ERROR, the lens to LENS_TEST_MAX_ERROR_PX; beside a
-// trusted camera A, an untrusted camera B given 10% short is fitted from its start while A keeps its focal bit for bit; a
-// camera the lens fit cannot take (fewer pairs than lensFitMinPairs), and every untrusted camera when the lens fit is off, goes
-// through the view-graph calibration and then through E at its focal, so that none is left at an unverified start
-bool LensFitUntrustedFocalTest()
+// What the stage leaves alone, and what it does to the pairs:
+// - a camera with fewer pairs than MatchConfig::lensFitMinPairs is fitted no lens, and its right focal is not contradicted by the
+//   pairs its strong lens bends (the lens they agree on is read off before their focal);
+// - a given lens is held and its camera's matches read through it: camera B, its true lens given, lets camera A's be fitted from
+//   their cross pairs, and has its own focal, a guess 30% short, estimated through its lens (by the view graph alone: to 2%);
+// - MatchConfig::lensFitEnabled off fits no lens, MatchConfig::viewGraphCalibrationEnabled off estimates no focal: a camera that does
+//   not trust its focal stays as it is;
+// - every pair of a camera the stage changed is verified again: on 40 pairs of camera A verified through the pinhole, whose rotations
+//   come out degrees off, every pair lands within LENS_STAGE_MAX_ROTATION_DEG of its true rotation and, in the median,
+//   LENS_STAGE_MAX_DIRECTION_DEG of its true baseline direction, and so do those of a camera without a lens whose focal was 15% short;
+//   a second run changes nothing.
+bool CalibrationStageTest()
 {
-	TestScope scope("LensFitUntrustedFocalTest");
-	// every pair that holds matches has a relative pose and an essential matrix: verified through E
-	const auto VerifiedThroughE = [](const Scene& scene) {
-		for (const ImagePair& pair : scene.pairs)
-			if (pair.HasMatches() && (!pair.relativePose.has_value() || !pair.E.has_value()))
-				return false;
-		return true;
-	};
-	// the case jobs: the scene of cameras given their focal scale and kind, its calibration and, in the third, the share of the
-	// inliers of each pair of A and B the calibration kept
-	const auto Calibrate = [](const std::vector<LensTestCamera>& cameras, const std::vector<LensTestPairs>& pairs, unsigned seed,
-		const std::vector<LensTestGiven>& given, bool lensFitEnabled) -> LensTestJob {
-		return [=](unsigned numThreads) {
-			LensTestFit fit(numThreads);
-			std::unordered_map<PairIdx, Pose3D> truePoses;
-			BuildLensTestScene(fit.scene, cameras, pairs, seed, truePoses, LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, REAL(1), given);
-			std::unordered_map<PairIdx, unsigned> crossInliers; // the sparse inliers of each pair of A and B, as the matching verified them
-			for (const ImagePair& pair : fit.scene.pairs)
-				if (fit.scene.images[pair.ID1].pCamera != fit.scene.images[pair.ID2].pCamera)
-					crossInliers.emplace(PairIdx(pair.ID1, pair.ID2), pair.GetNumFilteredInliers());
-			MatchConfig config;
-			config.lensFitEnabled = lensFitEnabled;
-			PairsMatcher matcher(fit.scene, config);
-			fit.solved = CalibrateFocalsAndFitLenses(matcher, ViewGraphCalibratorConfig(), &fit.report);
-			double worstShare = 1;
-			for (const auto& [idPair, numBefore] : crossInliers) {
-				unsigned numAfter = 0;
-				for (const ImagePair& pair : fit.scene.pairs)
-					if (PairIdx(pair.ID1, pair.ID2) == idPair)
-						numAfter = pair.GetNumFilteredInliers();
-				worstShare = MINF(worstShare, (double)numAfter/numBefore);
-			}
-			fit.measured = {worstShare};
-			return fit;
-		};
-	};
-	const REAL scales[] = {REAL(0.8), LENS_TEST_DEFAULT_FOCAL_RATIO*(REAL)LENS_TEST_A.width/LENS_TEST_A.focal};
-	const REAL scaleB = LENS_TEST_DEFAULT_FOCAL_RATIO*(REAL)LENS_TEST_B.width/LENS_TEST_B.focal;
-	ASSERT(10 < MatchConfig().lensFitMinPairs); // the fixture of the lens-fit-off case holds fewer pairs than the lens fit needs
-	const std::vector<LensTestFit> fits(RunConcurrently({
-		// camera A's strong barrel from 40 turning pairs, given a focal 20% short, then the import's default
-		Calibrate({LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 40}}, 7, {{scales[0], false}}, true),
-		Calibrate({LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 40}}, 7, {{scales[1], false}}, true),
-		// the trusted camera A beside the untrusted camera B given 10% short, each with its own turning pairs and 40 cross pairs
-		Calibrate({LENS_TEST_A, LENS_TEST_B}, {{0, 0, LensTestMotion::TURN, 40}, {1, 1, LensTestMotion::TURN, 40}, {0, 1, LensTestMotion::TURN, 40}}, 11,
-			{{REAL(1), true}, {REAL(0.9), false}}, true),
-		// an untrusted camera B the lens fit cannot take (6 pairs of its own and 6 with A, under lensFitMinPairs), given the import's default
-		// focal (71% long), beside the trusted camera A whose lens it fits: the pairs with A, which the lens stage verifies again through
-		// A's lens while B's focal is still unknown, keep their inliers until the calibration estimates B and its pairs are verified
-		// through E there
-		Calibrate({LENS_TEST_A, LENS_TEST_B}, {{0, 0, LensTestMotion::TURN, 40}, {1, 1, LensTestMotion::TURN, 6}, {0, 1, LensTestMotion::TURN, 6}}, 11,
-			{{REAL(1), true}, {scaleB, false}}, true),
-		// an untrusted camera the lens fit cannot take: too few pairs for it (10, under lensFitMinPairs), or the lens fit off
-		Calibrate({LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 10}}, 7, {{REAL(0.85), false}}, true),
-		Calibrate({LENS_TEST_A}, {{0, 0, LensTestMotion::TURN, 40}}, 7, {{REAL(0.85), false}}, false)}));
-	for (size_t i = 0; i < 2; ++i) {
-		const LensTestFit& fit = fits[i];
-		const REAL start = scales[i]*LENS_TEST_A.focal;
-		const LensFitOutcome& outcome = fit.report.cameras[0];
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		const REAL focalError = ABS(camera.fx/LENS_TEST_A.focal - REAL(1));
-		const REAL lensError = outcome.status == LensFitOutcome::FITTED ? LensCurveError(fit.scene, 0, LENS_TEST_A) : REAL(-1);
-		TEST_CHECK(fit.solved && outcome.focalBefore == start && outcome.focalMoved && camera.TrustIntrinsics() && camera.fx == camera.fy &&
-			focalError <= LENS_TEST_FOCAL_MAX_ERROR && outcome.status == LensFitOutcome::FITTED && lensError <= LENS_TEST_MAX_ERROR_PX && VerifiedThroughE(fit.scene),
-			"a strong lens given %g: the lens fit started from %g, focal %s to %g (true %g, %.2f%% off), lens status %u, %.2f px off, %s",
-			start, outcome.focalBefore, outcome.focalMoved ? "moved" : "kept", camera.fx, LENS_TEST_A.focal, 100*focalError,
-			(unsigned)outcome.status, lensError, VerifiedThroughE(fit.scene) ? "its pairs verified through E" : "some pair not verified through E");
-		VERBOSE("LensFitUntrustedFocalTest: a strong lens given %g: fitted from it to %g (true %g, %.2f%% off), lens %.2f px off",
-			start, camera.fx, LENS_TEST_A.focal, 100*focalError, lensError);
-	}
+	TestScope scope("CalibrationStageTest");
+	const LensTestMotion TURN = LensTestMotion::TURN;
+	const auto Camera = [](const Scene& scene, unsigned c) -> PinholeCamera& { return *static_cast<PinholeCamera*>(scene.cameras[c]); };
+	std::unordered_map<PairIdx, Pose3D> truePoses;
 	{
-		const LensTestFit& fit = fits[2];
-		const REAL start = REAL(0.9)*LENS_TEST_B.focal;
-		const PinholeCamera& cameraA = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		const PinholeCamera& cameraB = *static_cast<const PinholeCamera*>(fit.scene.cameras[1]);
-		const REAL focalErrorB = ABS(cameraB.fx/LENS_TEST_B.focal - REAL(1));
-		TEST_CHECK(fit.solved && cameraA.fx == LENS_TEST_A.focal && cameraA.fy == LENS_TEST_A.focal && fit.report.cameras[1].focalBefore == start &&
-			cameraB.TrustIntrinsics() && focalErrorB <= LENS_TEST_FOCAL_MAX_ERROR && VerifiedThroughE(fit.scene),
-			"a trusted camera beside an untrusted one given 10%% short: A's focal %g %g (true %g), B's lens fit started from %g (its start %g), focal %g (true %g, %.2f%% off), %s",
-			cameraA.fx, cameraA.fy, LENS_TEST_A.focal, fit.report.cameras[1].focalBefore, start, cameraB.fx, LENS_TEST_B.focal,
-			100*focalErrorB, VerifiedThroughE(fit.scene) ? "the pairs verified through E" : "some pair not verified through E");
-		VERBOSE("LensFitUntrustedFocalTest: a trusted camera beside an untrusted one given 10%% short: A's focal kept %g, B's %g -> %g (true %g, %.2f%% off)",
-			cameraA.fx, start, cameraB.fx, LENS_TEST_B.focal, 100*focalErrorB);
+		Scene scene;
+		BuildLensTestScene(scene, {LENS_TEST_A}, {{0, 0, TURN, 4}}, 7, truePoses);
+		PairsMatcher matcher(scene, MatchConfig());
+		const LensFitReport report(CalibrateFocalsAndFitLenses(matcher, ViewGraphCalibratorConfig()));
+		TEST_CHECK(report.cameras[0].status == LensFitOutcome::TOO_FEW_PAIRS && !Camera(scene, 0).HasDistortion() && Camera(scene, 0).fx == LENS_TEST_A.focal,
+			"4 pairs: status %u, focal %g -> %g", (unsigned)report.cameras[0].status, LENS_TEST_A.focal, Camera(scene, 0).fx);
 	}
-	{
-		const LensTestFit& fit = fits[3];
-		const REAL start = scaleB*LENS_TEST_B.focal;
-		const PinholeCamera& cameraB = *static_cast<const PinholeCamera*>(fit.scene.cameras[1]);
-		const double worstShare = fit.measured[0];
-		TEST_CHECK(fit.solved && fit.report.cameras[0].status == LensFitOutcome::FITTED && fit.report.cameras[1].status == LensFitOutcome::TOO_FEW_PAIRS &&
-			cameraB.TrustIntrinsics() && cameraB.fx != start && VerifiedThroughE(fit.scene) && worstShare >= LENS_TEST_MIN_INLIER_SHARE,
-			"an untrusted camera with too few pairs beside a trusted one fitted: A's lens status %u, B's %u, B %s at %g (its start %g, true %g), %s, the worst pair of A and B keeping %.2f of its inliers",
-			(unsigned)fit.report.cameras[0].status, (unsigned)fit.report.cameras[1].status, cameraB.TrustIntrinsics() ? "trusted" : "untrusted",
-			cameraB.fx, start, LENS_TEST_B.focal, VerifiedThroughE(fit.scene) ? "the pairs verified through E" : "some pair not verified through E", worstShare);
-		VERBOSE("LensFitUntrustedFocalTest: an untrusted camera with too few pairs beside a trusted one fitted: B calibrated %g -> %g (true %g), the worst pair of A and B keeping %.2f of its inliers",
-			start, cameraB.fx, LENS_TEST_B.focal, worstShare);
+	for (const bool cross : {true, false}) {
+		// camera B's true lens given: beside a right focal, with camera A fitted from their cross pairs; alone, its focal a guess
+		Scene scene;
+		if (cross)
+			BuildLensTestScene(scene, {LENS_TEST_A, LENS_TEST_B}, {{0, 1, TURN, 40}}, 11, truePoses);
+		else
+			BuildLensTestScene(scene, {LENS_TEST_A, LENS_TEST_B}, {{1, 1, TURN, 40}}, 11, truePoses, LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, REAL(1), {{1, true}, {REAL(0.7), false}});
+		Camera(scene, 1).SetDistortion(LENS_TEST_B.k1, LENS_TEST_B.k2, 0, 0);
+		PairsMatcher matcher(scene, MatchConfig());
+		const LensFitReport report(CalibrateFocalsAndFitLenses(matcher, ViewGraphCalibratorConfig()));
+		const REAL focalError = ABS(Camera(scene, 1).fx/LENS_TEST_B.focal - REAL(1));
+		TEST_CHECK(report.cameras[1].status == LensFitOutcome::EXCLUDED && Camera(scene, 1).k1 == LENS_TEST_B.k1 && Camera(scene, 1).k2 == LENS_TEST_B.k2 &&
+			Camera(scene, 1).TrustIntrinsics() && (cross ? Camera(scene, 1).fx == LENS_TEST_B.focal : focalError <= 2*LENS_TEST_FOCAL_MAX_ERROR),
+			"a given lens: status %u, lens %g %g, focal %g (true %g, %.2f%% off)", (unsigned)report.cameras[1].status, Camera(scene, 1).k1, Camera(scene, 1).k2,
+			Camera(scene, 1).fx, LENS_TEST_B.focal, 100*focalError);
+		if (cross) {
+			const REAL lensError = LensCurveError(scene, 0, LENS_TEST_A);
+			TEST_CHECK(report.cameras[0].status == LensFitOutcome::FITTED && lensError <= LENS_TEST_MAX_ERROR_PX && Camera(scene, 0).fx == LENS_TEST_A.focal,
+				"beside a given lens: camera A status %u, %.2f px off its true lens, focal %g", (unsigned)report.cameras[0].status, lensError, Camera(scene, 0).fx);
+		}
 	}
-	for (const bool lensFit : {true, false}) {
-		const LensTestFit& fit = fits[4 + !lensFit];
-		const char* const name = lensFit ? "too few pairs" : "the lens fit off";
-		const REAL start = REAL(0.85)*LENS_TEST_A.focal;
-		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(fit.scene.cameras[0]);
-		TEST_CHECK(fit.solved && camera.TrustIntrinsics() && camera.fx != start && VerifiedThroughE(fit.scene), "%s: %s, focal %g (its start %g), %s", name,
-			camera.TrustIntrinsics() ? "trusted" : "untrusted", camera.fx, start, VerifiedThroughE(fit.scene) ? "its pairs verified through E" : "some pair not verified through E");
-		VERBOSE("LensFitUntrustedFocalTest: %s: calibrated %g -> %g, its pairs verified through E", name, start, camera.fx);
+	for (const bool lensFit : {false, true}) {
+		Scene scene;
+		BuildLensTestScene(scene, {LENS_TEST_B}, {{0, 0, TURN, 40}}, 7, truePoses, LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, REAL(1), {{REAL(0.7), false}});
+		MatchConfig config;
+		config.lensFitEnabled = lensFit;
+		config.viewGraphCalibrationEnabled = !lensFit;
+		PairsMatcher matcher(scene, config);
+		const LensFitReport report(CalibrateFocalsAndFitLenses(matcher, ViewGraphCalibratorConfig()));
+		if (lensFit)
+			TEST_CHECK(report.ChangedCameras().empty() && !Camera(scene, 0).TrustIntrinsics() && Camera(scene, 0).fx == REAL(0.7)*LENS_TEST_B.focal && !Camera(scene, 0).HasDistortion(),
+				"the focals off: focal %g, lens status %u", Camera(scene, 0).fx, (unsigned)report.cameras[0].status);
+		else
+			TEST_CHECK(report.cameras[0].status == LensFitOutcome::EXCLUDED && !Camera(scene, 0).HasDistortion() && Camera(scene, 0).TrustIntrinsics() &&
+				ABS(Camera(scene, 0).fx/LENS_TEST_B.focal - REAL(1)) <= REAL(0.05), "the lens fit off: status %u, focal %g (true %g)",
+				(unsigned)report.cameras[0].status, Camera(scene, 0).fx, LENS_TEST_B.focal);
 	}
-	return scope.Pass("a strong lens fitted from a focal 20%% short and from the import's default, a trusted camera beside an untrusted one, an untrusted camera the lens fit cannot take calibrated and verified through E");
+	for (const bool lens : {true, false}) {
+		Scene scene;
+		truePoses.clear();
+		BuildLensTestScene(scene, {lens ? LENS_TEST_A : LENS_TEST_P}, {{0, 0, TURN, 40}}, lens ? 23 : 7, truePoses, LENS_TEST_NOISE_PX, LENS_TEST_OUTLIER_SHARE, lens ? REAL(1) : REAL(0.85));
+		REAL pinholeRotation, worstRotation, medianDirection, unused;
+		TEST_CHECK(LensStageErrors(scene, truePoses, pinholeRotation, unused, unused) && pinholeRotation >= LENS_STAGE_MIN_PINHOLE_ERROR_DEG,
+			"as given the pairs are only %.2f deg off (median), the fixture does not exercise the stage", pinholeRotation);
+		PairsMatcher matcher(scene, MatchConfig());
+		const LensFitReport report(CalibrateFocalsAndFitLenses(matcher, ViewGraphCalibratorConfig()));
+		TEST_CHECK(report.ChangedCameras().size() == 1 && Camera(scene, 0).HasDistortion() == lens, "the camera was not calibrated (status %u)", (unsigned)report.cameras[0].status);
+		TEST_CHECK(LensStageErrors(scene, truePoses, unused, worstRotation, medianDirection), "a pair lost its pose when verified again");
+		TEST_CHECK(worstRotation <= LENS_STAGE_MAX_ROTATION_DEG && medianDirection <= LENS_STAGE_MAX_DIRECTION_DEG,
+			"verified again the pairs are up to %.2f deg off in rotation, %.2f deg in baseline direction (median)", worstRotation, medianDirection);
+		const KMatrix K(Camera(scene, 0).GetK());
+		const LensFitReport again(CalibrateFocalsAndFitLenses(matcher, ViewGraphCalibratorConfig()));
+		TEST_CHECK(again.ChangedCameras().empty() && Camera(scene, 0).GetK() == K, "a second run changed the camera (status %u)", (unsigned)again.cameras[0].status);
+		VERBOSE("CalibrationStageTest: %s: rotation median %.2f -> worst %.2f deg, baseline direction median %.2f deg", lens ? "a strong lens" : "a focal 15% short", pinholeRotation, worstRotation, medianDirection);
+	}
+	return scope.Pass("few pairs, a given lens, the switches, the pairs verified again within %.1f deg", LENS_STAGE_MAX_ROTATION_DEG);
 }
+
 
 // View graph calibrator test: Refine focal length using view graph optimization
 bool ViewGraphCalibratorTest()
@@ -1240,8 +825,7 @@ bool ViewGraphCalibratorTest()
 	cam.trustIntrinsics = false; // the synthetic scene generator marks intrinsics trusted; the test exercises focal refinement
 	ViewGraphCalibratorConfig vgConfig;
 	vgConfig.minPairWeight = -1.f; // use all pairs, the synthetic ones carry no weight
-	ViewGraphCalibrator calibrator(vgConfig);
-	TEST_CHECK(calibrator.Solve(scene), "Calibrator.Solve() returned false");
+	TEST_CHECK(CalibrateFocalsFromViewGraph(scene, vgConfig).size() == 1, "the camera's focal was not estimated");
 
 	// Check refined focal length
 	const double refined_focal = cam.fx;
@@ -1256,7 +840,87 @@ bool ViewGraphCalibratorTest()
 	const double aspect_ratio = cam.fy / cam.fx;
 	if (ABS(aspect_ratio - 1.0) > 0.05)
 		VERBOSE("warning: ViewGraphCalibratorTest - Camera aspect ratio differs from 1.0 (%.4f)", aspect_ratio);
+	// pairs that do not determine the focal estimate none: on a static scene every F = [e]x, essential at every focal
+	std::vector<FocalEdge> staticEdges;
+	for (int i = 0; i < 20; ++i) {
+		const Point3d e(COS(0.7*i), SIN(0.7*i), 0.5 + 0.1*i);
+		staticEdges.push_back(FocalEdge{0, 0, Matrix3x3(0, -e.z, e.y, e.z, 0, -e.x, -e.y, e.x, 0)});
+	}
+	TEST_CHECK(EstimateFocals(staticEdges, {initial_focal}, {false})[0] == initial_focal, "a focal was estimated from pairs that do not determine it");
 	return scope.Pass("focal error %.2f%%, improvement %.2f%%", focal_error * 100, (initial_error - focal_error) / initial_error * 100);
+}
+
+// The calibration benchmark tool, on real images against a reference calibration (the driver holds it):
+//   Tests calib-match <verbosity> <images> <out.sfm> [threads]: the images matched by the default pipeline, the
+//     focal and lens stage off, saved
+//   Tests calib <verbosity> <matched.sfm> <out.txt> <focal px> <trusted 0|1> [threads] [jitter] [seed] [lensfit=1]: every pinhole
+//     camera of the matched scene given the focal (times exp(jitter N(0,1)) per camera), no lens, trusted or not;
+//     every pair verified again from its matches through those cameras; the focal and lens stage run, and its
+//     seconds, every image's camera and every pair's relative pose (x2 = R x1 + t) written to out.txt
+bool CalibTool(int argc, LPCTSTR* argv)
+{
+	const String mode(argv[0]);
+	const auto Arg = [&](int i, double def) { return i < argc ? std::atof(argv[i]) : def; };
+	ReconstructionConfig cfg;
+	if (mode == "calib-match" && argc >= 4) {
+		Scene scene((unsigned)Arg(4, 0));
+		cfg.matchCfg.DefaultsForFeatureType(cfg.featuresCfg.detectorType);
+		cfg.matchCfg.lensFitEnabled = cfg.matchCfg.viewGraphCalibrationEnabled = false;
+		return scene.Import(argv[2], cfg.importCfg) && scene.ExtractFeatures(cfg.featuresCfg) &&
+			scene.MatchPairs(cfg.matchCfg, cfg.denseCfg, cfg.viewgraphCfg) && scene.Save(argv[3]);
+	}
+	if (mode == "calib" && argc >= 6) {
+		Scene scene((unsigned)Arg(6, 0));
+		if (!scene.Load(argv[2]))
+			return false;
+		cfg.matchCfg.DefaultsForFeatureType(scene.status.nFeaturesType);
+		std::mt19937 rng((unsigned)Arg(8, 0));
+		std::normal_distribution<double> jitter(0.0, 1.0);
+		for (const CameraPtr pCamera : scene.cameras) {
+			if (pCamera->GetType() != CameraType::PINHOLE)
+				continue;
+			PinholeCamera& camera = *static_cast<PinholeCamera*>(pCamera);
+			camera.fx = camera.fy = (REAL)(Arg(4, 0)*std::exp(Arg(7, 0)*jitter(rng)));
+			camera.SetDistortion(0, 0, 0, 0);
+			camera.trustIntrinsics = Arg(5, 0) != 0;
+		}
+		for (ImagePair& pair : scene.pairs) {
+			pair.relativePose.reset();
+			pair.E.reset();
+			pair.F.reset();
+		}
+		cfg.matchCfg.lensFitEnabled = Arg(9, 1) != 0;
+		PairsMatcher pairsMatcher(scene, cfg.matchCfg);
+		pairsMatcher.ComputeRelativePoses(false, false);
+		const auto start = std::chrono::steady_clock::now();
+		const bool calibrated = true;
+		CalibrateFocalsAndFitLenses(pairsMatcher, cfg.viewgraphCfg);
+		const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		std::ofstream out(argv[3]);
+		out << "calibrated " << calibrated << " seconds " << seconds << " cameras " << scene.cameras.size() << " pairs " << scene.pairs.size() << "\n";
+		out << std::setprecision(10);
+		for (const Image& image : scene.images) {
+			if (image.GetCameraType() != CameraType::PINHOLE)
+				continue;
+			const PinholeCamera& camera = *static_cast<const PinholeCamera*>(image.pCamera);
+			out << Util::getFileNameExt(image.fileName) << " " << scene.cameras.Find(image.pCamera) << " " << camera.size.width << " " << camera.size.height
+				<< " " << camera.fx << " " << camera.fy << " " << camera.cx << " " << camera.cy << " " << camera.k1 << " " << camera.k2
+				<< " " << camera.TrustIntrinsics() << "\n";
+		}
+		for (const ImagePair& pair : scene.pairs) {
+			if (!pair.relativePose.has_value())
+				continue;
+			out << "pair " << Util::getFileNameExt(scene.images[pair.ID1].fileName) << " " << Util::getFileNameExt(scene.images[pair.ID2].fileName) << " " << pair.GetNumFilteredInliers();
+			const Matrix3x3 R(pair.relativePose->R);
+			const Point3 t(pair.relativePose->GetT());
+			for (int i = 0; i < 9; ++i)
+				out << " " << R.val[i];
+			out << " " << t.x << " " << t.y << " " << t.z << "\n";
+		}
+		return out.good();
+	}
+	std::printf("usage:\n  Tests calib-match <verbosity> <images> <out.sfm> [threads]\n  Tests calib <verbosity> <matched.sfm> <out.txt> <focal px> <trusted 0|1> [threads] [jitter] [seed] [lensfit=1]\n");
+	return false;
 }
 
 } // namespace SFM

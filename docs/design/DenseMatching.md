@@ -273,7 +273,7 @@ gets through, a component holding one image twice, is the track builder's to res
 
 ## Re-verification and the planar twin switch
 
-When a camera changes after matching (a focal moved by the focal check, a lens fitted, a focal calibrated),
+When a camera changes after matching (a focal estimated or moved, a lens fitted),
 `PairsMatcher::ComputeRelativePoses` verifies again every pair of that camera. A pair the one pass matched (it carries a
 dense segment, or an image of it carries dense keypoints) goes through `ReverifyPairDense` instead of
 `GeometricFilter`: its sparse candidates (the sparse segment, the RANSAC inliers a strict filter rejected, the outliers)

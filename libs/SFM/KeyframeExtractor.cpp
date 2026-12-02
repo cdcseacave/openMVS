@@ -589,17 +589,11 @@ bool ExtractFromVideo(const String& videoPath, const KeyframeConfig& config, Sce
 
 		// Optional calibration refinement strategies
 		if (config.refineCalibration == KeyframeConfig::VIEW_GRAPH && config.focalLength <= 0) {
-			// Use view graph calibration (global optimization over all pairs)
-			ViewGraphCalibratorConfig vgConfig;
-			vgConfig.maxTwoViewError = 0; // disable two-view filtering
-			ViewGraphCalibrator calibrator(vgConfig);
-			if (calibrator.Solve(scene)) {
-				// Recompute relative-pose for all pairs with updated image cameras
-				if (!calibrator.GetUpdatedCameras().empty())
-					pairsMatcher.ComputeRelativePoses(true, false, calibrator.GetUpdatedCameras());
-			} else {
-				DEBUG("warning: ViewGraph calibration failed");
-			}
+			// Use view graph calibration (global optimization over all pairs), then
+			// recompute the relative pose of every pair of the cameras estimated
+			const std::unordered_set<CameraPtr> estimated(CalibrateFocalsFromViewGraph(scene));
+			if (!estimated.empty())
+				pairsMatcher.ComputeRelativePoses(true, false, estimated);
 		} else if (config.refineCalibration == KeyframeConfig::THREE_VIEW) {
 			RunThreeViewStarCalibration(scene, focalEstimates, k1Estimates, k2Estimates);
 		} else {

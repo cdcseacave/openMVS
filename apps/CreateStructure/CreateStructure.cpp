@@ -627,7 +627,6 @@ int main(int argc, LPCTSTR* argv)
 	cfg.repairContradictedPairs = OPT::bRepairContradictedPairs;
 	// every resection copies cfg.resectionCfg: the sub-scenes' and the whole-scene pass after the merge
 	cfg.resectionCfg.maxLinkDirectionError = OPT::fMaxLinkDirectionError;
-	cfg.viewgraphCfg.maxTwoViewError = 0; // disable pair filtering after ViewGraph calibration
 	cfg.useGlobalSolver = OPT::bUseGlobalSolver;
 	cfg.starMergeCfg.enabled = OPT::bStarMerge;
 	cfg.starMergeCfg.maxNeighbours = OPT::nStarMaxNeighbours;

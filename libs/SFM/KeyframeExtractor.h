@@ -84,9 +84,8 @@ struct SFM_API KeyframeConfig
 		// The middle keyframe acts as the reference (highest connectivity).
 		// Collects (f,k1,k2) estimates per triplet and aggregates them.
 		THREE_VIEW = 2,
-		// Run view graph calibration using Fetzer focal length estimation.
-		// Uses the entire graph of image pairs and their fundamental matrices
-		// to globally optimize focal length. More robust than sequential methods.
+		// Estimate the focal from the fundamental matrices of the whole graph of keyframe pairs
+		// (CalibrateFocalsFromViewGraph). More robust than the sequential methods.
 		VIEW_GRAPH = 3
 	};
 	RefineCalibrationType refineCalibration { VIEW_GRAPH };

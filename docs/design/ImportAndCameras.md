@@ -6,7 +6,7 @@
 EXIF metadata, chooses a camera model and an initial focal length for it, shares identical cameras, optionally imports camera
 poses and intrinsics from a file, and applies forced intrinsics. Nothing is decoded here beyond the header and the EXIF
 block. The code is `Scene::Import` (`Scene.cpp`), `Image::LoadMetadata` (`Image.cpp`), `Camera.h` and `PoseIO.h/cpp`. What
-the pipeline later does with the cameras is in `TwoViewVerificationAndLens.md` (trust, lens fit, focal check) and
+the pipeline later does with the cameras is in `TwoViewVerificationAndLens.md` (trust, the focal and lens stage) and
 `BundleAdjustment.md` (intrinsic refinement); spherical cameras are in `SphericalCameras.md`.
 
 ## Image list
@@ -48,31 +48,31 @@ A pinhole camera's focal is the first usable source of this ladder; a value no l
 | 4 | `--default-focal-ratio` (1.2) times `max(w, h)` | no |
 
 The 35 mm equivalent describes the lens on the full sensor, which a cropped video frame does not use, so it is a guess and
-the lens stage fits the focal from the pairs instead (`TwoViewVerificationAndLens.md`). The camera's name and model are
+the focal and lens stage estimates the focal from the pairs instead (`TwoViewVerificationAndLens.md`). The camera's name and model are
 the EXIF make and model. Incomplete or implausible focal-plane metadata drops the rung entirely and falls through. EXIF
 GPS position, accuracy and yaw, pitch, roll are stored in the image's metadata for the GPS alignment
 (`--align-gps-threshold`, default 5 m, 0 = off).
 
 **Trusted intrinsics** are measured, forced or calibrated; consumers branch on them. A pair of two trusted cameras is
-verified as a calibrated relative pose, otherwise through F. The lens stage fits the lens of trusted pinhole cameras that
-have none and corrects a trusted focal the pairs clearly reject; an untrusted camera with no lens is first made trusted at
-its import focal, which the fit then estimates with no bar, and the view-graph calibration estimates what remains untrusted
-(`TwoViewVerificationAndLens.md`). The bundle adjustment refines intrinsics according to `--refine-intrinsics`. The flag
+verified as a calibrated relative pose, otherwise through F. The focal and lens stage estimates the focal of the pinhole
+cameras that do not trust theirs, corrects a trusted focal the pairs contradict, and fits the lens of those that have none
+(`TwoViewVerificationAndLens.md`); every camera of a pair it read trusts its focal afterwards, its estimate or, where the
+pairs do not determine one, its own. The bundle adjustment refines intrinsics according to `--refine-intrinsics`. The flag
 lives on the camera, so one decision holds for every image that shares it.
 
 ## Camera sharing
 
 After the (optional) pose import, cameras with identical content are merged into one shared camera: type, size, `fx, fy, cx,
 cy`, every distortion coefficient, the trust flag, the camera name and model, and the sensor size must all match exactly. A
-capture whose images declare identical intrinsics therefore uses one camera, which is what lets the lens fit and the focal
-calibration pool all its pairs.
+capture whose images declare identical intrinsics therefore uses one camera, which is what lets the focal and lens stage
+pool all its pairs.
 
 ## Forced intrinsics
 
 `--focal-length` (`-f`, pixels, 0 = off), `--k1` and `--k2` (0 = not used) force the focal and the first two radial
 coefficients, for the images named by `--image-indices` (ranges such as `0 5-10 15`; empty = all images). A forced camera
-sets `fx = fy`, sets the coefficients, and is marked trusted, so the lens stage does not fit its focal or its lens (a forced
-`--k1` or `--k2` makes it a given lens: held in the fit, never re-fitted). When a selected image shares its camera with an
+sets `fx = fy`, sets the coefficients, and is marked trusted: the focal and lens stage moves its focal only where the pairs
+contradict it or freeing it beside its lens lowers the error 10%, and a forced `--k1` or `--k2` makes its lens a given one, never fitted. When a selected image shares its camera with an
 unselected one, the camera is cloned for the selected images only. Spherical images refuse forced parameters. When a scene
 is resumed from a `.sfm`, cameras are already shared, and intrinsics from a poses file are ignored (poses are still imported).
 

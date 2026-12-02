@@ -93,7 +93,7 @@ class ImagePair {
 ### Incremental Reconstruction (`Scene::Reconstruct`)
 ```
 Extract features (AKAZE/ORB/SIFT/SIFTGPU) -> Match pairs (VOCABULARY/EXHAUSTIVE/SEQUENTIAL/KNOWN_POSES)
--> Geometric verification (E/F/H + RANSAC) -> Lens fit from pairs (k1, k2 of every camera with none, the focal of every untrusted one from its import focal; its pairs verified again through it) -> View graph calibration (focal estimation of the cameras the lens fit could not take)
+-> Geometric verification (E/F/H + RANSAC) -> Focal and lens stage (the focal of every camera that does not trust its own or trusts one its pairs contradict, k1, k2 of every camera with none; their pairs verified again through them)
 -> Build tracks (union-find) -> Filter tracks + weak images
 -> Star initialization (reference view) -> Resect remaining images (incremental)
 -> Bundle adjustment (global + local)
@@ -201,7 +201,7 @@ GPS. Clustering is never involved.
   of the overlap densely and fits the pair's geometry, `StorePairDense` stores it. A rejected pair
   is dropped, never descriptor-matched
 - **Geometric verification**: RANSAC for E (calibrated) or F (uncalibrated), optional H; an F is posed
-  (`DecomposeFundamentalToPose`, the lens fit's `PosePairsFromF`) through E = K2^T F K1 and `ImagePair::RecoverPose`
+  (`DecomposeFundamentalToPose`, the focal and lens stage's `PosePairs`) through E = K2^T F K1 and `ImagePair::RecoverPose`
   on bearings (`ImagePair::GetMatchedBearings`, each keypoint through its own camera): any two cameras
 - Threshold: `maxEpipolarError` (pixels), min inliers (default 50)
 
@@ -280,43 +280,47 @@ Known limits: a non-rigid block can be placed wrong; a heavy wrong chord with no
 - Options: `maxRelativeRotationAngle`, `skipInitialization` (warm-start)
 
 ### View Graph Calibration (`ViewGraphCalibrator.h`)
-Global focal length estimation across all image pairs. Uses Fetzer method with robust loss. Only for a
-camera still untrusted after the lens fit (`CalibrateFocalsAndFitLenses`): it reads the uncorrected lens as focal.
+`EstimateFocals`: the focals of the cameras a set of fundamental matrices joins, of those that do not trust theirs and of
+those whose trusted focal the fit contradicts (fitted with all the others, a trusted camera with 10 votes comes out
+more than 10% from its focal; the others are held and the fit runs again). Each camera starts from the median of its
+pairs' closed-form (Bougnoux) focals where they agree (else from its own focal scaled by the scene's median vote) and the
+logarithms of the focals minimize every pair's distance to the
+essential manifold, as a smooth residual of two components (Larsson and Schoenberger, "Smooth Essential-Manifold
+Residuals for View-Graph Calibration"), under a Cauchy loss, then a Tukey loss. An estimate whose standard error exceeds
+5% (1% against a trusted focal), or that fewer than a fifth of the camera's pairs agree with, is not kept: the pairs do not determine the focal (a
+planar scene, a static background, a long lens), and the camera keeps its own. `CalibrateFocalsFromViewGraph` runs it on the fundamental matrices a scene's pairs hold (the keyframe
+extractor's use).
 
-### Lens Fit From Pairs (`LensFit.h`)
-Once the pairs are verified, `CalibrateFocalsAndFitLenses` trusts every untrusted pinhole camera the lens fit
-can take (no lens given) at its import focal (an EXIF 35 mm-equivalent focal, the default ratio of the long
-side), poses its pairs from their F there (E = K2^T F K1, pairs under 5 sparse inliers left) and has
-`FitLensesAndReverifyPairs` fit the radial lens (k1, k2) of every pinhole camera that has none and trusts
-its focal, from its verified pairs (`FitLensesFromPairs`): the heaviest `MatchConfig::lensFitMaxPairs` (150)
-that turn 5-45 deg, 200 sparse inliers each, the Sampson error in measured pixels under soft L1 at 1 px,
-each pair's 5-dof pose eliminated, up to `lensFitRounds` (10) rounds of each pose re-estimated through the
-lens, the check of the fit and its restart from the lens doubled (these settings are `static constexpr`
-members of `MatchConfig`). Then the focal check: from the lenses and poses that fit reached, the joint fit
-runs again with focals free (a log scale, a third number beside k1, k2), with the same check and restart,
-first for the estimated focals (the untrusted starts), taken with no bar, then for the trusted ones,
-judged on the fit whose estimated focals already moved: a trusted camera takes the free fit's focal (fx, fy
-scaled alike) when its median error falls 10% below the held fit's (`MatchConfig::lensFitFocalMinErrorDrop`,
-a constant); the fit is then built again at a moved focal from the free fit's poses and runs again, and a
-focal kept leaves the held fit as the fit. A camera whose focal the lens fit does not take (too few pairs,
-an unsolved or folding fit) goes back to untrusted, with no lens and its pairs to their F, before the pairs
-of the changed cameras are verified again (so those it shares with them through F, not through an E at its
-start), and every camera still untrusted
-(also one with a lens given, and all with the lens fit off) is estimated by the view-graph calibration, its
-pairs then verified through E. A lens is kept when it is one to one past the image corner (1.05x) and lowers the median error 10% below the poses' own refinement; a
-camera under 20 eligible pairs, spherical, untrusted, or with a given lens past k1, k2 or that folds
-within the frame (not one to one out to 1.05x its corner) is left as it is, its pairs out of the fit.
-Every pair of a camera whose lens was fitted or whose focal moved (`LensFitReport::CamerasToVerifyAgain`)
-is then verified again through `PairsMatcher::ComputeRelativePoses` (a RoMa2 pair through
-`ReverifyPairDense`), and the summary line counts the pairs that verification invalidated.
-The bundle adjustments refine k1, k2 from the fitted lens. No command-line flag;
-`MatchConfig::lensFitEnabled` turns it off. A lens given with `--k1/--k2` or imported is held, and a
-resumed scene's fitted lens counts as given; a resumed scene fits again every camera that still has
-no lens (refused, under the pair minimum, or matched by an older build), so a camera refused beside
-one fitted the first time, now held, can be kept.
+### Focal and Lens Stage (`LensFit.h`)
+Once the pairs are verified, `CalibrateFocalsAndFitLenses` estimates the focal of every pinhole camera that does not
+trust its own, or trusts one its pairs contradict, and the radial lens (k1, k2) of every pinhole camera that has none,
+from the matches (verified or not) of each camera's heaviest `MatchConfig::lensFitMaxPairs` (150) pairs that hold 200
+(these settings are `static constexpr` members of `MatchConfig`):
+1. the lens across the view graph: each pair's fundamental matrix estimated together with a one-coefficient (division)
+   lens by RANSAC, a camera's lens the median over its pairs; every pair's fundamental matrix then estimated on its
+   matches undistorted through those lenses (a pinhole fundamental matrix reads a lens as a wrong focal);
+2. the focal across the view graph, from those fundamental matrices (`EstimateFocals`);
+3. one joint fit on the matches: the pairs posed from their fundamental matrices, those that turn 5-45 deg giving 200
+   inliers each, the Sampson error in measured pixels under soft L1 at 1 px, each pair's 5-dof pose eliminated; the
+   unknowns are the lens of every camera with `lensFitMinPairs` (6) such pairs, from the lens of step 1, and the focal
+   of every camera step 2 estimated;
+4. the check of the trusted focals: the fit again with them free, a camera taking its focal free where its median error
+   falls 10% (`lensFitFocalMinErrorDrop`) below the fit that held it;
+5. the verdict: a lens is kept, with the focal fitted beside it, when it is one to one past the image corner (1.05x),
+   the focal stays within 1.3 times its start (5% unless the lens halves the error) and the lens lowers the median error 10% below what the poses alone
+   explain without it; a camera whose lens is not kept keeps the focal of step 2 (a trusted focal the check freed is
+   fitted again without the lens).
+With the focals on, every camera of a pair the stage estimated a fundamental matrix for then trusts its focal: the
+estimate, or its own where its pairs do not determine one.
+A camera with a lens given (`--k1/--k2`, imported, or fitted by the run that saved a resumed scene) keeps it and is read
+through it; spherical cameras take no part. Every pair of a camera whose focal or lens changed
+(`LensFitReport::ChangedCameras`) is then verified again through `PairsMatcher::ComputeRelativePoses` (a RoMa2 pair
+through `ReverifyPairDense`). The bundle adjustments refine the focal and k1, k2 from there. No command-line flag;
+`MatchConfig::viewGraphCalibrationEnabled` turns the focals off and `MatchConfig::lensFitEnabled` the lenses.
+`docs/design/TwoViewVerificationAndLens.md` has the design and its validation.
 
 ### Planar Twin Switch (`MatchDense.h`)
-Right after the lens fit, in `Scene::MatchPairs` (fresh run and reload of a scene not yet at `PAIRS_FILTERED`), `SwitchPlanarTwinsDense`: a posed
+Right after the focal and lens stage, in `Scene::MatchPairs` (fresh run and reload of a scene not yet at `PAIRS_FILTERED`), `SwitchPlanarTwinsDense`: a posed
 RoMa2 pair whose track-forming matches a homography explains at >= `DenseMatchConfig::twinMinPlaneShare` (0.75,
 4 px on the normalized planes) gets its planar twin (`PlanarTwinDense`: the other valid decomposition,
 polished as the union fit is; one within 0.5 deg / 10 deg of the stored pose is no twin). Triangles through

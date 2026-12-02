@@ -286,7 +286,7 @@ int main(int argc, LPCTSTR* argv)
 	const bool succeeded = [&]() {
 		// the tool modes are named (MVS::SynthTool), the suites numbered
 		if (toolMode)
-			return MVS::SynthTool(argc-1, argv+1);
+			return String(argv[1]).compare(0, 5, "calib") == 0 ? SFM::CalibTool(argc-1, argv+1) : MVS::SynthTool(argc-1, argv+1);
 		if (argc < 2 || std::atoi(argv[1]) == 0) {
 			if (!UnitTests())
 				return false;
@@ -330,11 +330,8 @@ int main(int argc, LPCTSTR* argv)
 				SFM_TEST(DenseMatcherReconstructTest),
 				// TestsSFMCalibration.cpp: lens fit and focal calibration
 				SFM_TEST(LensMatchingTest),
-				SFM_TEST(LensFitRecoveryTest),
-				SFM_TEST(LensFitFocalTest),
-				SFM_TEST(LensFitLimitsTest),
-				SFM_TEST(LensFitStageTest),
-				SFM_TEST(LensFitUntrustedFocalTest),
+				SFM_TEST(CalibrationSyntheticTest),
+				SFM_TEST(CalibrationStageTest),
 				SFM_TEST(ViewGraphCalibratorTest),
 				// TestsSFMViewGraph.cpp: view-graph filtering and averaging
 				SFM_TEST(PairWeightTest),

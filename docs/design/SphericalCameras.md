@@ -34,7 +34,7 @@ per radian. The camera has no intrinsics (`GetK()` is the identity), always trus
 
 **Two-view verification and lens.** A pair of spherical cameras takes the calibrated (ESSENTIAL) branch of
 `GeometricFilter` on bearings and carries E only: `pair.F` is composed only when both cameras are pinhole, because `GetK()`
-is the identity. Spherical cameras are excluded from the lens fit and from the view-graph calibration (they have no radial
+is the identity. Spherical cameras take no part in the focal and lens stage (they have no radial
 lens model and are always trusted). See `TwoViewVerificationAndLens.md`.
 
 **Matching.** Descriptor-guided matching branches on `pair.F` against `pair.E`: pinhole pairs keep the pixel-space

@@ -246,7 +246,7 @@ window.Run(scene) →
 ## Pipeline Overview
 
 The typical photogrammetry workflow:
-1. **SFM Stage**: Import and cameras → Feature extraction → Pair selection and matching (SIFT or dense matcher) → Pair verification and lens fit → Pair weighting, triplet scoring and contradiction cut → Clustering into blocks → Star initialization and incremental resection per block → Merge of the blocks → Final bundle adjustment and resection of leftover images (stage-by-stage reference: `docs/design/SfMPipeline.md`)
+1. **SFM Stage**: Import and cameras → Feature extraction → Pair selection and matching (SIFT or dense matcher) → Pair verification, focals and lenses → Pair weighting, triplet scoring and contradiction cut → Clustering into blocks → Star initialization and incremental resection per block → Merge of the blocks → Final bundle adjustment and resection of leftover images (stage-by-stage reference: `docs/design/SfMPipeline.md`)
 2. **MVS Stage**: Dense point cloud generation → Mesh reconstruction → Mesh refinement → Texturing → Viewer visualization
 
 ## Testing & Debugging

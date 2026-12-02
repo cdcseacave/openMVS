@@ -229,40 +229,23 @@ bool DenseMatcherReconstructTest();
 // corners the pinhole rejected and drops the dense samples the pinhole bar let through off the true geometry
 bool LensMatchingTest();
 
-// The lens fit from pairs (FitLensesFromPairs) recovers the lenses that rendered them: one camera
-// from 40 pairs that turn and move, to 2 px over the radii its matches reach, the lens set on the
-// camera, also where the first joint fit falls far short of the lens and the pose re-estimation
-// takes more than three rounds to reach it, and where it is held short of the lens from no lens, a
-// barrel lens and a pincushion of 160 px, which the fit started again reaches; two cameras with
-// different lenses joined only by 40 cross pairs, each fitted, the weak lens to 2 px and the strong one
-// to 5 px
-bool LensFitRecoveryTest();
+// The focal and lens stage of the matching (CalibrateFocalsAndFitLenses) on synthetic captures whose cameras
+// only their pairs can tell: a strong barrel and a strong pincushion beside a right focal, a trusted focal that
+// is wrong, a focal that is a guess from half to 1.65 times the true one, with a lens and without, one camera
+// and two; each focal ends within 1% of the true one and each lens within 2 px over the radii its matches
+// reach; a camera without a lens, or whose pairs hide it, ends without one
+bool CalibrationSyntheticTest();
 
-// The focal check of the lens fit corrects a trusted focal its pairs clearly reject and keeps a right one
-bool LensFitFocalTest();
+// What the stage leaves alone (a camera with too few pairs, a given lens, read through, and each of its two
+// switches off) and what it does to the pairs: verified again through the focal and lens it set, they land
+// within half a degree of their true rotations, and a second run changes nothing
+bool CalibrationStageTest();
 
-// What the lens fit refuses or leaves alone: pairs of a camera without a lens, forward pairs that hide
-// a strong lens, and exact positions whose error is float rounding (without a lens or through one too
-// faint to matter) leave their camera without a lens; a camera under the minimum of eligible pairs,
-// one whose given lens has terms past k1 and k2, one whose focal is not trusted and one whose given
-// lens folds within its frame are each left as they are while the camera they pair with is fitted from
-// its own pairs alone; a camera given its true lens as k1, k2 alone is held, and its cross pairs,
-// either camera first, inform the fitted camera
-bool LensFitLimitsTest();
-
-// The lens stage of the matching (FitLensesAndReverifyPairs): on 40 pairs of one camera verified
-// through the pinhole, whose rotations come out degrees off the truth, the lens is fitted and set and
-// every pair verified again through it lands within half a degree of its true rotation and, in the
-// median, half a degree of its true baseline direction, and a second run holds the lens and fits
-// nothing; a camera without a lens given a focal 15% short has its pairs verified again within the
-// same bars once the focal check has moved its focal, though no lens is kept at it
-bool LensFitStageTest();
-
-// An untrusted focal fitted with its lens straight from its import focal, and its fallbacks
-bool LensFitUntrustedFocalTest();
-
-// View graph calibrator test: Refine focal length using view graph optimization
+// The focal of a camera from the fundamental matrices of its pairs (CalibrateFocalsFromViewGraph), from a start 30% long
 bool ViewGraphCalibratorTest();
+
+// The calibration benchmark tool on real images (Tests calib-match, Tests calib)
+bool CalibTool(int argc, LPCTSTR* argv);
 
 // TestsSFMViewGraph.cpp ---------------------------------------
 

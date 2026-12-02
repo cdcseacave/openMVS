@@ -624,7 +624,7 @@ bool UndistortDepthMapsTest()
 // 4. SKIP on that .sfm: reconstructed from its own matches, the pair list untouched; SKIP on a saved scene holding
 //    features but no matches: refused;
 // 5. the global solver (--use-global-solver: Scene::ReconstructGlobal) on the matched scene registers every image;
-// 6. the incremental reconstruction from deliberately wrong intrinsics (900 px, k1 0.6, k2 -0.09, untrusted):
+// 6. the incremental reconstruction from deliberately wrong intrinsics (500 px, k1 0.6, k2 -0.09, untrusted):
 //    tracks, the star, the adjustment refining them (ReconstructMatchedScene) recover the focal and the distortion.
 bool RealImagesPipelineTest(bool verbose)
 {
@@ -641,9 +641,9 @@ bool RealImagesPipelineTest(bool verbose)
 		return numLines;
 	};
 
-	// the deliberately wrong intrinsics the reconstruction of case 6 recovers from (900 px, k1 0.6, k2 -0.09)
+	// the deliberately wrong intrinsics the reconstruction of case 6 recovers from (500 px, k1 0.6, k2 -0.09)
 	ImportConfig forced;
-	forced.focalLength = 900.f;
+	forced.focalLength = 500.f;
 	forced.k1 = 0.60f;
 	forced.k2 = -0.09f;
 
@@ -716,7 +716,9 @@ bool RealImagesPipelineTest(bool verbose)
 	TEST_CHECK(BundledImagesFeatures(scene, forced), "the bundled images were not imported");
 	static_cast<PinholeCamera*>(scene.cameras[0])->trustIntrinsics = false;
 	TEST_CHECK(scene.MatchPairs(BundledImagesConfig().matchCfg), "the features of the bundled images were not matched");
-	// tracks, the star and the adjustment; the focal within 100 px of 700, at most 10 px of distortion
+	// tracks, the star and the adjustment; the focal within 100 px of 700, at most 10 px of distortion. The six pairs of
+	// the four images do not determine the focal (the standard error of its estimate is over 10%), so the focal stage
+	// keeps the forced one and the adjustment alone brings it back
 	TEST_CHECK(ReconstructMatchedScene(scope, scene, 1500, 3000, 10), "the reconstruction from the wrong intrinsics");
 	if (verbose) {
 		// the reconstructed scene in both native SfM and MVS formats, into the data folder

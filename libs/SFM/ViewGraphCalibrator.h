@@ -14,100 +14,79 @@
 #include "Camera.h"
 
 
-// D E F I N E S ///////////////////////////////////////////////////
-
-
 // S T R U C T S ///////////////////////////////////////////////////
-
-namespace ceres {
-	class Problem;
-	class LossFunction;
-} // namespace ceres
 
 namespace SFM {
 
 // Forward declaration
 class SFM_API Scene;
 
-/**
- * @brief Configuration for view graph calibration
- * 
- * Estimates camera focal lengths from the entire graph of image pairs
- * and their fundamental matrices using global optimization.
+/*
+ * The focal of a camera from the fundamental matrices of its pairs
+ * =================================================================
+ *
+ * The right focals turn a pair's fundamental matrix into an essential one, A = K2^T F K1 with two equal
+ * singular values: every pair is one constraint on the focals of its two cameras, and the view graph holds
+ * them all (Larsson and Schoenberger, "Smooth Essential-Manifold Residuals for View-Graph Calibration").
+ *
+ * The start: each pair's closed-form focals (Bougnoux) are votes for its two cameras; a camera whose votes
+ * agree starts from their median, any other from its own focal scaled by the median vote of the scene.
+ * The fit: the focals (their logarithms) minimize every pair's distance to the essential manifold,
+ * (s1 - s2)^2 / (2 (s1^2 + s2^2)) of the singular values of A, as a smooth residual of two components;
+ * under a Cauchy loss first, which reaches the right basin from a poor start, then under a Tukey loss,
+ * which gives a pair far from the manifold (a wrong F, a degenerate one) no say at all.
+ * The verdict: a camera whose pairs do not determine its focal keeps its own. Pairs of a planar scene, of a static
+ * background, or without parallax lie close to the manifold at every focal; the residuals of the pairs within the
+ * loss scale are then insensitive to the focal, and their scatter over that sensitivity, the standard error of the
+ * estimate, is large; or only a small share of the camera's pairs is within the loss scale at all.
+ * The principal points are held, and so is the focal of every camera that trusts its intrinsics, unless the view
+ * graph contradicts it (a wrong calibration, an EXIF focal of a cropped frame): fitted with all the others first,
+ * a trusted camera with enough votes is held where the estimate confirms its focal within a ratio, and estimated
+ * where it does not.
  */
 struct SFM_API ViewGraphCalibratorConfig
 {
-	// Focal length ratio bounds (reject if estimated/prior is outside this range)
-	double minFocalRatio = 0.1;   // Minimum allowed focal_estimated / focal_prior
-	double maxFocalRatio = 10.0;  // Maximum allowed focal_estimated / focal_prior
-	bool trustIntrinsics = true;  // If true, cameras with known intrinsics are not modified
-
-	// Image pair filtering
-	float maxTwoViewError = 2.f;  // Two-view error threshold (reject pairs with residual above this)
-	float minPairWeight = 0.9f;   // Minimum composite weight for a pair to give a focal residual (docs/design/PairWeight.md)
-
-	// Solver options
-	double lossThreshold = 1e-1;  // Loss function threshold for robust estimation
-	unsigned maxIterations = 100; // Maximum number of solver iterations
-	unsigned numThreads = 0;      // 0 = auto-detect
+	// An estimate, and a pair's vote, outside this range of the camera's starting focal is rejected
+	double minFocalRatio = 0.1;
+	double maxFocalRatio = 10.0;
+	// A pair of the scene gives a residual from this composite weight (docs/design/PairWeight.md) and this many
+	// weighted inliers on (CalibrateFocalsFromViewGraph)
+	float minPairWeight = 0.9f;
+	float minInliers = 15.f;
+	// A camera starts from the median of its votes when it has this many and their quartiles are within this ratio
+	unsigned minVotes = 3;
+	double maxVoteSpread = 1.2;
+	// A trusted focal with this many votes is contradicted when its estimate, all cameras fitted, is farther from it than this ratio
+	unsigned minTrustedVotes = 10;
+	double maxTrustedFocalRatio = 1.1;
+	// An estimate is rejected with a larger standard error of its log focal, or with fewer than this share of the camera's
+	// pairs within the loss scale at it: the pairs do not determine the focal, or do not agree on one. A trusted focal
+	// yields only to an estimate far more certain than a guess needs to be replaced
+	double maxFocalStdError = 0.05;
+	double maxTrustedFocalStdError = 0.01;
+	double minSupport = 0.2;
+	// The scale of the Cauchy loss of the first solve and of the Tukey loss of the second, in the residual's unit
+	// (the distance to the essential manifold relative to the norm of A, at most 1/sqrt(2))
+	double warmupLossScale = 1e-3;
+	double lossScale = 1e-2;
 };
-/*----------------------------------------------------------------*/
 
-
-/**
- * @brief View graph calibrator for estimating camera focal lengths
- * 
- * Uses the Fetzer focal length estimation method to refine camera intrinsics
- * from fundamental matrices across all image pairs. This provides more robust
- * estimates than per-pair or triplet-based methods by leveraging the entire
- * connectivity graph.
- * 
- * Reference: Fetzer et al. "Direct Focal Length Calibration from Two Views"
- */
-class SFM_API ViewGraphCalibrator
-{
-public:
-	ViewGraphCalibrator(const ViewGraphCalibratorConfig& config = ViewGraphCalibratorConfig());
-	~ViewGraphCalibrator();
-
-	/**
-	 * @brief Calibrate cameras using view graph optimization
-	 * @param scene Scene with images, cameras, and image pairs (with F matrices)
-	 * @return true if calibration succeeded
-	 * 
-	 * Optimizes focal lengths for all pinhole cameras in the scene that don't
-	 * have trustIntrinsics set. Updates camera focal lengths in-place.
-	 * Also marks invalid pairs (high residual) for potential exclusion.
-	 */
-	bool Solve(Scene& scene);
-
-	// Get set of cameras that were updated
-	const std::unordered_set<CameraPtr>& GetUpdatedCameras() const {
-		return updatedCameras_;
-	}
-
-private:
-	// Reset the optimization problem
-	void Reset(const Scene& scene);
-
-	// Add image pairs to the optimization problem
-	void AddImagePairsToProblem(const Scene& scene);
-
-	// Parameterize cameras (set constant if trustIntrinsics)
-	unsigned ParameterizeCameras(const Scene& scene);
-
-	// Copy optimized results back to cameras
-	unsigned CopyBackResults(Scene& scene);
-
-	// Filter invalid image pairs based on residuals
-	unsigned FilterImagePairs(Scene& scene) const;
-
-	ViewGraphCalibratorConfig config_;
-	std::unique_ptr<ceres::Problem> problem_;
-	std::unordered_map<CameraPtr, double> focals_;  // Maps camera ptr -> focal length parameter
-	std::shared_ptr<ceres::LossFunction> lossFunction_;
-	std::unordered_set<CameraPtr> updatedCameras_;  // Cameras that were updated
+// One pair's fundamental matrix between two cameras, on pixels about each camera's principal point: x2^T F x1 = 0
+struct SFM_API FocalEdge {
+	unsigned camera1, camera2; // indices of the pair's cameras
+	Matrix3x3 F;
 };
+
+// The focals of the cameras the edges join, from `focals` (each camera's own, the start): of every camera that is
+// not `trusted`, and of every trusted one the view graph contradicts. Returns each camera's focal: its own where it
+// is held, has no edge, or its estimate is not determined by its pairs or leaves the range.
+SFM_API std::vector<double> EstimateFocals(const std::vector<FocalEdge>& edges, const std::vector<double>& focals, const std::vector<bool>& trusted,
+	const ViewGraphCalibratorConfig& config = ViewGraphCalibratorConfig(), unsigned numThreads = 1);
+
+// Estimate the focals of the scene's pinhole cameras from the fundamental matrices of its pairs (EstimateFocals:
+// those that do not trust their intrinsics, the others held): set each (fx = fy) and trust the camera. Returns the
+// cameras estimated.
+SFM_API std::unordered_set<CameraPtr> CalibrateFocalsFromViewGraph(Scene& scene, const ViewGraphCalibratorConfig& config = ViewGraphCalibratorConfig());
 /*----------------------------------------------------------------*/
 
 } // namespace SFM

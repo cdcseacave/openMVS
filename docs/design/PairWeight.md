@@ -49,7 +49,7 @@ Every bar is one comparison, `ImagePair::ExceedsWeightBar`: a pair is used only 
 |---|---|---|
 | `ReconstructionConfig::minPairWeight` | 1.22 | the pairs that form tracks (`BuildTracks`, in the scene, in every block and in a block's rebuild after the pool inserts images) and the pairs the contradiction cut averages (its rotation and translation stages, `FilterPairsByContradiction`) |
 | `ClusterConfig::minPairWeight` | 0.9 | the edges of the clustering graph and its interface sums (`SceneCluster`), and the tracks the clustering measures its seams on when the scene arrives without tracks |
-| `ViewGraphCalibratorConfig::minPairWeight` | 0.9 | the pairs that give a focal residual to the view-graph calibration (it runs during matching, for pinhole cameras left untrusted after the lens fit) |
+| `ViewGraphCalibratorConfig::minPairWeight` | 0.9 | the pairs whose fundamental matrix gives a focal residual to `CalibrateFocalsFromViewGraph` (the keyframe extractor's view-graph calibration) |
 
 The track/cut bar is 1.22. A bar of 0.9, the value of the other two, is the more aggressive
 setting: it lets more pairs form tracks and enter the cut. On the normal-camera captures the two
@@ -59,7 +59,7 @@ rotation averaging that reads `W` (the cut) scales the weights to a fixed median
 estimator (`GlobalRotationEstimatorOptions::weightMedian`), so it reads only their ratios.
 
 Every other reader of `W` reads only its order or ratios: the next-image order and the pool's block
-choice (sums of `W` over an image's links), the lens fit (the heaviest pairs per camera), the track
+choice (sums of `W` over an image's links), the focal and lens stage (the heaviest pairs per camera), the track
 conflict settlement and a block's track rebuild (pair order), the frames-convention vote (the ten
 heaviest pairs), the clustering's METIS edge weights (`W` x 10 rounded, above the clustering bar). The
 bundle adjustment, the star initializer, the resection's pose checks and the merge read the weighted
