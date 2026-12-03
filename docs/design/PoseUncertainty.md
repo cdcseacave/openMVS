@@ -86,7 +86,8 @@ records `Scene::poseUncertainty`:
 ### GPS-prior bundle adjustment
 
 `GPSPositionError` constrains each camera center to its GPS position converted to the scene ENU
-frame (origin = the ECEF centroid stored by `AlignToGPS`, so both frames coincide by construction).
+frame (the `LocalENU` frame at the median GPS position, whose ECEF -> ENU transform `AlignToGPS`
+stores in `Scene::transform`, so both frames coincide by construction).
 Residuals are divided by the per-image accuracy metadata (`positionAccuracy` /
 `positionAccuracyZ`, with 10 m / 20 m fallbacks when EXIF provides none) and scaled by
 `sqrt(weight · scaleFactor · pixel_scale)` where `pixel_scale = median_depth / median_focal`

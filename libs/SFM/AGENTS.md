@@ -97,7 +97,8 @@ Extract features (AKAZE/ORB/SIFT/SIFTGPU) -> Match pairs (VOCABULARY/EXHAUSTIVE/
 -> Build tracks (union-find) -> Filter tracks + weak images
 -> Star initialization (reference view) -> Resect remaining images (incremental)
 -> Bundle adjustment (global + local)
--> Optional GPS alignment (rigid Sim(3) to metric ENU), or, in known-poses mode, Sim(3)
+-> Optional GPS alignment (Sim(3) to the metric `LocalENU` frame at the median GPS position, its
+   ECEF -> ENU transform stored in Scene::transform and exported to the .mvs), or, in known-poses mode, Sim(3)
    re-alignment back to the imported pose frame (AlignToPriorPoses; no GEO_ALIGN)
 -> Optional GPS-prior BA (BAConfig::gpsPositionWeight/Z > 0; must run post-alignment:
    the residuals are gated on GEO_ALIGN and their meters-vs-pixels weighting assumes ENU)

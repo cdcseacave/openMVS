@@ -1497,9 +1497,7 @@ bool BundleAdjustment::Adjust()
 		DEBUG_EXTRA("GPS weight scaling: median_depth %.2f m, median_focal %.1f px, pixel_scale %.4f m/px",
 		    median_depth, median_focal, pixel_scale);
 		DEBUG_EXTRA("Effective GPS weights: horizontal %.4f, vertical %.4f", weight_h_scaled, weight_v_scaled);
-		const Point3d centerECEF = scene.GetCenterECEF();
-		double lat0, lon0, alt0;
-		ECEFToWGS84(centerECEF.x, centerECEF.y, centerECEF.z, lat0, lon0, alt0);
+		const LocalENU enu(scene.GetLocalENU());
 		FOREACH(i, scene.images) {
 			const Image& img = scene.images[i];
 			if (!img.IsValid())
@@ -1507,14 +1505,11 @@ bool BundleAdjustment::Adjust()
 			const View::Metadata& meta = img.View::metadata;
 			if (!meta.HasGPS())
 				continue;
-			double enu_east, enu_north, enu_up;
-			WGS84ToENU(meta.latitude, meta.longitude, meta.altitude,
-						lat0, lon0, alt0,
-						enu_east, enu_north, enu_up);
+			const Point3d gpsENU(enu.WGS84ToLocal(meta.latitude, meta.longitude, meta.altitude));
 			const double accuracyH = meta.positionAccuracy > 0.f ? meta.positionAccuracy : 10.0;
 			const double accuracyV = meta.positionAccuracyZ > 0.f ? meta.positionAccuracyZ : 20.0;
 			ceres::CostFunction* gps_cost = GPSPositionError::Create(
-				enu_east, enu_north, enu_up,
+				gpsENU.x, gpsENU.y, gpsENU.z,
 				accuracyH, accuracyV,
 				weight_h_scaled, weight_v_scaled
 			);
@@ -1526,7 +1521,7 @@ bool BundleAdjustment::Adjust()
 			++numGPSResiduals;
 		}
 		DEBUG("Added %u GPS position constraints (origin: lat=%.6f°, lon=%.6f°, alt=%.1fm)",
-			numGPSResiduals, lat0, lon0, alt0);
+			numGPSResiduals, enu.lat0, enu.lon0, enu.alt0);
 	}
 
 	// Fix best connected camera (gauge freedom) - unless we have GPS constraints

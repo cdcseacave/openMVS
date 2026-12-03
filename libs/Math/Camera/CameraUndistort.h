@@ -37,6 +37,10 @@ constexpr double UNDISTORT_ALPHA = 0.6;
 // the SfM export, the MVS loader and the depth-map undistortion, deterministic for given inputs
 MATH_API KMatrix UndistortedK(const KMatrix& K, const BrownDistortion<REAL>& distortion, const cv::Size& size, double alpha=UNDISTORT_ALPHA);
 
+// the extension of the undistorted image files given by the user (--undistort-extension) as its
+// letters (jpg, png, jxl): the dot is added; false if no image writer supports it
+MATH_API bool ValidateUndistortExtension(String& extension);
+
 // remap tables from an undistorted pinhole image to its Brown-distorted source image
 struct MATH_API UndistortMaps {
 	cv::Mat map1, map2; // fixed-point remap tables (CV_16SC2 + CV_16UC1), sized as the undistorted image
@@ -49,6 +53,12 @@ struct MATH_API UndistortMaps {
 
 	// resample an image, pixels mapped outside the source are set to 0
 	void Remap(cv::InputArray src, cv::OutputArray dst, int interpolation) const;
+	// resample an image file and write the result (the one rule every exporter of undistorted
+	// images follows): the source is read as color (or gray, for masks) and, when rotated, turned
+	// 90 deg clockwise first, as the tables describe that working orientation; the result is
+	// written in the orientation of the file; false if the file can not be read, does not match
+	// the tables or can not be written
+	bool RemapFile(const String& srcFile, const String& dstFile, int interpolation, bool rotated = false, bool gray = false) const;
 	// resample a depth-map interpolating only depths similar to the nearest one (IsDepthSimilar);
 	// pixels without a valid source depth are set to 0
 	void RemapDepth(const Image32F& depthMap, Image32F& undistortedDepthMap) const;

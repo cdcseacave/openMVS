@@ -7,6 +7,7 @@
 
 #include "../Common.h"
 #include "CameraUndistort.h"
+#include "../../IO/Common.h"
 #include <array>
 #include <map>
 #include <mutex>
@@ -67,6 +68,44 @@ void UndistortMaps::Remap(cv::InputArray src, cv::OutputArray dst, int interpola
 {
 	ASSERT(!map1.empty() && !src.empty());
 	cv::remap(src, dst, map1, map2, interpolation, cv::BORDER_CONSTANT, cv::Scalar::all(0));
+}
+
+bool SEACAVE::ValidateUndistortExtension(String& extension)
+{
+	ASSERT(!extension.empty());
+	if (extension[0] != '.')
+		extension = '.' + extension;
+	if (!cv::haveImageWriter("image" + extension)) {
+		VERBOSE("error: no image writer for the undistorted image extension '%s'", extension.c_str());
+		return false;
+	}
+	return true;
+}
+
+bool UndistortMaps::RemapFile(const String& srcFile, const String& dstFile, int interpolation, bool rotated, bool gray) const
+{
+	ASSERT(!map1.empty() && !srcFile.empty() && !dstFile.empty() && srcFile != dstFile);
+	cv::Mat source;
+	if (!LoadImage(srcFile, source, gray ? PF_GRAY8 : PF_R8G8B8)) {
+		VERBOSE("error: cannot read image '%s' for undistortion", srcFile.c_str());
+		return false;
+	}
+	if (rotated)
+		cv::rotate(source, source, cv::ROTATE_90_CLOCKWISE);
+	if (source.size() != map1.size()) {
+		VERBOSE("error: image '%s' is %dx%d, its camera %dx%d", srcFile.c_str(), source.cols, source.rows, map1.cols, map1.rows);
+		return false;
+	}
+	cv::Mat undistorted;
+	Remap(source, undistorted, interpolation);
+	if (rotated)
+		cv::rotate(undistorted, undistorted, cv::ROTATE_90_COUNTERCLOCKWISE);
+	Util::ensureFolder(dstFile);
+	if (!SaveImage(undistorted, dstFile)) {
+		VERBOSE("error: saving undistorted image '%s' to '%s' failed", srcFile.c_str(), dstFile.c_str());
+		return false;
+	}
+	return true;
 }
 
 void UndistortMaps::RemapDepth(const Image32F& depthMap, Image32F& undistortedDepthMap) const

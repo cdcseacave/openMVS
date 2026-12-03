@@ -31,6 +31,7 @@
 
 #include "../../libs/SFM.h"
 #include "../../libs/SFM/DenseMatcher.h" // DenseMatcher::IsAvailable()
+#include "../../libs/Math/Camera/CameraUndistort.h" // ValidateUndistortExtension()
 #include <boost/program_options.hpp>
 
 using namespace SFM;
@@ -271,7 +272,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 		("export-pairs-csv", boost::program_options::value<std::string>(&OPT::strExportPairsCSV), "export image pairs to CSV file (written right after matching, before reconstruction) (optional)")
 		("compare-mvs", boost::program_options::value<std::string>(&OPT::strCompareMVS), "compare reconstruction against ground-truth MVS file (optional)")
 		("undistort-alpha", boost::program_options::value<float>(&OPT::undistortAlpha)->default_value(ExportMVSConfig().undistortAlpha), "alpha parameter for undistortion (0=zoomed in, 1=all pixels retained)")
-		("undistort-extension", boost::program_options::value<std::string>(&OPT::strUndistortExt), "file extension/format of undistorted images written by the MVS export (e.g. .jpg, .png, .jxl); empty (default) exports the distorted cameras with the original images, undistorted when the MVS scene loads them")
+		("undistort-extension", boost::program_options::value<std::string>(&OPT::strUndistortExt), "file extension/format of undistorted images written by the MVS export (e.g. jpg, png, jxl); empty (default) exports the distorted cameras with the original images, undistorted when the MVS scene loads them")
 		("spherical-export", boost::program_options::value<std::string>(&OPT::strSphericalExport)->default_value("native"), "MVS export of the spherical cameras: native (equirectangular cameras) or cubemap (rendered pinhole faces)")
 		;
 
@@ -318,6 +319,8 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 	if (OPT::strOutputFileName.empty())
 		OPT::strOutputFileName = _T("scene.sfm");
 	Util::ensureValidPath(OPT::strOutputFileNameMVS);
+	if (!OPT::strUndistortExt.empty() && !ValidateUndistortExtension(OPT::strUndistortExt))
+		return false;
 	if (OPT::importPosesMode > static_cast<unsigned>(PoseImportMode::POSITIONS)) {
 		LOG("error: unknown import poses mode %u (accepted: 0, 1, 2, 3)", OPT::importPosesMode);
 		return false;

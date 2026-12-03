@@ -134,4 +134,76 @@ void SEACAVE::ENUToWGS84(double east, double north, double up,
 	// Convert ECEF to WGS84
 	ECEFToWGS84(x, y, z, lat_deg, lon_deg, alt);
 }
+
+Matrix3x3 SEACAVE::ECEFToENURotation(double lat_deg, double lon_deg)
+{
+	const double lat = D2R(lat_deg);
+	const double lon = D2R(lon_deg);
+	const double sin_lat = SIN(lat), cos_lat = COS(lat);
+	const double sin_lon = SIN(lon), cos_lon = COS(lon);
+	return Matrix3x3(
+		-sin_lon,            cos_lon,           0,
+		-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat,
+		 cos_lat * cos_lon,  cos_lat * sin_lon, sin_lat);
+}
+/*----------------------------------------------------------------*/
+
+
+// the ECEF origin of a geo-referenced scene recognized by IsECEFTransform lies within this
+// distance of the ellipsoid surface
+static constexpr double LOCAL_ENU_MAX_ALTITUDE = 100000.0;
+
+LocalENU::LocalENU(const Point3d& _originECEF)
+	: originECEF(_originECEF)
+{
+	ASSERT(norm(originECEF) > 0);
+	ECEFToWGS84(originECEF.x, originECEF.y, originECEF.z, lat0, lon0, alt0);
+	R = ECEFToENURotation(lat0, lon0);
+}
+
+LocalENU LocalENU::FromMedian(const Point3dArr& positionsECEF)
+{
+	ASSERT(!positionsECEF.empty());
+	CLISTDEF0(double) coords(positionsECEF.size());
+	Point3d origin;
+	for (int c = 0; c < 3; ++c) {
+		FOREACH(i, positionsECEF)
+			coords[i] = positionsECEF[i][c];
+		origin[c] = coords.GetMedian();
+	}
+	return LocalENU(origin);
+}
+
+LocalENU LocalENU::FromTransform(const Matrix4x4& transform)
+{
+	const Matrix4x4::CEMatMap M(transform);
+	ASSERT((M.topLeftCorner<3,3>() * M.topLeftCorner<3,3>().transpose()).isIdentity(1e-6));
+	return LocalENU(Point3d(Eigen::Vector3d(-M.topLeftCorner<3,3>().transpose() * M.topRightCorner<3,1>())));
+}
+
+Point3d LocalENU::WGS84ToLocal(double lat_deg, double lon_deg, double alt) const
+{
+	Point3d X;
+	WGS84ToECEF(lat_deg, lon_deg, alt, X.x, X.y, X.z);
+	return ECEFToLocal(X);
+}
+
+Matrix4x4 LocalENU::Transform() const
+{
+	Matrix4x4 transform(Matrix4x4::IDENTITY);
+	Matrix4x4::EMatMap M(transform);
+	M.topLeftCorner<3,3>() = static_cast<Matrix3x3::CEMatMap>(R);
+	M.topRightCorner<3,1>() = -(static_cast<Matrix3x3::CEMatMap>(R) * static_cast<Point3d::EVec>(originECEF));
+	return transform;
+}
+
+bool LocalENU::IsECEFTransform(const Matrix4x4& transform)
+{
+	const Matrix4x4::CEMatMap M(transform);
+	const Eigen::Matrix3d Rt(M.topLeftCorner<3,3>());
+	if (!(Rt * Rt.transpose()).isIdentity(1e-6))
+		return false;
+	const double radius((-Rt.transpose() * M.topRightCorner<3,1>()).norm());
+	return radius > WGS84::B - LOCAL_ENU_MAX_ALTITUDE && radius < WGS84::A + LOCAL_ENU_MAX_ALTITUDE;
+}
 /*----------------------------------------------------------------*/

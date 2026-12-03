@@ -32,6 +32,7 @@
 #include "../../libs/Math/Common.h"
 #include "../../libs/Math/TetraFlow.h"
 #include "../../libs/Math/LBP.h"
+#include "../../libs/Math/GeodeticTransforms.h"
 #include "Tests.h"
 #include "TestsMath.h"
 
@@ -281,6 +282,70 @@ bool TestLBPPotts()
 }
 /*----------------------------------------------------------------*/
 
+
+// the local ENU frame of a geo-referenced scene: positions round trip through it, its axes are east,
+// north and up at its origin, its transform is the one of its points and recovers the frame, and a
+// direction given in the ENU frame at another position (a camera's rotation frame) maps to the
+// local frame as the points of that frame do (checked through the independent ENUToECEF)
+bool TestLocalENU()
+{
+	std::mt19937 rng(20261203u);
+	std::uniform_real_distribution<double> U(-1, 1);
+	const double lat0(-23.83), lon0(151.15);
+	Point3dArr ecef;
+	for (int i = 0; i < 64; ++i) {
+		Point3d& X = ecef.emplace_back();
+		WGS84ToECEF(lat0 + 0.01*U(rng), lon0 + 0.01*U(rng), 100 + 50*U(rng), X.x, X.y, X.z);
+	}
+	const LocalENU enu(LocalENU::FromMedian(ecef));
+	const Matrix4x4 T(enu.Transform());
+	if (!LocalENU::IsECEFTransform(T) || LocalENU::IsECEFTransform(Matrix4x4::IDENTITY)) {
+		VERBOSE("error: local ENU: the transform is not recognized as an ECEF one, or the identity is");
+		return false;
+	}
+	double maxRoundTrip(0), maxTransform(0);
+	for (const Point3d& X : ecef) {
+		const Point3d L(enu.ECEFToLocal(X));
+		maxRoundTrip = MAXF(maxRoundTrip, norm(enu.LocalToECEF(L) - X));
+		const Eigen::Vector4d Xh(X.x, X.y, X.z, 1.0);
+		const Eigen::Vector4d Lh(static_cast<Matrix4x4::CEMatMap>(T) * Xh);
+		maxTransform = MAXF(maxTransform, (Lh.head<3>() - static_cast<Point3d::EVec>(L)).norm());
+	}
+	const double originError(norm(LocalENU::FromTransform(T).originECEF - enu.originECEF));
+	if (maxRoundTrip > 1e-6 || maxTransform > 1e-6 || originError > 1e-6) {
+		VERBOSE("error: local ENU: round trip %g m, transform %g m, recovered origin %g m", maxRoundTrip, maxTransform, originError);
+		return false;
+	}
+	// the axes at the origin: 100 m up, a step north and a step east
+	const Point3d up(enu.WGS84ToLocal(enu.lat0, enu.lon0, enu.alt0 + 100));
+	const Point3d north(enu.WGS84ToLocal(enu.lat0 + 1e-4, enu.lon0, enu.alt0));
+	const Point3d east(enu.WGS84ToLocal(enu.lat0, enu.lon0 + 1e-4, enu.alt0));
+	// (a parallel curves away from the east axis by x^2*tan(lat)/2N, ~3.4e-6 m here)
+	if (norm(up - Point3d(0, 0, 100)) > 1e-6 || ABS(north.x) > 1e-6 || north.y < 10 || ABS(east.y) > 1e-5 || east.x < 10) {
+		VERBOSE("error: local ENU: wrong axes: up (%g %g %g), north (%g %g %g), east (%g %g %g)",
+			up.x, up.y, up.z, north.x, north.y, north.z, east.x, east.y, east.z);
+		return false;
+	}
+	// directions in the ENU frame of a camera 5 km away
+	const double latC(lat0 + 0.03), lonC(lon0 - 0.04), altC(150);
+	Point3d C;
+	WGS84ToECEF(latC, lonC, altC, C.x, C.y, C.z);
+	const Matrix3x3 localToCamENU(enu.LocalToENUAt(latC, lonC));
+	double maxDirection(0);
+	for (int i = 0; i < 16; ++i) {
+		const Point3d d(U(rng), U(rng), U(rng));
+		Point3d P;
+		ENUToECEF(d.x, d.y, d.z, C.x, C.y, C.z, latC, lonC, P.x, P.y, P.z);
+		const Point3d dLocal(enu.ECEFToLocal(P) - enu.ECEFToLocal(C));
+		maxDirection = MAXF(maxDirection, norm(Point3d(localToCamENU * dLocal) - d));
+	}
+	if (maxDirection > 1e-9) {
+		VERBOSE("error: local ENU: a direction of the camera ENU frame maps with error %g", maxDirection);
+		return false;
+	}
+	return true;
+}
+/*----------------------------------------------------------------*/
 
 // camera models: round trips, the pixel-center and axis conventions, Brown inversion over
 // realistic lenses, and evaluation on Ceres Jets (values matching the double evaluation, derivatives

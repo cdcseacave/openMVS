@@ -21,6 +21,7 @@
 #include "StarInitializer.h"
 #include "Resection.h"
 #include "SceneCluster.h"
+#include "../Math/GeodeticTransforms.h"
 #include "BundleAdjustment.h"
 #include "GlobalAlignment.h"
 #include "StarMerge.h"
@@ -223,6 +224,7 @@ public:
 	std::unordered_map<IIndex, Pose3D> priorPoses;
 
 	// Optional transformation used to convert from absolute to relative coordinate system
+	// (a scene aligned to GPS: ECEF -> local ENU, see LocalENU)
 	Matrix4x4 transform;
 
 	// Optional minimum oriented bounding box containing the scene Region of Interest (ROI)
@@ -466,12 +468,11 @@ public:
 	bool AlignToPriorPoses(float thresholdRatio = 0.5f);
 
 	/**
-	 * @brief Get ECEF centroid stored in transform if the scene is aligned to GPS
-	 * @return ECEF centroid
+	 * @brief Get the local ENU frame of a scene aligned to GPS (Scene::transform: ECEF -> ENU)
 	 */
-	const Point3 GetCenterECEF() const {
+	LocalENU GetLocalENU() const {
 		ASSERT(status.nState.isSet(Status::STATE::GEO_ALIGN));
-		return Point3(transform(0, 3), transform(1, 3), transform(2, 3));
+		return LocalENU::FromTransform(transform);
 	}
 
 	/**

@@ -147,6 +147,51 @@ MATH_API void WGS84ToENU(double lat_deg, double lon_deg, double alt,
 MATH_API void ENUToWGS84(double east, double north, double up,
                          double lat0_deg, double lon0_deg, double alt0,
                          double& lat_deg, double& lon_deg, double& alt);
+
+/**
+ * @brief Rotation from ECEF to the ENU frame tangent to the ellipsoid at the given geodetic position
+ *
+ * Its rows are the east, north and up axes expressed in ECEF.
+ */
+MATH_API Matrix3x3 ECEFToENURotation(double lat_deg, double lon_deg);
+/*----------------------------------------------------------------*/
+
+
+/**
+ * @brief The local East-North-Up frame of a geo-referenced scene
+ *
+ * A Cartesian frame in meters, its origin at a point given in ECEF and its axes the ENU axes tangent
+ * to the ellipsoid at that point; the scene is stored in it, so its coordinates stay small enough for
+ * float precision, while Transform() is the scene transform (absolute ECEF -> local ENU) that
+ * recovers the absolute coordinates.
+ */
+struct MATH_API LocalENU {
+	Point3d originECEF; // origin of the frame (ECEF)
+	double lat0, lon0, alt0; // geodetic coordinates of the origin (degrees, meters above the ellipsoid)
+	Matrix3x3 R; // rotation ECEF -> ENU
+
+	// the frame at the given ECEF origin
+	explicit LocalENU(const Point3d& originECEF);
+	// the frame at the per-coordinate median of the given ECEF positions (robust to outliers)
+	static LocalENU FromMedian(const Point3dArr& positionsECEF);
+	// the frame of a scene transform made by Transform() (a rigid transform from ECEF)
+	static LocalENU FromTransform(const Matrix4x4& transform);
+
+	// a point given in ECEF / WGS84 geodetic coordinates to the local frame, and back to ECEF
+	Point3d ECEFToLocal(const Point3d& X) const { return R * (X - originECEF); }
+	Point3d WGS84ToLocal(double lat_deg, double lon_deg, double alt) const;
+	Point3d LocalToECEF(const Point3d& X) const { return originECEF + R.t() * X; }
+	// rotation from the local frame to the ENU frame tangent at the given geodetic position:
+	// a camera rotation R_c (world to camera) given w.r.t. that ENU frame is R_c * LocalToENUAt(lat, lon) here
+	Matrix3x3 LocalToENUAt(double lat_deg, double lon_deg) const { return ECEFToENURotation(lat_deg, lon_deg) * R.t(); }
+	// rotation from the local frame to ECEF: a camera rotation R_c given w.r.t. ECEF is R_c * LocalToECEF() here
+	Matrix3x3 LocalToECEF() const { return R.t(); }
+	// the scene transform: absolute (ECEF) -> local (ENU) coordinates
+	Matrix4x4 Transform() const;
+
+	// whether the scene transform maps ECEF to a local frame: its origin lies near the ellipsoid
+	static bool IsECEFTransform(const Matrix4x4& transform);
+};
 /*----------------------------------------------------------------*/
 
 } // namespace SEACAVE

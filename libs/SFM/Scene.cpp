@@ -1326,7 +1326,6 @@ bool Scene::AlignToGPS(double threshold)
 	// 1. Collect valid GPS positions and convert to ECEF
 	Point3Arr camCenters;
 	Point3dArr ecefPositions;
-	Point3d centerECEF(0, 0, 0);
 	for (const Image& img : images) {
 		if (!img.IsValid())
 			continue;
@@ -1335,30 +1334,20 @@ bool Scene::AlignToGPS(double threshold)
 		if (!viewMeta.HasGPS())
 			continue;
 		camCenters.push_back(img.C);
-		Point3d ecef;
+		Point3d& ecef = ecefPositions.emplace_back();
 		WGS84ToECEF(viewMeta.latitude, viewMeta.longitude, viewMeta.altitude, ecef.x, ecef.y, ecef.z);
-		ecefPositions.push_back(ecef);
-		centerECEF += ecef;
 	}
 	if (camCenters.size() < 3) {
 		VERBOSE("error: insufficient GPS data (found %u, need 3+)", (unsigned)camCenters.size());
 		return false;
 	}
 
-	// 2. Compute centroid
-	centerECEF /= (double)ecefPositions.size();
-
-	// 3. Convert ECEF to ENU (centered at centroid)
-	// We need the LLA of the centroid for the ENU frame
-	double lat0, lon0, alt0;
-	ECEFToWGS84(centerECEF.x, centerECEF.y, centerECEF.z, lat0, lon0, alt0);
+	// 2-3. Convert ECEF to the local ENU frame at the median position (robust to far GPS outliers)
+	const LocalENU enu(LocalENU::FromMedian(ecefPositions));
 	Point3Arr enuPositions;
 	enuPositions.reserve(ecefPositions.size());
-	for (const auto& ecef : ecefPositions) {
-		double e, n, u;
-		ECEFToENU(ecef.x, ecef.y, ecef.z, centerECEF.x, centerECEF.y, centerECEF.z, lat0, lon0, e, n, u);
-		enuPositions.emplace_back((REAL)e, (REAL)n, (REAL)u);
-	}
+	for (const Point3d& ecef : ecefPositions)
+		enuPositions.emplace_back(enu.ECEFToLocal(ecef));
 
 	// 4. Verify the GPS positions are well spread: the similarity transform needs
 	// at least 3 distinct, non-collinear positions spread wider than the GPS noise
@@ -1382,11 +1371,8 @@ bool Scene::AlignToGPS(double threshold)
 	// 6. Transform the scene to ENU
 	Transform(T_cam_to_enu);
 
-	// 7. Set Scene::transform to the transform that brings ENU (centered) back to Absolute (ECEF)
-	transform = Matrix4x4::IDENTITY;
-	transform(0, 3) = centerECEF.x;
-	transform(1, 3) = centerECEF.y;
-	transform(2, 3) = centerECEF.z;
+	// 7. Set Scene::transform to the transform from absolute (ECEF) to the local (ENU) coordinates
+	transform = enu.Transform();
 
 	status.nState.set(Status::STATE::GEO_ALIGN);
 	VERBOSE("Scene aligned to GPS: aligned %u images (scale=%.4f)",
@@ -1574,26 +1560,11 @@ bool Scene::UndistortImages(String outputDir, String extension, float alpha,
 		const auto itMaps = undistortMaps.find(img.pCamera);
 		if (itMaps == undistortMaps.end())
 			continue;
-		cv::Mat source = img.pixels;
-		if (source.empty()) {
-			if (!LoadImage(img.fileName, source, PF_R8G8B8)) {
-				if (img.IsValid()) {
-					VERBOSE("error: cannot read image '%s' for undistortion", img.fileName.c_str());
-					++failures;
-				}
-				continue;
-			}
-			img.ToWorkingOrientation(source);
-		}
-		cv::Mat undistorted;
-		itMaps->second.Remap(source, undistorted, cv::INTER_CUBIC);
-		// Restore original orientation if the working copy was rotated to landscape
-		undistorted = img.ToOriginalOrientation(undistorted);
-		const String stem = Util::getFileName(img.fileName);
-		const String outPath = outputDir + String::FormatString("%u_", i) + stem + extension;
-		if (!SaveImage(undistorted, outPath)) {
-			VERBOSE("error: saving undistorted image '%s' to '%s' failed", img.fileName.c_str(), outPath.c_str());
-			++failures;
+		const String outPath = outputDir + String::FormatString("%05u_", i) + Util::getFileName(img.fileName) + extension;
+		if (!itMaps->second.RemapFile(img.fileName, outPath, cv::INTER_CUBIC, img.IsRotated())) {
+			// an unposed image that can not be undistorted is only left out
+			if (img.IsValid())
+				++failures;
 			continue;
 		}
 		if (outImagePaths)

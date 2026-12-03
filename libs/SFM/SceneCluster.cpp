@@ -986,9 +986,8 @@ bool SceneCluster::ExportClusterPositions(
 	const std::vector<Scene>& subScenes,
 	const String& fileName)
 {
-	// Compute the ECEF centroid for normalizing the positions (optional, can help with visualization if large numbers)
+	// the ECEF positions, expressed in the local ENU frame at their median for visualization
 	Point3dArr ecefPositions;
-	Point3d centerECEF(0, 0, 0);
 	FOREACH(clusterID, subScenes) {
 		const Scene& scene = subScenes[clusterID];
 		for (const Image& img : scene.images) {
@@ -996,19 +995,15 @@ bool SceneCluster::ExportClusterPositions(
 			const View::Metadata& viewMeta = img.View::metadata;
 			if (!viewMeta.HasGPS())
 				continue;
-			Point3d ecef;
+			Point3d& ecef = ecefPositions.emplace_back();
 			WGS84ToECEF(viewMeta.latitude, viewMeta.longitude, viewMeta.altitude, ecef.x, ecef.y, ecef.z);
-			ecefPositions.push_back(ecef);
-			centerECEF += ecef;
 		}
 	}
 	if (ecefPositions.empty()) {
 		DEBUG("warning: no images with GPS positions found");
 		return false;
 	}
-	centerECEF /= (double)ecefPositions.size();
-	double lat0, lon0, alt0;
-	ECEFToWGS84(centerECEF.x, centerECEF.y, centerECEF.z, lat0, lon0, alt0);
+	const LocalENU enu(LocalENU::FromMedian(ecefPositions));
 
 	// Generate unique color per cluster
 	auto GenerateClusterColor = [](size_t clusterID, size_t numClusters) -> Pixel8U {
@@ -1024,7 +1019,7 @@ bool SceneCluster::ExportClusterPositions(
 		return rgb.cast<uint8_t>();
 	};
 
-	// the ENU position (east, north, up, about the centroid) of each image, in the color of its cluster
+	// the ENU position (east, north, up, about the median) of each image, in the color of its cluster
 	std::vector<Point3f> positions;
 	std::vector<Pixel8U> colors;
 	unsigned vertexCount = 0;
@@ -1036,10 +1031,7 @@ bool SceneCluster::ExportClusterPositions(
 		for (const Image& img : scene.images) {
 			if (!img.View::metadata.HasGPS())
 				continue;
-			const Point3d& ecef = ecefPositions[vertexCount++];
-			double e, n, u;
-			ECEFToENU(ecef.x, ecef.y, ecef.z, centerECEF.x, centerECEF.y, centerECEF.z, lat0, lon0, e, n, u);
-			positions.emplace_back(static_cast<float>(e), static_cast<float>(n), static_cast<float>(u));
+			positions.emplace_back(Cast<float>(enu.ECEFToLocal(ecefPositions[vertexCount++])));
 			colors.emplace_back(clusterColor);
 		}
 	}
