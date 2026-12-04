@@ -60,6 +60,10 @@ endif()
 
 # Link its dependencies
 TARGET_LINK_LIBRARIES(SFM PUBLIC Common Math IO ${SFM_EXTRA_LIBS})
+# every target that links SFM, built alone too (cmake --build --target CreateStructure), gets the ONNX Runtime beside it
+if(TARGET onnxruntime-runtime)
+	ADD_DEPENDENCIES(SFM onnxruntime-runtime)
+endif()
 
 # Default install location for fetched dense matcher bundles (PUBLIC for ODR with inline ResolveModelPath)
 IF(CMAKE_INSTALL_PREFIX)

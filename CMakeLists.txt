@@ -383,7 +383,18 @@ endif()")
 		IF(APPLE)
 			LIST(APPEND CMAKE_INSTALL_RPATH "@executable_path" "${_ort_libdir}")
 		ELSEIF(UNIX)
-			LIST(APPEND CMAKE_INSTALL_RPATH "$ORIGIN" "${_ort_libdir}")
+			# the runtime is installed beside the executables, and the libraries that need it (libSFM) are installed in
+			# INSTALL_LIB_DIR: $ORIGIN is the folder of the object that carries the RUNPATH, and a RUNPATH is not
+			# inherited by the indirect dependencies, so the libraries get the path from their folder to the executables'
+			IF(IS_ABSOLUTE "${INSTALL_LIB_DIR}" OR IS_ABSOLUTE "${INSTALL_BIN_DIR}")
+				GET_FILENAME_COMPONENT(_ort_install_lib "${INSTALL_LIB_DIR}" ABSOLUTE BASE_DIR "${CMAKE_INSTALL_PREFIX}")
+				GET_FILENAME_COMPONENT(_ort_install_bin "${INSTALL_BIN_DIR}" ABSOLUTE BASE_DIR "${CMAKE_INSTALL_PREFIX}")
+			ELSE()
+				SET(_ort_install_lib "/${INSTALL_LIB_DIR}") # both relative to the install prefix, whichever it is at install time
+				SET(_ort_install_bin "/${INSTALL_BIN_DIR}")
+			ENDIF()
+			FILE(RELATIVE_PATH _ort_lib_to_bin "${_ort_install_lib}" "${_ort_install_bin}")
+			LIST(APPEND CMAKE_INSTALL_RPATH "$ORIGIN" "$ORIGIN/${_ort_lib_to_bin}" "${_ort_libdir}")
 		ENDIF()
 		IF(NOT WIN32)
 			LIST(APPEND CMAKE_BUILD_RPATH "${_ort_libdir}")

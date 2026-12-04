@@ -58,10 +58,11 @@ project="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
-# Run inside the RoMaV2 Python environment (override ROMA2_PROJECT / ROMA2_ORT as needed).
+# Run inside the RoMaV2 Python environment (override ROMA2_PROJECT / ROMA2_ORT as needed); the same checkout is the
+# model source of every script (--roma2-repo), so the environment and the traced code never come from two checkouts.
 ROMA2_PROJECT="${ROMA2_PROJECT:-$HOME/RoMaV2}"
 ORT="${ROMA2_ORT:-onnxruntime-gpu==1.23.2}"
-run() { uv run --project "$ROMA2_PROJECT" --with "$ORT" python "$project/$1" "${@:2}"; }
+run() { uv run --project "$ROMA2_PROJECT" --with "$ORT" python "$project/$1" "${@:2}" --roma2-repo "$ROMA2_PROJECT"; }
 
 export_all() {
 echo "exporting into $OUT_DIR on $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)"

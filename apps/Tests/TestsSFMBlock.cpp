@@ -285,8 +285,8 @@ void SetRayAngles(Scene& scene)
 //    reference agree. Without the near points no pair has any evidence and there is no star ("insufficient initial views").
 //    The keyframe extractor's configuration (the defaults and three views) builds the same star. The floor of the star
 //    (StarInitConfig::ratioInliersFilter, 0.2) is a share of the mean evidence of the three strongest candidates; a floor that
-//    keeps fewer neighbours than the star needed goes on with the neighbours it keeps (a ratio of 0.98 keeps the first two
-//    near views, fewer than the three the star needs). A burst of near-duplicate frames (1-3, 0.02-0.04 units to the side)
+//    keeps fewer neighbours than the star needed goes on with the neighbours it keeps (a ratio set between the evidence of
+//    the second and the third strongest near views keeps two, fewer than the three the star needs). A burst of near-duplicate frames (1-3, 0.02-0.04 units to the side)
 //    shares 2500 far points and a dozen points under a unit from the reference, 3012 inliers a pair of which only the dozen
 //    measure a distance, and four wider views (4-7, 0.8-1.5 units) see 200 near points and 500 far ones: the floor keeps the
 //    four wider views and leaves the burst out, where a floor of 0.2 of the 3012 inliers would keep none. The arms of pairs
@@ -422,15 +422,36 @@ bool StarInitTest()
 		for (IIndex v = 1; v <= numNear; ++v)
 			TEST_CHECK(keyframes.images[v].HasPose(), "near view %u is not in the star of the keyframe extractor's configuration", v);
 	}
-	// a floor that keeps fewer neighbours than the star needs but some: the star goes on with them
+	// a floor that keeps fewer neighbours than the star needs but some: the star goes on with them; the floor is set
+	// between the evidence of the second and the third strongest near views, read off the scene (the evidence of a pair
+	// to the reference: its weighted inliers times the share of them past the star's ray angle), as the points the
+	// standard library's distributions draw, and so the counts, differ between the platforms
 	{
+		std::vector<std::pair<unsigned, IIndex>> evidence; // evidence, view: the near views, strongest first
+		for (IIndex v = 1; v <= numNear; ++v) {
+			const ImagePair& pair = truth.pairs[v-1];
+			ASSERT(pair.ID1 == 0 && pair.ID2 == v);
+			evidence.emplace_back(ROUND2INT<unsigned>(pair.GetNumWeightedInliers() *
+				pair.ComputeShareAboveAngle(truth.images[0], truth.images[v], cfg.evidenceMinAngle)), v);
+		}
+		std::sort(evidence.begin(), evidence.end(), std::greater<>());
+		TEST_CHECK(evidence[1].first > evidence[2].first, "the second and third strongest near views have the same evidence (%u): no floor keeps two",
+			evidence[1].first);
+		// the floor is a share of the mean evidence of the three strongest (an integer mean), rounded: aim it a quarter
+		// below the second's evidence, which rounds to it
+		const unsigned meanEvidence = (evidence[0].first + evidence[1].first + evidence[2].first) / 3;
 		StarInitConfig floorCfg(cfg);
-		floorCfg.ratioInliersFilter = 0.98f;
+		floorCfg.ratioInliersFilter = float((evidence[1].first - 0.25) / meanEvidence);
+		TEST_CHECK(floorCfg.ratioInliersFilter <= 1, "the floor keeping two near views is %.3f of the mean of the three strongest; expected at most 1",
+			floorCfg.ratioInliersFilter);
 		Scene kept;
 		LogCapture log;
 		TEST_CHECK(runStar(kept, sides, {nearPoints, farPoints}, floorCfg), "the star did not go on with the two neighbours the floor keeps:\n%s", log.text.c_str());
-		for (IIndex v = 1; v <= numNear; ++v)
-			TEST_CHECK(kept.images[v].HasPose() == (v <= 2), "near view %u %s the star of the floor that keeps two", v, v <= 2 ? "is not in" : "is in");
+		for (unsigned i = 0; i < evidence.size(); ++i) {
+			const IIndex v = evidence[i].second;
+			TEST_CHECK(kept.images[v].HasPose() == (i < 2), "near view %u (evidence %u, rank %u) %s the star of the floor that keeps two", v,
+				evidence[i].first, i, i < 2 ? "is not in" : "is in");
+		}
 	}
 	// near-duplicate burst: the floor keeps the wider views and leaves the burst out
 	const unsigned numBurst = 3;
