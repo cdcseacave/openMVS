@@ -48,11 +48,18 @@ public:
 		return *this;
 	}
 
-	// Find representative with path compression.
+	// Find representative with full path compression (every node on the path then points to the root, which
+	// CompressAllPaths relies on); iterative, since UnionMin (no rank) can build chains as long as the set.
 	Type Find(Type x) {
-		if (parent[x] != x)
-			parent[x] = Find(parent[x]);
-		return parent[x];
+		Type root = x;
+		while (parent[root] != root)
+			root = parent[root];
+		while (parent[x] != root) {
+			const Type next = parent[x];
+			parent[x] = root;
+			x = next;
+		}
+		return root;
 	}
 
 	// Standard union-by-rank merge; no metadata guards.
@@ -68,6 +75,18 @@ public:
 			parent[py] = px;
 			++rank[px];
 		}
+	}
+
+	// Deterministic union keeping the smaller element as root; returns true if two sets merged.
+	bool UnionMin(Type x, Type y) {
+		Type px = Find(x);
+		Type py = Find(y);
+		if (px == py)
+			return false;
+		if (px > py)
+			std::swap(px, py);
+		parent[py] = px;
+		return true;
 	}
 
 	// Union with a guard+merge callback.
@@ -111,6 +130,21 @@ public:
 		for (const Type root : parent)
 			componentSizes[root]++;
 		return componentSizes;
+	}
+
+	// Get the root of the largest connected component, ties to the smaller root, so that the choice does not
+	// depend on the (unordered) map iteration order; the set must hold at least one element.
+	// Note: Call CompressAllPaths() first to make sure all paths are compressed and parent pointers are accurate.
+	Type GetLargestComponentRoot() const {
+		ASSERT(!parent.empty());
+		Type largestRoot = parent.front();
+		unsigned maxSize = 0;
+		for (const auto& [root, size] : GetComponentSizes())
+			if (size > maxSize || (size == maxSize && root < largestRoot)) {
+				maxSize = size;
+				largestRoot = root;
+			}
+		return largestRoot;
 	}
 
 	// Get connected components as a vector of component IDs.

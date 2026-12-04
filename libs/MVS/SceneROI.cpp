@@ -34,6 +34,7 @@
 
 #include "Common.h"
 #include "Scene.h"
+#include "../Math/GeodeticTransforms.h"
 
 
 using namespace MVS;
@@ -179,9 +180,12 @@ bool Scene::EstimateGravityDirection(Point3f& up) const
 	if (meanDown.norm() > 0.5f*numCameras)
 		candidates.emplace_back(meanDown.normalized());
 	// geo-aligned scenes carry the vertical for free: the stored transform maps the
-	// absolute (ENU, +Z up) frame to the local one, so the local vertical is its third
-	// column; only a candidate though, it still needs camera support to be selected
-	if (HasTransform()) {
+	// absolute frame to the local one, either ECEF to the local ENU frame (+Z up) or a
+	// +Z up absolute frame (projected coordinates) to the local one, whose vertical is
+	// then its third column; only a candidate though, it still needs camera support
+	if (LocalENU::IsECEFTransform(transform)) {
+		candidates.emplace_back(Eigen::Vector3f::UnitZ());
+	} else if (HasTransform()) {
 		const Eigen::Vector3f enuUp(
 			(float)transform(0,2), (float)transform(1,2), (float)transform(2,2));
 		const float norm(enuUp.norm());

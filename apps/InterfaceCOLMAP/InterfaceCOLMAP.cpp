@@ -75,6 +75,7 @@ String strInputFileName;
 String strPointCloudFileName;
 String strOutputFileName;
 String strImageFolder;
+String strUndistortExt;
 unsigned nArchiveType;
 int nProcessPriority;
 unsigned nMaxThreads;
@@ -124,12 +125,13 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 		("input-file,i", boost::program_options::value<std::string>(&OPT::strInputFileName), "input COLMAP folder containing cameras, images and points files OR input MVS project file")
 		("pointcloud-file,p", boost::program_options::value<std::string>(&OPT::strPointCloudFileName), "point-cloud with views file name (overwrite existing point-cloud)")
 		("output-file,o", boost::program_options::value<std::string>(&OPT::strOutputFileName), "output filename for storing the MVS project")
-		("image-folder", boost::program_options::value<std::string>(&OPT::strImageFolder)->default_value(COLMAP_IMAGES_FOLDER), "folder to the undistorted images")
+		("image-folder", boost::program_options::value<std::string>(&OPT::strImageFolder)->default_value(COLMAP_IMAGES_FOLDER), "folder to the images, relative to the COLMAP folder (the input one when importing, the output one when exporting)")
 		("normalize,f", boost::program_options::value(&OPT::bNormalizeIntrinsics)->default_value(false), "normalize intrinsics while exporting to MVS format")
 		("force-points,e", boost::program_options::value(&OPT::bForceSparsePointCloud)->default_value(false), "force exporting point-cloud as sparse points also even if dense point-cloud detected")
 		("binary", boost::program_options::value(&OPT::bBinary)->default_value(true), "use binary format for cameras, images and points files")
 		("no-points", boost::program_options::value(&OPT::bExportNoPoints)->default_value(false), "export cameras, images and points files but not including the sparse point-cloud")
 		("common-intrinsics", boost::program_options::value(&OPT::bForceCommonIntrinsics)->default_value(false), "force using common intrinsics for all cameras")
+		("undistort-extension", boost::program_options::value<std::string>(&OPT::strUndistortExt), "import: file extension/format of the undistorted images written to the 'undistorted' folder (e.g. jpg, png, jxl); empty (default) keeps the distorted cameras with the original images, undistorted when the MVS scene loads them")
 		;
 
 	boost::program_options::options_description cmdline_options;
@@ -186,21 +188,31 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 	// initialize optional options
 	Util::ensureValidFolderPath(OPT::strImageFolder);
 	Util::ensureValidPath(OPT::strOutputFileName);
+	if (!OPT::strUndistortExt.empty() && !ValidateUndistortExtension(OPT::strUndistortExt))
+		return false;
 	const String strInputFileNameExt(Util::getFileExt(OPT::strInputFileName).ToLower());
 	OPT::bFromOpenMVS = (strInputFileNameExt == MVS_EXT);
+	// the COLMAP folder: the output one when exporting (the folder of a Strecha .camera output), the input one when importing
+	String strColmapFolder;
 	if (OPT::bFromOpenMVS) {
-        OPT::strImageFolder = MAKE_PATH_FULL(WORKING_FOLDER_FULL, OPT::strImageFolder);
 		if (OPT::strOutputFileName.empty())
 			OPT::strOutputFileName = Util::getFilePath(OPT::strInputFileName);
+		if (Util::getFileExt(OPT::strOutputFileName) == _T(".camera")) {
+			strColmapFolder = Util::getFilePath(OPT::strOutputFileName);
+		} else {
+			Util::ensureFolderSlash(OPT::strOutputFileName);
+			strColmapFolder = OPT::strOutputFileName;
+		}
 	} else {
-        Util::ensureFolderSlash(OPT::strInputFileName);
-        if (!Util::isFullPath(OPT::strImageFolder)) {
-            OPT::strImageFolder = OPT::strInputFileName + OPT::strImageFolder;
-            OPT::strImageFolder = MAKE_PATH_SAFE(OPT::strImageFolder);
-        }
-		if (OPT::strOutputFileName.empty())
-			OPT::strOutputFileName = _T("scene") MVS_EXT;
+		Util::ensureFolderSlash(OPT::strInputFileName);
+		strColmapFolder = OPT::strInputFileName;
 	}
+	// the image folder is relative to the COLMAP folder
+	if (!Util::isFullPath(OPT::strImageFolder))
+		OPT::strImageFolder = strColmapFolder + OPT::strImageFolder;
+	OPT::strImageFolder = MAKE_PATH_SAFE(OPT::strImageFolder);
+	if (!OPT::bFromOpenMVS && OPT::strOutputFileName.empty())
+		OPT::strOutputFileName = _T("scene") MVS_EXT;
 
 	MVS::Initialize(APPNAME, OPT::nMaxThreads, OPT::nProcessPriority);
 	return true;
@@ -1625,6 +1637,16 @@ int main(int argc, LPCTSTR* argv)
 		Util::ensureFolder(strOutFolder);
 		if (!ARCHIVE::SerializeSave(scene, MAKE_PATH_SAFE(OPT::strOutputFileName)))
 			return EXIT_FAILURE;
+		// write the images undistorted if requested, through the MVS scene that reads them
+		if (!OPT::strUndistortExt.empty()) {
+			MVS::Scene mvsScene;
+			if (!mvsScene.LoadInterface(MAKE_PATH_SAFE(OPT::strOutputFileName)) ||
+				!mvsScene.UndistortImages(MAKE_PATH("undistorted"), OPT::strUndistortExt) ||
+				!mvsScene.SaveInterface(MAKE_PATH_SAFE(OPT::strOutputFileName))) {
+				VERBOSE("error: failed to undistort the images");
+				return EXIT_FAILURE;
+			}
+		}
 		if (!pointcloud.IsEmpty() && !pointcloud.Save(MAKE_PATH_SAFE(Util::getFileFullName(OPT::strOutputFileName)) + _T(".ply"), true))
 			return EXIT_FAILURE;
 		VERBOSE("Exported data: %u images, %u points%s (%s)",

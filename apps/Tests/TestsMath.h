@@ -45,6 +45,9 @@ bool TestTetraFlow();
 // graphs whose nodes have random, partly shared label sets: the labels must match after every iteration
 bool TestLBPPotts();
 
+// the local ENU frame of a geo-referenced scene (LocalENU): round trips, axes, transform, rotations
+bool TestLocalENU();
+
 // the camera models (pinhole, Brown, spherical): round trips, conventions and Ceres Jet evaluation
 bool TestCameraModels();
 

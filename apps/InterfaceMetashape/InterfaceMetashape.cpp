@@ -31,6 +31,8 @@
 
 #include "../../libs/MVS/Common.h"
 #include "../../libs/MVS/Scene.h"
+#include "../../libs/Math/GeodeticTransforms.h"
+#include "../../libs/Math/Camera/CameraUndistort.h"
 #include <tinyxml2.h>
 #include <boost/program_options.hpp>
 
@@ -53,6 +55,7 @@ namespace OPT {
 String strInputFileName;
 String strPointsFileName;
 String strOutputFileName;
+String strUndistortExt;
 unsigned nArchiveType;
 int nProcessPriority;
 unsigned nMaxThreads;
@@ -102,6 +105,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 		("input-file,i", boost::program_options::value<std::string>(&OPT::strInputFileName), "input filename containing camera poses and image list")
 		("points-file,p", boost::program_options::value<std::string>(&OPT::strPointsFileName), "input filename containing the 3D points")
 		("output-file,o", boost::program_options::value<std::string>(&OPT::strOutputFileName), "output filename for storing the scene")
+		("undistort-extension", boost::program_options::value<std::string>(&OPT::strUndistortExt), "file extension/format of the undistorted images written to the 'undistorted' folder (e.g. jpg, png, jxl); empty (default) keeps the distorted cameras with the original images, undistorted when the MVS scene loads them")
 		;
 
 	boost::program_options::options_description cmdline_options;
@@ -153,6 +157,8 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 	Util::ensureValidPath(OPT::strOutputFileName);
 	if (OPT::strOutputFileName.empty())
 		OPT::strOutputFileName = Util::getFileName(OPT::strInputFileName) + MVS_EXT;
+	if (!OPT::strUndistortExt.empty() && !ValidateUndistortExtension(OPT::strUndistortExt))
+		return false;
 
 	MVS::Initialize(APPNAME, OPT::nMaxThreads, OPT::nProcessPriority);
 	return true;
@@ -501,6 +507,122 @@ bool ParseImageListXML(tinyxml2::XMLDocument& doc, Scene& scene, size_t& nCamera
 	return false;
 }
 
+// the spatial reference system of a BlocksExchange block, by its definition
+enum class BlockSRS {
+	LOCAL, // no SRS or a local one: the coordinates are kept as they are
+	GEOGRAPHIC, // WGS84 longitude, latitude (degrees), ellipsoidal height; the rotations w.r.t. the ENU frame at each camera
+	ECEF, // WGS84 geocentric
+	ENU, // a local ENU frame at a given WGS84 latitude, longitude (and height 0)
+	CARTESIAN // any other (projected) SRS or one without definition: metric, kept up to a translation
+};
+BlockSRS ParseBlockSRS(const tinyxml2::XMLElement* blocksExchange, const tinyxml2::XMLElement* document, String& definition)
+{
+	const tinyxml2::XMLElement* srsId(document->FirstChildElement("SRSId"));
+	const tinyxml2::XMLElement* srsList(blocksExchange->FirstChildElement("SpatialReferenceSystems"));
+	if (srsId == NULL || srsList == NULL)
+		return BlockSRS::LOCAL;
+	for (const tinyxml2::XMLElement* srs=srsList->FirstChildElement("SRS"); srs!=NULL; srs=srs->NextSiblingElement("SRS")) {
+		const tinyxml2::XMLElement* id(srs->FirstChildElement("Id"));
+		if (id == NULL || id->UnsignedText() != srsId->UnsignedText())
+			continue;
+		const tinyxml2::XMLElement* name(srs->FirstChildElement("Name"));
+		if (name != NULL && name->GetText() != NULL && _tcsncmp(name->GetText(), "Local Coordinates", 17) == 0)
+			return BlockSRS::LOCAL;
+		const tinyxml2::XMLElement* def(srs->FirstChildElement("Definition"));
+		definition = def != NULL && def->GetText() != NULL ? String(def->GetText()) : String();
+		Util::strTrim(definition, _T(" \t\r\n"));
+		// a compound definition (EPSG:4326+5773) carries the vertical datum after the '+'
+		const String horizontal(definition.substr(0, definition.find('+')));
+		if (horizontal == "EPSG:4326" || horizontal == "EPSG:4979")
+			return BlockSRS::GEOGRAPHIC;
+		if (horizontal == "EPSG:4978")
+			return BlockSRS::ECEF;
+		if (_tcsnicmp(definition.c_str(), "ENU:", 4) == 0)
+			return BlockSRS::ENU;
+		return BlockSRS::CARTESIAN;
+	}
+	VERBOSE("warning: the SRS %u of the block is not listed; the coordinates are kept as they are", srsId->UnsignedText());
+	return BlockSRS::LOCAL;
+}
+
+// transform the poses and the points (positions, in the coordinates of the block) to a local frame:
+// the ENU frame at the median camera center (or point) of a geo-referenced block, whose transform
+// from the absolute ECEF coordinates is stored in the scene, the block's own frame translated to
+// the median of an other metric one; the poses are expected in the coordinates of the block
+bool TransformToLocalFrame(const tinyxml2::XMLElement* blocksExchange, const tinyxml2::XMLElement* document, Scene& scene, Point3dArr& positions)
+{
+	String definition;
+	const BlockSRS srs(ParseBlockSRS(blocksExchange, document, definition));
+	if (srs == BlockSRS::LOCAL)
+		return true;
+	// the anchor of the local frame: the camera centers of the posed photos, else the points
+	Point3dArr anchors;
+	for (const Platform& platform : scene.platforms)
+		for (const Platform::Pose& pose : platform.poses)
+			anchors.emplace_back(pose.C);
+	if (anchors.empty())
+		anchors = positions;
+	if (anchors.empty())
+		return true;
+	if (srs == BlockSRS::CARTESIAN) {
+		Point3d median;
+		CLISTDEF0(double) coords(anchors.size());
+		for (int c = 0; c < 3; ++c) {
+			FOREACH(i, anchors)
+				coords[i] = anchors[i][c];
+			median[c] = coords.GetMedian();
+		}
+		for (Platform& platform : scene.platforms)
+			for (Platform::Pose& pose : platform.poses)
+				pose.C -= median;
+		for (Point3d& X : positions)
+			X -= median;
+		scene.transform = Matrix4x4::IDENTITY;
+		scene.transform(0,3) = -median.x;
+		scene.transform(1,3) = -median.y;
+		scene.transform(2,3) = -median.z;
+		VERBOSE("Block coordinates in SRS '%s' translated to their median", definition.c_str());
+		return true;
+	}
+	if (srs == BlockSRS::ENU) {
+		// the block is already in the ENU frame at (lat,lon,0): only its transform is stored
+		double lat, lon;
+		if (sscanf(definition.c_str()+4, "%lf,%lf", &lat, &lon) != 2) {
+			VERBOSE("error: invalid SRS definition '%s'", definition.c_str());
+			return false;
+		}
+		Point3d origin;
+		WGS84ToECEF(lat, lon, 0.0, origin.x, origin.y, origin.z);
+		scene.transform = LocalENU(origin).Transform();
+		VERBOSE("Block in the ENU frame at lat %.8f lon %.8f", lat, lon);
+		return true;
+	}
+	// geo-referenced block: to ECEF, then to the ENU frame at the median
+	const bool bGeographic(srs == BlockSRS::GEOGRAPHIC);
+	const auto ToECEF = [bGeographic](const Point3d& X) {
+		if (!bGeographic)
+			return X;
+		Point3d ecef;
+		WGS84ToECEF(X.y, X.x, X.z, ecef.x, ecef.y, ecef.z);
+		return ecef;
+	};
+	for (Point3d& X : anchors)
+		X = ToECEF(X);
+	const LocalENU enu(LocalENU::FromMedian(anchors));
+	for (Platform& platform : scene.platforms) {
+		for (Platform::Pose& pose : platform.poses) {
+			// the rotation is given w.r.t. the ENU frame at the camera (geographic) or w.r.t. ECEF
+			pose.R = RMatrix(pose.R * (bGeographic ? enu.LocalToENUAt(pose.C.y, pose.C.x) : enu.LocalToECEF()));
+			pose.C = enu.ECEFToLocal(ToECEF(pose.C));
+		}
+	}
+	for (Point3d& X : positions)
+		X = enu.ECEFToLocal(ToECEF(X));
+	scene.transform = enu.Transform();
+	VERBOSE("Block coordinates in SRS '%s' converted to the ENU frame at lat %.8f lon %.8f alt %.3f", definition.c_str(), enu.lat0, enu.lon0, enu.alt0);
+	return true;
+}
+
 // parse scene stored in ContextCapture BlocksExchange format containing cameras, images and sparse point-cloud
 bool ParseBlocksExchangeXML(tinyxml2::XMLDocument& doc, Scene& scene, size_t& nCameras, size_t& nPoses) {
 	String strInputFileName(MAKE_PATH_FULL(WORKING_FOLDER_FULL, OPT::strInputFileName));
@@ -638,34 +760,18 @@ bool ParseBlocksExchangeXML(tinyxml2::XMLDocument& doc, Scene& scene, size_t& nC
 	if (scene.images.size() < 2)
 		return false;
 	scene.nCalibratedImages = (unsigned)nPoses;
-	// transform poses to a local coordinate system
-	const bool bLocalCoords(document->FirstChildElement("SRSId") == NULL ||
-		((elem=blocksExchange->FirstChildElement("SpatialReferenceSystems")) != NULL && (elem=elem->FirstChildElement("SRS")) != NULL && (elem=elem->FirstChildElement("Name")) != NULL && _tcsncmp(elem->GetText(), "Local Coordinates", 17) == 0));
-	Point3 center = Point3::ZERO;
-	if (!bLocalCoords && nPoses > 0) {
-		// the mean of the camera centers of the posed photos (one pose each)
-		for (const Platform& platform : scene.platforms)
-			for (const Platform::Pose& pose : platform.poses)
-				center += pose.C;
-		center /= (REAL)nPoses;
-		for (Platform& platform : scene.platforms)
-			for (Platform::Pose& pose : platform.poses)
-				pose.C -= center;
-	}
-	// try to read also the sparse point-cloud
+	// read also the sparse point-cloud, its positions in the coordinates of the block
+	Point3dArr positions;
 	const tinyxml2::XMLElement* tiepoints = document->FirstChildElement("TiePoints");
-	if (tiepoints == NULL)
-		return true;
 	bool bAllObservations(true);
+	if (tiepoints != NULL)
 	for (const tinyxml2::XMLElement* tiepoint=tiepoints->FirstChildElement(); tiepoint!=NULL; tiepoint=tiepoint->NextSiblingElement()) {
 		if ((elem=tiepoint->FirstChildElement("Position")) == NULL)
 			continue;
-		scene.pointcloud.points.emplace_back(
-			(float)elem->FirstChildElement("x")->DoubleText(),
-			(float)elem->FirstChildElement("y")->DoubleText(),
-			(float)elem->FirstChildElement("z")->DoubleText());
-		if (!bLocalCoords)
-			scene.pointcloud.points.back() -= Cast<float>(center);
+		positions.emplace_back(
+			elem->FirstChildElement("x")->DoubleText(),
+			elem->FirstChildElement("y")->DoubleText(),
+			elem->FirstChildElement("z")->DoubleText());
 		if ((elem=tiepoint->FirstChildElement("Color")) != NULL)
 			scene.pointcloud.colors.emplace_back(
 				(uint8_t)CLAMP(elem->FirstChildElement("Red")->DoubleText()*255, 0.0, 255.0),
@@ -693,6 +799,12 @@ bool ParseBlocksExchangeXML(tinyxml2::XMLDocument& doc, Scene& scene, size_t& nC
 	}
 	if (!bAllObservations)
 		scene.pointcloud.pointObservations.Release();
+	// transform the poses and the points from the coordinates of the block to a local frame
+	if (!TransformToLocalFrame(blocksExchange, document, scene, positions))
+		return false;
+	scene.pointcloud.points.reserve(positions.size());
+	for (const Point3d& X : positions)
+		scene.pointcloud.points.emplace_back(Cast<float>(X));
 	return true;
 }
 
@@ -900,6 +1012,12 @@ int main(int argc, LPCTSTR* argv)
 	for (const Image& imageData: scene.images)
 		if (imageData.avgDepth > 0)
 			acc.Update(imageData.avgDepth);
+
+	// write the images undistorted if requested
+	if (!OPT::strUndistortExt.empty() && !scene.UndistortImages(MAKE_PATH("undistorted"), OPT::strUndistortExt)) {
+		VERBOSE("error: failed to undistort the images");
+		return EXIT_FAILURE;
+	}
 
 	// write OpenMVS input data
 	scene.Save(MAKE_PATH_SAFE(OPT::strOutputFileName), (ARCHIVE_TYPE)OPT::nArchiveType);

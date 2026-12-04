@@ -37,386 +37,283 @@ using namespace SFM;
 
 DEFINE_LOG_NAME(lt, _T("ViewGhCa"));
 
-namespace SFM {
+namespace {
 
-// ----------------------------------------
-// Fetzer Focal Length Cost Functions
-// ----------------------------------------
-// Based on "Direct Focal Length Calibration from Two Views" by Fetzer et al.
-// These helper functions compute intermediate values for the Fetzer cost function.
-inline Eigen::Vector4d FetzerFocalLengthCostHelper(
-	const Eigen::Vector3d& ai, const Eigen::Vector3d& bi,
-	const Eigen::Vector3d& aj, const Eigen::Vector3d& bj,
-	const int u, const int v)
+// One pair's constraint on the focals of its two cameras: the distance of A = D2 G D1 to the essential manifold
+// relative to its norm, D = diag(f, f, 1) and G the pair's fundamental matrix with both principal points at the
+// origin. A has rank 2, so between the complements of its two null spaces it is a 2x2 matrix C with the same
+// singular values, and A is essential when C is a scaled rotation or reflection: two linear conditions on C,
+// the two components of the residual, whose squared norm is (s1 - s2)^2 / (2 (s1^2 + s2^2)).
+// The parameters are the logarithms of the focals.
+struct EssentialManifoldError {
+	Eigen::Matrix3d G;      // of rank 2 and unit norm (x2^T G x1 = 0)
+	Eigen::Vector3d n1, n2; // its right and left null vectors: those of A are (n.x, n.y, f n.z)
+	Eigen::Vector3d u1, u2; // a unit vector orthogonal to each null vector of A at every focal
+	double sign;            // of det C: C is compared with the rotations (1) or the reflections (-1), the same at every focal
+
+	// from the pair's fundamental matrix and any focals of its cameras
+	EssentialManifoldError(const Matrix3x3& F, double focal1, double focal2) {
+		const Eigen::JacobiSVD<Eigen::Matrix3d> svd(Eigen::Matrix3d(Matrix3x3d(F)), Eigen::ComputeFullU | Eigen::ComputeFullV);
+		const Eigen::Vector3d s(svd.singularValues());
+		ASSERT(s(1) > 0); // a fundamental matrix
+		G = svd.matrixU()*Eigen::Vector3d(s(0), s(1), 0).asDiagonal()*svd.matrixV().transpose()/Eigen::Vector2d(s(0), s(1)).norm();
+		n1 = svd.matrixV().col(2);
+		n2 = svd.matrixU().col(2);
+		// the null vector of A stays in the plane of (n.x, n.y, 0) and the optical axis; on the axis any vector across it does
+		const auto Across = [](const Eigen::Vector3d& n) {
+			const Eigen::Vector3d u(n.y(), -n.x(), 0);
+			return u.norm() > 1e-12 ? Eigen::Vector3d(u.normalized()) : Eigen::Vector3d(Eigen::Vector3d::UnitX());
+		};
+		u1 = Across(n1);
+		u2 = Across(n2);
+		sign = Reduced(focal1, focal2).determinant() < 0 ? -1 : 1;
+	}
+
+	// C at the focals f1, f2
+	template <typename T>
+	Eigen::Matrix<T,2,2> Reduced(const T& f1, const T& f2) const {
+		typedef Eigen::Matrix<T,3,1> Vec3;
+		Eigen::Matrix<T,3,3> A(G.cast<T>());
+		A.template topRows<2>() *= f2;
+		A.template leftCols<2>() *= f1;
+		const Vec3 a1(u1.cast<T>()), a2(u2.cast<T>());
+		const Vec3 b1(Vec3(T(n1.x()), T(n1.y()), f1*n1.z()).normalized().cross(a1));
+		const Vec3 b2(Vec3(T(n2.x()), T(n2.y()), f2*n2.z()).normalized().cross(a2));
+		Eigen::Matrix<T,2,2> C;
+		C << a2.dot(A*a1), a2.dot(A*b1),
+		     b2.dot(A*a1), b2.dot(A*b1);
+		return C;
+	}
+
+	template <typename T>
+	bool operator()(const T* const logFocal1, const T* const logFocal2, T* residual) const {
+		const Eigen::Matrix<T,2,2> C(Reduced(T(ceres::exp(logFocal1[0])), T(ceres::exp(logFocal2[0]))));
+		const T scale(M_SQRT2*C.norm());
+		residual[0] = (C(0,0) - sign*C(1,1))/scale;
+		residual[1] = (C(0,1) + sign*C(1,0))/scale;
+		return true;
+	}
+	// both images of one camera
+	template <typename T>
+	bool operator()(const T* const logFocal, T* residual) const {
+		return (*this)(logFocal, logFocal, residual);
+	}
+
+	// The squared focal of the first camera (second: of G transposed) the pair alone gives, in closed form (Bougnoux);
+	// not positive where the pair does not determine it
+	double ClosedFormFocalSq(bool second) const {
+		const Eigen::Matrix3d M(second ? Eigen::Matrix3d(G.transpose()) : G);
+		const Eigen::Vector3d e(second ? n1 : n2); // the epipole of the other image: M^T e = 0
+		const Eigen::Vector3d p(0, 0, 1);
+		const Eigen::Matrix3d I2(Eigen::Vector3d(1, 1, 0).asDiagonal());
+		const Eigen::Vector3d l(M.transpose()*I2*p.cross(e)); // (p^T [e]x I2 M)^T
+		const double den = l.dot(I2*M.transpose()*p);
+		return den == 0 ? 0.0 : -l.dot(p)*M(2,2)/den;
+	}
+};
+
+// The value at the share q of the sorted `values`
+double Quantile(std::vector<double>& values, double q) {
+	ASSERT(!values.empty());
+	const auto it = values.begin() + (size_t)(q*(values.size() - 1));
+	std::nth_element(values.begin(), it, values.end());
+	return *it;
+}
+
+} // namespace
+
+std::vector<double> SFM::EstimateFocals(const std::vector<FocalEdge>& edges, const std::vector<double>& focals, const std::vector<bool>& trusted,
+	const ViewGraphCalibratorConfig& config, unsigned numThreads)
 {
-	return Eigen::Vector4d{
-		ai(u) * aj(v) - ai(v) * aj(u),
-		ai(u) * bj(v) - ai(v) * bj(u),
-		bi(u) * aj(v) - bi(v) * aj(u),
-		bi(u) * bj(v) - bi(v) * bj(u)
+	ASSERT(focals.size() == trusted.size());
+	TD_TIMER_STARTD();
+	const size_t numCameras = focals.size();
+	// every edge's residual, and its votes: the focals the pair alone gives, as ratios of each camera's own
+	std::vector<EssentialManifoldError> errors;
+	errors.reserve(edges.size());
+	std::vector<std::vector<double>> votes(numCameras);
+	for (const FocalEdge& edge : edges) {
+		ASSERT(edge.camera1 < numCameras && edge.camera2 < numCameras && focals[edge.camera1] > 0 && focals[edge.camera2] > 0);
+		const EssentialManifoldError& error = errors.emplace_back(edge.F, focals[edge.camera1], focals[edge.camera2]);
+		for (const bool second : {false, true}) {
+			const unsigned c = second ? edge.camera2 : edge.camera1;
+			const double focalSq = error.ClosedFormFocalSq(second);
+			const double ratio = focalSq > 0 ? SQRT(focalSq)/focals[c] : 0;
+			if (ratio < config.minFocalRatio || ratio > config.maxFocalRatio)
+				continue;
+			votes[c].push_back(ratio);
+		}
+	}
+	// the median vote of every camera whose votes agree, else 0
+	std::vector<double> consensus(numCameras, 0);
+	for (size_t c = 0; c < numCameras; ++c) {
+		std::vector<double>& v = votes[c];
+		if (v.size() < config.minVotes)
+			continue;
+		const double q25 = Quantile(v, 0.25), q50 = Quantile(v, 0.5), q75 = Quantile(v, 0.75);
+		if (q75 < config.maxVoteSpread*q25)
+			consensus[c] = q50;
+		DEBUG("Focal votes of camera %u (%.2f px%s): %u, quartiles %.2f %.2f %.2f", (unsigned)c, focals[c], trusted[c] ? ", trusted" : "", (unsigned)v.size(), q25, q50, q75);
+	}
+	// the fit of the cameras to estimate, the others held: every camera's focal, its own where its pairs do not determine
+	// it; none where the fit fails
+	const auto Fit = [&](const std::vector<char>& estimate) -> std::vector<double> {
+		// each starts from the median of its votes where they agree, else from its own focal scaled by the median vote of the scene
+		std::vector<double> sceneVotes;
+		for (size_t c = 0; c < numCameras; ++c)
+			if (estimate[c])
+				sceneVotes.insert(sceneVotes.end(), votes[c].begin(), votes[c].end());
+		const double sceneRatio = sceneVotes.empty() ? 1.0 : Quantile(sceneVotes, 0.5);
+		std::vector<double> logFocals(numCameras);
+		for (size_t c = 0; c < numCameras; ++c)
+			logFocals[c] = LOGN(focals[c]*(!estimate[c] ? 1.0 : consensus[c] > 0 ? consensus[c] : sceneRatio));
+		ceres::Problem::Options problemOptions;
+		problemOptions.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+		ceres::Problem problem(problemOptions);
+		ceres::LossFunctionWrapper loss(new ceres::CauchyLoss(config.warmupLossScale), ceres::TAKE_OWNERSHIP);
+		FOREACH(e, edges) {
+			const FocalEdge& edge = edges[e];
+			if (!estimate[edge.camera1] && !estimate[edge.camera2])
+				continue;
+			if (edge.camera1 == edge.camera2)
+				problem.AddResidualBlock(new ceres::AutoDiffCostFunction<EssentialManifoldError, 2, 1>(new EssentialManifoldError(errors[e])), &loss, &logFocals[edge.camera1]);
+			else
+				problem.AddResidualBlock(new ceres::AutoDiffCostFunction<EssentialManifoldError, 2, 1, 1>(new EssentialManifoldError(errors[e])), &loss, &logFocals[edge.camera1], &logFocals[edge.camera2]);
+		}
+		if (problem.NumResidualBlocks() == 0)
+			return focals;
+		for (size_t c = 0; c < numCameras; ++c)
+			if (!estimate[c] && problem.HasParameterBlock(&logFocals[c]))
+				problem.SetParameterBlockConstant(&logFocals[c]);
+		ceres::Solver::Options options;
+		options.linear_solver_type = numCameras < 50 ? ceres::DENSE_NORMAL_CHOLESKY : ceres::SPARSE_NORMAL_CHOLESKY;
+		options.max_num_iterations = 500;
+		options.function_tolerance = options.gradient_tolerance = options.parameter_tolerance = 1e-10;
+		options.num_threads = (int)numThreads;
+		options.logging_type = ceres::SILENT;
+		for (const bool warmup : {true, false}) {
+			if (!warmup)
+				loss.Reset(new ceres::TukeyLoss(config.lossScale), ceres::TAKE_OWNERSHIP);
+			ceres::Solver::Summary summary;
+			ceres::Solve(options, &problem, &summary);
+			DEBUG_EXTRA("View-graph calibration (%s): %s", warmup ? "Cauchy" : "Tukey", summary.BriefReport().c_str());
+			if (!summary.IsSolutionUsable())
+				return {};
+		}
+		// each estimate's support, the camera's pairs within the loss scale, and its standard error: the scatter of their
+		// residuals over their sensitivity to its log focal
+		std::vector<double> sumSq(numCameras, 0), sumSensitivitySq(numCameras, 0);
+		std::vector<unsigned> numPairs(numCameras, 0), numInliers(numCameras, 0);
+		FOREACH(e, edges) {
+			typedef ceres::Jet<double,2> Jet;
+			const unsigned c1 = edges[e].camera1, c2 = edges[e].camera2;
+			const Jet l1(logFocals[c1], 0), l2(logFocals[c2], 1);
+			Jet r[2];
+			errors[e](&l1, &l2, r);
+			const double sq = SQUARE(r[0].a) + SQUARE(r[1].a);
+			++numPairs[c1];
+			if (c2 != c1)
+				++numPairs[c2];
+			if (sq >= SQUARE(config.lossScale))
+				continue;
+			const Eigen::Vector2d d1(r[0].v[0], r[1].v[0]), d2(r[0].v[1], r[1].v[1]);
+			const auto Add = [&](unsigned c, double sensitivitySq) { sumSq[c] += sq; sumSensitivitySq[c] += sensitivitySq; ++numInliers[c]; };
+			if (c1 == c2)
+				Add(c1, (d1 + d2).squaredNorm());
+			else {
+				Add(c1, d1.squaredNorm());
+				Add(c2, d2.squaredNorm());
+			}
+		}
+		std::vector<double> fitted(focals);
+		for (size_t c = 0; c < numCameras; ++c) {
+			if (!estimate[c] || !problem.HasParameterBlock(&logFocals[c]))
+				continue;
+			const double stdError = sumSensitivitySq[c] > 0 ? SQRT(sumSq[c]/MAXF(1.0, 2.0*numInliers[c] - 1)/sumSensitivitySq[c]) : std::numeric_limits<double>::infinity();
+			DEBUG("Fitted focal of camera %u: %.2f px, standard error %.2f%% from %u of %u pairs", (unsigned)c, EXP(logFocals[c]), 100*stdError, numInliers[c], numPairs[c]);
+			if (stdError <= (trusted[c] ? config.maxTrustedFocalStdError : config.maxFocalStdError) && numInliers[c] >= config.minSupport*numPairs[c])
+				fitted[c] = EXP(logFocals[c]);
+		}
+		return fitted;
 	};
-}
-
-inline std::array<Eigen::Vector4d, 2> FetzerFocalLengthCostHelper(const Eigen::Matrix3d& i1_G_i0) {
-	Eigen::JacobiSVD<Eigen::Matrix3d> svd(i1_G_i0, Eigen::ComputeFullU | Eigen::ComputeFullV);
-	Eigen::Vector3d s = svd.singularValues();
-	Eigen::Vector3d v_0 = svd.matrixV().col(0);
-	Eigen::Vector3d v_1 = svd.matrixV().col(1);
-	Eigen::Vector3d u_0 = svd.matrixU().col(0);
-	Eigen::Vector3d u_1 = svd.matrixU().col(1);
-	// Compute ai, aj, bi, bj components as in equation 11 of the paper
-	// ai components: based on V matrix (right singular vectors) and singular values
-	// ai = (σ₁²(v₁₁² + v₁₂²), σ₁σ₂(v₁₁v₂₁ + v₁₂v₂₂), σ₂²(v₂₁² + v₂₂²))
-	Eigen::Vector3d ai(s(0) * s(0) * (SQUARE(v_0(0)) + SQUARE(v_0(1))),
-	                   s(0) * s(1) * (v_0(0) * v_1(0) + v_0(1) * v_1(1)),
-	                   s(1) * s(1) * (SQUARE(v_1(0)) + SQUARE(v_1(1))));
-	// aj components: based on U matrix (left singular vectors)
-	// aj = (u₂₁² + u₂₂², -(u₁₁u₂₁ + u₁₂u₂₂), u₁₁² + u₁₂²)
-	// Note: the ORDER is reversed - starts with second column u₂, ends with first column u₁
-	Eigen::Vector3d aj(SQUARE(u_1(0)) + SQUARE(u_1(1)),
-	                   -(u_0(0) * u_1(0) + u_0(1) * u_1(1)),
-	                   SQUARE(u_0(0)) + SQUARE(u_0(1)));
-	// bi components: based on principal point projection onto V and singular values
-	// bi = (σ₁²(cₚᵢᵀv₁)², σ₁σ₂(cₚᵢᵀv₁)(cₚᵢᵀv₂), σ₂²(cₚᵢᵀv₂)²)
-	// When cₚᵢ normalized to [0,0,1]ᵀ, cₚᵢᵀvₖ = vₖ₃ (third component)
-	Eigen::Vector3d bi(s(0) * s(0) * SQUARE(v_0(2)),
-	                   s(0) * s(1) * v_0(2) * v_1(2),
-	                   s(1) * s(1) * SQUARE(v_1(2)));
-	// bj components: based on principal point projection onto U
-	// bj = ((cₚⱼᵀu₂)², -(cₚⱼᵀu₁)(cₚⱼᵀu₂), (cₚⱼᵀu₁)²)
-	// When cₚⱼ normalized to [0,0,1]ᵀ, cₚⱼᵀuₖ = uₖ₃ (third component)
-	// Note: the ORDER is reversed - starts with u₂, ends with u₁
-	Eigen::Vector3d bj(SQUARE(u_1(2)),
-	                   -(u_0(2) * u_1(2)),
-	                   SQUARE(u_0(2)));
-	// Compute d_01 and d_12 vectors as in equations 12 of the paper
-	Eigen::Vector4d d_01 = FetzerFocalLengthCostHelper(ai, bi, aj, bj, 1, 0);
-	Eigen::Vector4d d_12 = FetzerFocalLengthCostHelper(ai, bi, aj, bj, 2, 1);
-	return std::array<Eigen::Vector4d, 2>{d_01, d_12};
-}
-
-// Fetzer focal length cost function for two different cameras:
-// estimates focal lengths fi and fj from the fundamental matrix F and principal points of both cameras.
-class FetzerFocalLengthCostFunctor {
-public:
-	FetzerFocalLengthCostFunctor(const Matrix3x3d& i1_F_i0,
-		const Point2d& principalPoint0, const Point2d& principalPoint1)
-	{
-		Matrix3x3d K0 = Matrix3x3d::IDENTITY;
-		K0(0, 2) = principalPoint0.x;
-		K0(1, 2) = principalPoint0.y;
-
-		Matrix3x3d K1 = Matrix3x3d::IDENTITY;
-		K1(0, 2) = principalPoint1.x;
-		K1(1, 2) = principalPoint1.y;
-
-		const Matrix3x3d i1_G_i0 = ImagePair::DecomposeFundamentalMatrix(i1_F_i0, K0, K1);
-
-		const std::array<Eigen::Vector4d, 2> ds = FetzerFocalLengthCostHelper(i1_G_i0);
-		d_01 = ds[0];
-		d_12 = ds[1];
-	}
-
-	static ceres::CostFunction* Create(const Matrix3x3d& i1_F_i0,
-		const Point2d& principalPoint0, const Point2d& principalPoint1)
-	{
-		return (new ceres::AutoDiffCostFunction<FetzerFocalLengthCostFunctor, 2, 1, 1>(
-			new FetzerFocalLengthCostFunctor(i1_F_i0, principalPoint0, principalPoint1)));
-	}
-
-	template <typename T>
-	bool operator()(const T* const fi_, const T* const fj_, T* residuals) const
-	{
-		const Eigen::Vector<T, 4> d_01_ = d_01.cast<T>();
-		const Eigen::Vector<T, 4> d_12_ = d_12.cast<T>();
-		const T fi2 = SQUARE(fi_[0]);
-		const T fj2 = SQUARE(fj_[0]);
-		// Compute residual based on eq. 13 in the paper
-		T di(fj2 * d_01_(0) + d_01_(1));
-		if (di == 0.0) di = T(1e-6);
-		const T K0_01 = (fj2 * d_01_(2) + d_01_(3)) / di;
-		residuals[0] = (fi2 + K0_01) / fi2;
-		// Compute residual based on eq. 14 in the paper
-		T dj(fi2 * d_12_(0) + d_12_(2));
-		if (dj == 0.0) dj = T(1e-6);
-		const T K1_12 = (fi2 * d_12_(1) + d_12_(3)) / dj;
-		residuals[1] = (fj2 + K1_12) / fj2;
-		return true;
-	}
-
-private:
-	Eigen::Vector4d d_01;
-	Eigen::Vector4d d_12;
-};
-
-
-// Fetzer focal length cost function for the same camera:
-// estimates focal length f from the fundamental matrix F when both
-// images share the same camera (same principal point).
-class FetzerFocalLengthSameCameraCostFunctor {
-public:
-	FetzerFocalLengthSameCameraCostFunctor(const Matrix3x3d& i1_F_i0, const Point2d& principalPoint)
-	{
-		Matrix3x3d K = Matrix3x3d::IDENTITY;
-		K(0, 2) = principalPoint.x;
-		K(1, 2) = principalPoint.y;
-
-		const Matrix3x3d i1_G_i0 = ImagePair::DecomposeFundamentalMatrix(i1_F_i0, K, K);
-
-		const std::array<Eigen::Vector4d, 2> ds = FetzerFocalLengthCostHelper(i1_G_i0);
-		d_01 = ds[0];
-		d_12 = ds[1];
-	}
-
-	static ceres::CostFunction* Create(const Matrix3x3d& i1_F_i0, const Point2d& principalPoint)
-	{
-		return (new ceres::AutoDiffCostFunction<FetzerFocalLengthSameCameraCostFunctor, 2, 1>(
-			new FetzerFocalLengthSameCameraCostFunctor(i1_F_i0, principalPoint)));
-	}
-
-	template <typename T>
-	bool operator()(const T* const f_, T* residuals) const
-	{
-		const Eigen::Vector<T, 4> d_01_ = d_01.cast<T>();
-		const Eigen::Vector<T, 4> d_12_ = d_12.cast<T>();
-		const T f2 = SQUARE(f_[0]);
-		// Compute residual based on eq. 13 in the paper
-		T di(f2 * d_01_(0) + d_01_(1));
-		if (di == 0.0) di = T(1e-6);
-		const T K0_01 = (f2 * d_01_(2) + d_01_(3)) / di;
-		residuals[0] = (f2 + K0_01) / f2;
-		// Compute residual based on eq. 14 in the paper
-		T dj(f2 * d_12_(0) + d_12_(2));
-		if (dj == 0.0) dj = T(1e-6);
-		const T K1_12 = (f2 * d_12_(1) + d_12_(3)) / dj;
-		residuals[1] = (f2 + K1_12) / f2;
-		return true;
-	}
-
-private:
-	Eigen::Vector4d d_01;
-	Eigen::Vector4d d_12;
-};
-/*----------------------------------------------------------------*/
-
-
-// ViewGraphCalibrator
-ViewGraphCalibrator::ViewGraphCalibrator(const ViewGraphCalibratorConfig& config)
-	: config_(config) {}
-ViewGraphCalibrator::~ViewGraphCalibrator() = default;
-
-bool ViewGraphCalibrator::Solve(Scene& scene) {
-	// Reset the problem
-	Reset(scene);
-
-	// Set solver options based on problem size
-	ceres::Solver::Options solverOptions;
-	if (focals_.size() < 50)
-		solverOptions.linear_solver_type = ceres::DENSE_NORMAL_CHOLESKY;
-	else
-		solverOptions.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
-	solverOptions.max_num_iterations = config_.maxIterations;
-	solverOptions.num_threads = config_.numThreads > 0 ? config_.numThreads : std::thread::hardware_concurrency();
-	#if TD_VERBOSE != TD_VERBOSE_OFF
-	solverOptions.minimizer_progress_to_stdout = VERBOSITY_LEVEL > 2;
-	#endif
-
-	// Add image pairs to the problem
-	AddImagePairsToProblem(scene);
-	if (problem_->NumResiduals() <= 0) {
-		DEBUG("warning: no valid image pairs with fundamental matrices");
-		return true;
-	}
-
-	// Parameterize cameras (mark trusted ones as constant)
-	const size_t numCamerasToOptimize = ParameterizeCameras(scene);
-	if (numCamerasToOptimize == 0) {
-		DEBUG("warning: no cameras to optimize (all trusted)");
-		return true;
-	}
-
-	// Solve the problem
-	ceres::Solver::Summary summary;
-	ceres::Solve(solverOptions, problem_.get(), &summary);
-	#if TD_VERBOSE != TD_VERBOSE_OFF
-	if (VERBOSITY_LEVEL > 1) {
-		VERBOSE("Summary: %s", summary.FullReport().c_str());
-	} else {
-		DEBUG("Summary: %s", summary.BriefReport().c_str());
-	}
-	#endif
-	if (!summary.IsSolutionUsable()) {
-		VERBOSE("error: optimization failed");
-		return false;
-	}
-
-	// Copy results back to cameras
-	CopyBackResults(scene);
-
-	// Filter invalid pairs
-	if (config_.maxTwoViewError > 0)
-		FilterImagePairs(scene);
-	return true;
-}
-
-void ViewGraphCalibrator::Reset(const Scene& scene) {
-	// Initialize focal length parameters from cameras
-	focals_.clear();
-	for (const CameraPtr pCamera : scene.cameras) {
-		if (pCamera->GetType() != CameraType::PINHOLE)
+	// a trusted camera with enough votes is estimated with the others, then held again where the estimate confirms its focal
+	// (or is none: its pairs do not determine one)
+	std::vector<char> estimate(numCameras);
+	for (size_t c = 0; c < numCameras; ++c)
+		estimate[c] = !trusted[c] || votes[c].size() >= config.minTrustedVotes;
+	std::vector<double> fitted(Fit(estimate));
+	bool confirmed = false;
+	for (size_t c = 0; c < numCameras && !fitted.empty(); ++c) {
+		if (!trusted[c] || !estimate[c])
 			continue;
-		const PinholeCamera* pPinholeCamera = static_cast<const PinholeCamera*>(pCamera);
-		// Use average of fx and fy as initial focal length
-		focals_[pCamera] = (pPinholeCamera->fx + pPinholeCamera->fy) * 0.5;
+		const double ratio = fitted[c]/focals[c];
+		estimate[c] = ratio > config.maxTrustedFocalRatio || ratio*config.maxTrustedFocalRatio < 1;
+		DEBUG("Trusted focal of camera %u %s by the view graph: %.2f px against %.2f px", (unsigned)c, estimate[c] ? "contradicted" : "kept", focals[c], fitted[c]);
+		confirmed = confirmed || !estimate[c];
 	}
-
-	// Set up Ceres problem
-	ceres::Problem::Options problemOptions;
-	problemOptions.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-	problem_ = std::make_unique<ceres::Problem>(problemOptions);
-	lossFunction_ = std::make_shared<ceres::ArctanLoss>(config_.lossThreshold);
-	updatedCameras_.clear();
+	if (confirmed)
+		fitted = Fit(estimate);
+	if (fitted.empty()) {
+		VERBOSE("warning: view-graph calibration failed, no focal estimated");
+		return focals;
+	}
+	unsigned numEstimated = 0;
+	for (size_t c = 0; c < numCameras; ++c) {
+		if (fitted[c] == focals[c])
+			continue;
+		const double ratio = fitted[c]/focals[c];
+		if (ratio < config.minFocalRatio || ratio > config.maxFocalRatio) {
+			VERBOSE("warning: focal of camera %u not estimated: %.2f px is %.2f times its start %.2f px", (unsigned)c, fitted[c], ratio, focals[c]);
+			fitted[c] = focals[c];
+			continue;
+		}
+		VERBOSE("Focal of camera %u estimated from the view graph: %.2f -> %.2f px (%u votes%s)", (unsigned)c, focals[c], fitted[c],
+			(unsigned)votes[c].size(), consensus[c] > 0 ? ", in agreement" : "");
+		++numEstimated;
+	}
+	DEBUG("View-graph calibration: %u cameras estimated from %u pairs (%s)", numEstimated, (unsigned)edges.size(), TD_TIMER_GET_FMT().c_str());
+	return fitted;
 }
 
-void ViewGraphCalibrator::AddImagePairsToProblem(const Scene& scene) {
+std::unordered_set<CameraPtr> SFM::CalibrateFocalsFromViewGraph(Scene& scene, const ViewGraphCalibratorConfig& config)
+{
+	// every pinhole camera's focal, and every weighty pair's fundamental matrix moved about the principal points
+	std::unordered_map<const Camera*, unsigned> cameraIndex;
+	std::vector<double> focals(scene.cameras.size(), 1.0);
+	std::vector<bool> trusted(scene.cameras.size(), true);
+	FOREACH(c, scene.cameras) {
+		cameraIndex.emplace(scene.cameras[c], (unsigned)c);
+		if (scene.cameras[c]->GetType() != CameraType::PINHOLE)
+			continue;
+		const PinholeCamera& camera = *static_cast<const PinholeCamera*>(scene.cameras[c]);
+		focals[c] = 0.5*(camera.fx + camera.fy);
+		trusted[c] = camera.TrustIntrinsics();
+	}
+	std::vector<FocalEdge> edges;
 	for (const ImagePair& pair : scene.pairs) {
-		// Skip pairs without fundamental matrix
-		if (!pair.F.has_value())
-			continue;
-		// Skip pairs with insufficient matches
-		if (pair.GetNumFilteredInliers() < 15)
-			continue;
-		// Skip pairs with small weight
-		if (pair.GetCompositeWeight() < config_.minPairWeight)
-			continue;
-
-		ASSERT(pair.ID1 < scene.images.size());
-		ASSERT(pair.ID2 < scene.images.size());
 		const Image& img1 = scene.images[pair.ID1];
 		const Image& img2 = scene.images[pair.ID2];
-
-		// Both cameras must be pinhole
-		if (img1.GetCameraType() != CameraType::PINHOLE || img2.GetCameraType() != CameraType::PINHOLE)
+		if (!pair.F.has_value() || img1.GetCameraType() != CameraType::PINHOLE || img2.GetCameraType() != CameraType::PINHOLE ||
+			(img1.TrustIntrinsics() && img2.TrustIntrinsics()) ||
+			pair.GetNumWeightedInliers() < config.minInliers || !pair.ExceedsWeightBar(config.minPairWeight))
 			continue;
-		ASSERT(focals_.count(img1.pCamera) > 0);
-		ASSERT(focals_.count(img2.pCamera) > 0);
-
-		// Get principal points
-		const PinholeCamera* pPinholeCamera1 = static_cast<const PinholeCamera*>(img1.pCamera);
-		Point2d pp1(pPinholeCamera1->cx, pPinholeCamera1->cy);
-
-		// Add residual block
-		if (img1.pCamera == img2.pCamera) {
-			// Same camera: use single-camera cost function
-			problem_->AddResidualBlock(
-				FetzerFocalLengthSameCameraCostFunctor::Create(pair.F.value(), pp1),
-				lossFunction_.get(),
-				&(focals_[img1.pCamera]));
-		} else {
-			// Different cameras: use two-camera cost function
-			const PinholeCamera* pPinholeCamera2 = static_cast<const PinholeCamera*>(img2.pCamera);
-			Point2d pp2(pPinholeCamera2->cx, pPinholeCamera2->cy);
-			problem_->AddResidualBlock(
-				FetzerFocalLengthCostFunctor::Create(pair.F.value(), pp1, pp2),
-				lossFunction_.get(),
-				&(focals_[img1.pCamera]),
-				&(focals_[img2.pCamera]));
-		}
+		KMatrix T1(KMatrix::IDENTITY), T2(KMatrix::IDENTITY);
+		T1(0,2) = static_cast<const PinholeCamera*>(img1.pCamera)->cx; T1(1,2) = static_cast<const PinholeCamera*>(img1.pCamera)->cy;
+		T2(0,2) = static_cast<const PinholeCamera*>(img2.pCamera)->cx; T2(1,2) = static_cast<const PinholeCamera*>(img2.pCamera)->cy;
+		edges.push_back(FocalEdge{cameraIndex.at(img1.pCamera), cameraIndex.at(img2.pCamera), ImagePair::DecomposeFundamentalMatrix(pair.F.value(), T1, T2)});
 	}
-}
-
-unsigned ViewGraphCalibrator::ParameterizeCameras(const Scene& scene) {
-	unsigned numCamerasToOptimize = 0;
-	for (const CameraPtr pCamera : scene.cameras) {
-		if (!problem_->HasParameterBlock(&(focals_[pCamera])))
+	const std::vector<double> estimates(EstimateFocals(edges, focals, trusted, config, scene.nMaxThreads));
+	std::unordered_set<CameraPtr> estimated;
+	FOREACH(c, scene.cameras) {
+		if (estimates[c] == focals[c])
 			continue;
-		// Set lower bound to avoid negative focal lengths
-		problem_->SetParameterLowerBound(&(focals_[pCamera]), 0, 1e-3);
-		// If camera has trusted intrinsics, keep it constant
-		if (pCamera->TrustIntrinsics() && config_.trustIntrinsics)
-			problem_->SetParameterBlockConstant(&(focals_[pCamera]));
-		else
-			++numCamerasToOptimize;
+		PinholeCamera& camera = *static_cast<PinholeCamera*>(scene.cameras[c]);
+		camera.fx = camera.fy = (REAL)estimates[c];
+		camera.trustIntrinsics = true;
+		estimated.insert(scene.cameras[c]);
 	}
-	return numCamerasToOptimize;
-}
-
-unsigned ViewGraphCalibrator::CopyBackResults(Scene& scene) {
-	unsigned numRejected = 0;
-	updatedCameras_.reserve(focals_.size());
-	FOREACH(i, scene.cameras) {
-		CameraPtr pCamera = scene.cameras[i];
-		if (pCamera->GetType() != CameraType::PINHOLE)
-			continue;
-		if (!problem_->HasParameterBlock(&(focals_[pCamera])))
-			continue;
-
-		PinholeCamera* pPinholeCamera = static_cast<PinholeCamera*>(pCamera);
-		const double originalFocal = (pPinholeCamera->fx + pPinholeCamera->fy) * 0.5;
-		const double estimatedFocal = focals_[pCamera];
-
-		// Check if estimated focal is reasonable
-		const double ratio = estimatedFocal / originalFocal;
-		if (ratio < config_.minFocalRatio || ratio > config_.maxFocalRatio) {
-			VERBOSE("warning: rejecting degenerate focal estimate %.2f (original: %.2f, ratio: %.2f)",
-				estimatedFocal, originalFocal, ratio);
-			++numRejected;
-			continue;
-		}
-
-		// Update camera focal length
-		pPinholeCamera->fx = pPinholeCamera->fy = static_cast<REAL>(estimatedFocal);
-		pPinholeCamera->trustIntrinsics = true;
-		updatedCameras_.insert(pCamera);
-		DEBUG_EXTRA("View-Graph calibrator updated camera %u focal length: %.2f -> %.2f",
-			i, originalFocal, estimatedFocal);
-	}
-
-	if (numRejected > 0) {
-		DEBUG("View-Graph calibrator rejected %u degenerate focal estimates", numRejected);
-	}
-	return numRejected;
-}
-
-unsigned ViewGraphCalibrator::FilterImagePairs(Scene& scene) const {
-	// Evaluate residuals for all image pairs
-	ceres::Problem::EvaluateOptions evalOptions;
-	evalOptions.num_threads = config_.numThreads > 0 ? config_.numThreads : std::thread::hardware_concurrency();
-	evalOptions.apply_loss_function = false;
-
-	std::vector<double> residuals;
-	problem_->Evaluate(evalOptions, nullptr, &residuals, nullptr, nullptr);
-
-	// Mark pairs with high residuals as invalid
-	size_t residualIdx = 0;
-	unsigned numInvalidPairs = 0;
-	const double maxErrorSq = SQUARE(config_.maxTwoViewError);
-	for (ImagePair& pair : scene.pairs) {
-		// Skip pairs that weren't added to the problem
-		if (!pair.F.has_value() || pair.GetNumFilteredInliers() < 15 || pair.GetCompositeWeight() < config_.minPairWeight)
-			continue;
-		const Image& img1 = scene.images[pair.ID1];
-		const Image& img2 = scene.images[pair.ID2];
-		if (img1.GetCameraType() != CameraType::PINHOLE || img2.GetCameraType() != CameraType::PINHOLE)
-			continue;
-		// Check residual (2 residuals per pair)
-		ASSERT(residualIdx + 1 < residuals.size());
-		const Point2d error(residuals[residualIdx], residuals[residualIdx + 1]);
-		if (normSq(error) > maxErrorSq) {
-			// Mark pair as having invalid calibration (optional: could add flag to ImagePair)
-			pair.InvalidateWeight();
-			++numInvalidPairs;
-			DEBUG_ULTIMATE("Filtered pair (% 4u, % 4u): %.3g residual, %.2f weight",
-				pair.ID1, pair.ID2, norm(error), pair.GetCompositeWeight());
-		}
-		residualIdx += 2;
-	}
-
-	DEBUG("View-Graph calibrator marked %u pairs as invalid (high residual)", numInvalidPairs);
-	return numInvalidPairs;
+	return estimated;
 }
 /*----------------------------------------------------------------*/
-
-} // namespace SFM
 
 #pragma pop_macro("VERBOSE")

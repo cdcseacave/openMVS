@@ -736,6 +736,62 @@ Scene::SCENE_TYPE Scene::Load(const String& fileName, bool bImport)
 	#endif
 } // Load
 
+bool Scene::UndistortImages(const String& folder, const String& extension)
+{
+	ASSERT(!folder.empty() && !extension.empty() && extension[0] == '.');
+	TD_TIMER_STARTD();
+	String outputDir(folder);
+	Util::ensureValidFolderPath(outputDir); // created by the first image written
+	int failures(0), undistorted(0);
+	#ifdef _USE_OPENMP
+	#pragma omp parallel for schedule(dynamic) reduction(+:failures,undistorted)
+	#endif
+	for (int ID = 0; ID < (int)images.size(); ++ID) {
+		Image& imageData = images[ID];
+		const Platform::Camera& platformCamera = imageData.GetPlatformCamera(platforms);
+		if (platformCamera.model != CameraModelType::BROWN)
+			continue;
+		// the maps of the image loader, so the files hold the pixels every consumer saw so far
+		const CameraLens& lens = platformCamera.lens;
+		const std::shared_ptr<const CameraUndistortMaps> maps(GetCameraUndistortMaps(lens.K, lens.distortion, lens.size));
+		const String fileName(outputDir + String::FormatString("%05u_", (unsigned)ID) + Util::getFileName(imageData.name) + extension);
+		if (!maps->RemapFile(imageData.name, fileName, cv::INTER_CUBIC)) {
+			// an unposed image that can not be undistorted is only left out
+			if (imageData.IsValid())
+				++failures;
+			continue;
+		}
+		const String maskFileName(imageData.GetMaskFileName());
+		if (File::access(maskFileName)) {
+			const String undistortedMaskFileName(Util::getFileFullName(fileName) + ".mask.png");
+			if (!maps->RemapFile(maskFileName, undistortedMaskFileName, cv::INTER_NEAREST, false, true)) {
+				++failures;
+				continue;
+			}
+			if (!imageData.maskName.empty())
+				imageData.maskName = undistortedMaskFileName;
+		}
+		imageData.name = fileName;
+		++undistorted;
+	}
+	if (failures > 0)
+		return false;
+	// the cameras describe the undistorted files: their K already is the undistorted one
+	for (Platform& platform : platforms) {
+		for (Platform::Camera& camera : platform.cameras) {
+			if (camera.model != CameraModelType::BROWN)
+				continue;
+			camera.model = CameraModelType::PINHOLE;
+			camera.lens = CameraLens();
+		}
+	}
+	for (Image& imageData : images)
+		if (imageData.IsValid())
+			imageData.UpdateCamera(platforms);
+	DEBUG("Undistorted %d images into '%s' (%s)", undistorted, outputDir.c_str(), TD_TIMER_GET_FMT().c_str());
+	return true;
+} // UndistortImages
+
 bool Scene::Save(const String& fileName, ARCHIVE_TYPE type) const
 {
 	TD_TIMER_STARTD();
@@ -859,7 +915,7 @@ bool Scene::ExportCamerasMLP(const String& fileName, const String& fileNameScene
 			}
 			if (pixels.size() != imageData.GetSize())
 				cv::resize(pixels, pixels, imageData.GetSize(), 0, 0, cv::INTER_AREA);
-			rasterName = rastersFolder + String::FormatString("%u_", i) + Util::getFileNameExt(imageData.name);
+			rasterName = rastersFolder + String::FormatString("%05u_", i) + Util::getFileNameExt(imageData.name);
 			Util::ensureFolder(rasterName);
 			if (!pixels.Save(rasterName)) {
 				++nSkipped;

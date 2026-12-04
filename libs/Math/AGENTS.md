@@ -70,7 +70,10 @@ struct Transform {
   = 0.6 unless an exporter writes undistorted files with its own alpha), `UndistortMaps` (OpenCV remap
   tables + new K, image and depth-aware depth-map remap), `GetCameraUndistortMaps` (process-wide,
   thread-safe cache of the maps plus their validity mask per lens and size, used by the MVS image
-  loader) and `SphereCubeMap` (equirect -> N tangent pinhole faces).
+  loader) and `SphereCubeMap` (equirect -> N tangent pinhole faces). `UndistortMaps::RemapFile` reads,
+  undistorts and writes one image file (portrait files turned to the working orientation first): every
+  writer of undistorted images goes through it (SFM MVS export, `MVS::Scene::UndistortImages` used by the
+  importers' `--undistort-extension`); hence Math links IO.
 
 ## Geodetic Transforms (`GeodeticTransforms.h/cpp`)
 WGS84 coordinate conversions for GPS integration.
@@ -78,6 +81,12 @@ WGS84 coordinate conversions for GPS integration.
 - `WGS84ToECEF()` / `ECEFToWGS84()` - Geodetic <-> geocentric
 - `ECEFToENU()` / `ENUToECEF()` - Geocentric <-> local East-North-Up
 - `WGS84ToENU()` / `ENUToWGS84()` - Direct geodetic <-> ENU
+- `ECEFToENURotation()` - rotation ECEF -> ENU tangent at a geodetic position
+- `LocalENU` - the local frame of every geo-referenced scene: ENU axes at an ECEF origin (`FromMedian` of the
+  positions, as the SfM GPS alignment and the BlocksExchange importer use); `Transform()` is the scene
+  transform (absolute ECEF -> local ENU, `Scene::transform` in SFM and MVS), `FromTransform` recovers the
+  frame from it and `IsECEFTransform` tells such a transform apart; `LocalToENUAt` / `LocalToECEF` re-express
+  camera rotations given w.r.t. the ENU frame at the camera or w.r.t. ECEF
 
 ## Least Absolute Deviation Solver (`LeastAbsoluteDeviationSolver.h/cpp`)
 ADMM-based L1 norm minimization: `min ||Ax - b||_1`.

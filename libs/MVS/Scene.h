@@ -105,6 +105,10 @@ public:
 	};
 	SCENE_TYPE Load(const String& fileName, bool bImport=false);
 	bool Save(const String& fileName, ARCHIVE_TYPE type=ARCHIVE_DEFAULT) const;
+	// write the image files of the Brown cameras undistorted, as every consumer sees them, into the
+	// given folder (with the given extension) and make those cameras pinhole cameras of the new files;
+	// a mask file beside an image follows it; false if a posed image can not be undistorted
+	bool UndistortImages(const String& folder, const String& extension);
 
 	bool EstimatePointCloudNormals(bool bRefine=true);
 	bool EstimateSparseSurface(unsigned kNeighbors=16, float sizeScale=0.9f, float normalAngleMax=D2R(0.f));

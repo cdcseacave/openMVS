@@ -371,7 +371,7 @@ bool SFM::ImportMVS(const String& fileName, Scene& scene, bool loadColors)
 			}
 			track.observations.emplace_back(imageID, featureID);
 		}
-		track.numInliers = (uint8_t)std::min<size_t>(track.observations.size(), (size_t)std::numeric_limits<uint8_t>::max());
+		track.numInliers = (uint8_t)MINF<size_t>(track.observations.size(), (size_t)std::numeric_limits<uint8_t>::max());
 		if (!track.IsValid())
 			continue;
 		scene.tracks.emplace_back(std::move(track));
@@ -408,6 +408,7 @@ bool SFM::ImportMVS(const String& fileName, Scene& scene, bool loadColors)
 		fileName.c_str(), TD_TIMER_GET_FMT().c_str());
 	return true;
 } // ImportMVS
+/*----------------------------------------------------------------*/
 
 
 // ------------------------------------------------------------------
@@ -474,7 +475,7 @@ bool ExportSphericalFaces(const Image& img, const TangentFacesGeometry& geometry
 	const String stem(Util::getFileName(img.fileName));
 	imageIndices.reserve(faces.size());
 	for (int k = 0; k < geometry.numFaces; ++k) {
-		const String path(outputDir + String::FormatString("cube%u_", nextID) + stem + String::FormatString("_face%d", k) + extension);
+		const String path(outputDir + String::FormatString("cube%05u_", nextID) + stem + String::FormatString("_face%d", k) + extension);
 		if (!faces[k].Save(path)) {
 			VERBOSE("error: cannot write cube-map face '%s'", path.c_str());
 			return false;
@@ -799,6 +800,9 @@ bool SFM::ExportMVS(const String& fileName, const Scene& scene, ExportMVSConfig 
 			iface.verticesColor.push_back(col);
 		}
 	}
+
+	// the transform from the absolute coordinates (ECEF of a scene aligned to GPS)
+	iface.transform = scene.transform;
 
 	// ----- Serialize -----
 	if (!MVS::ARCHIVE::SerializeSave(iface, fileName.c_str())) {

@@ -3080,7 +3080,8 @@ static bool SaveImage(const cv::Mat& img, const String& fileName)
 			return false;
 		}
 	}
-	catch (std::runtime_error& ex) {
+	catch (const std::exception& ex) {
+		// cv::Exception included (an extension without a writer, for one)
 		VERBOSE("error: saving image '%s' (exception: %s)", fileName.c_str(), ex.what());
 		return false;
 	}
