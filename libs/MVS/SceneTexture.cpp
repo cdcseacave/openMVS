@@ -2303,29 +2303,75 @@ bool MeshTexture::GenerateTexture(bool bGlobalSeamLeveling, bool bLocalSeamLevel
 		}
 	}
 
-	// merge texture patches with overlapping rectangles
-	for (unsigned i=0; i<texturePatches.size()-1; ++i) {
-		TexturePatch& texturePatchBig = texturePatches[i];
-		for (unsigned j=1; j<texturePatches.size(); ++j) {
-			if (i == j)
-				continue;
-			TexturePatch& texturePatchSmall = texturePatches[j];
-			if (texturePatchBig.label != texturePatchSmall.label)
-				continue;
-			if (!IsContainedIn(texturePatchSmall.rect, texturePatchBig.rect))
-				continue;
-			// translate texture coordinates
-			const TexCoord offset(texturePatchSmall.rect.tl()-texturePatchBig.rect.tl());
-			for (const FIndex idxFace: texturePatchSmall.faces) {
-				TexCoord* texcoords = faceTexcoords.data()+idxFace*3;
-				for (int v=0; v<3; ++v)
-					texcoords[v] += offset;
+	// merge texture patches with overlapping rectangles:
+	// with the patches sorted by view and then by left edge, a patch can contain only
+	// the patches of its view that start between its left and right edges
+	{
+		const unsigned numPatches(texturePatches.size()-1);
+		IndexArr order(numPatches);
+		std::iota(order.Begin(), order.End(), 0);
+		std::sort(order.Begin(), order.End(), [&](IndexArr::Type i0, IndexArr::Type i1) -> bool {
+			const TexturePatch& texturePatch0 = texturePatches[i0];
+			const TexturePatch& texturePatch1 = texturePatches[i1];
+			if (texturePatch0.label != texturePatch1.label)
+				return texturePatch0.label < texturePatch1.label;
+			if (texturePatch0.rect.x != texturePatch1.rect.x)
+				return texturePatch0.rect.x < texturePatch1.rect.x;
+			return i0 < i1;
+		});
+		BoolArr joined(numPatches);
+		joined.Memset(0);
+		for (unsigned kBegin=0; kBegin<numPatches; ) {
+			// the patches of one view
+			const Label label(texturePatches[order[kBegin]].label);
+			unsigned kEnd(kBegin+1);
+			while (kEnd < numPatches && texturePatches[order[kEnd]].label == label)
+				++kEnd;
+			for (unsigned k=kBegin; k<kEnd; ++k) {
+				const uint32_t idxBig(order[k]);
+				if (joined[idxBig])
+					continue;
+				TexturePatch& texturePatchBig = texturePatches[idxBig];
+				// the first patch of this view starting at or right of this patch's left edge
+				unsigned s((unsigned)(std::lower_bound(order.Begin()+kBegin, order.Begin()+kEnd, texturePatchBig.rect.x, [&](IndexArr::Type idx, int x) {
+					return texturePatches[idx].rect.x < x;
+				}) - order.Begin()));
+				for (; s<kEnd && texturePatches[order[s]].rect.x < texturePatchBig.rect.br().x; ++s) {
+					const uint32_t idxSmall(order[s]);
+					if (idxSmall == idxBig || joined[idxSmall])
+						continue;
+					TexturePatch& texturePatchSmall = texturePatches[idxSmall];
+					if (!IsContainedIn(texturePatchSmall.rect, texturePatchBig.rect))
+						continue;
+					// translate texture coordinates
+					const TexCoord offset(texturePatchSmall.rect.tl()-texturePatchBig.rect.tl());
+					for (const FIndex idxFace: texturePatchSmall.faces) {
+						TexCoord* texcoords = faceTexcoords.data()+idxFace*3;
+						for (int v=0; v<3; ++v)
+							texcoords[v] += offset;
+					}
+					// join faces lists
+					texturePatchBig.faces.JoinRemove(texturePatchSmall.faces);
+					joined[idxSmall] = true;
+				}
 			}
-			// join faces lists
-			texturePatchBig.faces.JoinRemove(texturePatchSmall.faces);
-			// remove the small patch
-			texturePatches.RemoveAtMove(j--);
+			kBegin = kEnd;
 		}
+		// remove the joined patches, keeping the order of the others and the last patch (invisible faces) last
+		uint32_t numKept(0);
+		for (uint32_t i=0; i<=numPatches; ++i) {
+			if (i < numPatches && joined[i])
+				continue;
+			if (numKept != i) {
+				TexturePatch& texturePatchDst = texturePatches[numKept];
+				TexturePatch& texturePatchSrc = texturePatches[i];
+				texturePatchDst.label = texturePatchSrc.label;
+				texturePatchDst.rect = texturePatchSrc.rect;
+				texturePatchDst.faces.Swap(texturePatchSrc.faces);
+			}
+			++numKept;
+		}
+		texturePatches.resize(numKept);
 	}
 
 	// create texture
