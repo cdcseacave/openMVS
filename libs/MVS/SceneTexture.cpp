@@ -712,8 +712,12 @@ bool MeshTexture::ListCameraFaces(FaceDataViewArr& facesDatas, float fOutlierThr
 	if (fOutlierThreshold > 0) {
 		// try to detect outlier views for each face
 		// (views for which the face is occluded by a dynamic object in the scene, ex. pedestrians)
-		for (FaceDataArr& faceDatas: facesDatas)
+		Util::Progress progressOutliers(_T("Checked faces for outlier views"), facesDatas.size());
+		for (FaceDataArr& faceDatas: facesDatas) {
 			FaceOutlierDetection(faceDatas, fOutlierThreshold);
+			++progressOutliers;
+		}
+		progressOutliers.close();
 	}
 	#endif
 	return true;
@@ -1453,7 +1457,9 @@ void MeshTexture::CreateSeamVertices()
 	uint32_t vs0[2], vs1[2];
 	std::unordered_map<VIndex, uint32_t> mapVertexSeam;
 	const unsigned numPatches(texturePatches.size()-1);
+	Util::Progress progress(_T("Listed seam edges"), seamEdges.size());
 	for (const PairIdx& edge: seamEdges) {
+		++progress;
 		// store edge for the later seam optimization
 		ASSERT(edge.i < edge.j);
 		const uint32_t idxPatch0(mapIdxPatch[components[edge.i]]);
@@ -1501,6 +1507,7 @@ void MeshTexture::CreateSeamVertices()
 			patch11.proj = faceTexcoords[edge.j*3+vs1[1]]+offset1;
 		}
 	}
+	progress.close();
 	seamEdges.Release();
 }
 
@@ -1639,6 +1646,7 @@ void MeshTexture::GlobalSeamLeveling()
 	}
 
 	// adjust texture patches using the correction colors
+	Util::Progress progress(_T("Leveled patches globally"), numPatches);
 	#ifdef TEXOPT_USE_OPENMP
 	#pragma omp parallel for schedule(dynamic)
 	for (int i=0; i<(int)numPatches; ++i) {
@@ -1686,7 +1694,9 @@ void MeshTexture::GlobalSeamLeveling()
 					v[p] = (uint8_t)CLAMP(ROUND2INT(acol[p]), 0, 255);
 			}
 		}
+		++progress;
 	}
+	progress.close();
 }
 
 // set to one in order to dilate also on the diagonal of the border
@@ -1980,6 +1990,7 @@ void MeshTexture::LocalSeamLeveling()
 	const unsigned numPatches(texturePatches.size()-1);
 
 	// adjust texture patches locally, so that the border continues smoothly inside the patch
+	Util::Progress progress(_T("Leveled patch borders"), numPatches);
 	#ifdef TEXOPT_USE_OPENMP
 	#pragma omp parallel for schedule(dynamic)
 	for (int i=0; i<(int)numPatches; ++i) {
@@ -2094,7 +2105,9 @@ void MeshTexture::LocalSeamLeveling()
 					v[p] = (uint8_t)CLAMP(ROUND2INT(a[p]*255.f), 0, 255);
 			}
 		}
+		++progress;
 	}
+	progress.close();
 }
 
 #if TEXOPT_GROUP_PATCHES == 1
