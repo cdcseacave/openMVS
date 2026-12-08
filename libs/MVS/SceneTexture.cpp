@@ -1979,6 +1979,30 @@ void MeshTexture::LocalSeamLeveling()
 	ASSERT(!seamVertices.empty());
 	const unsigned numPatches(texturePatches.size()-1);
 
+	// list the seam vertices of each patch, in the order of seamVertices,
+	// so that each patch visits only its own seam vertices
+	std::vector<uint32_t> patchSeamOffsets(numPatches+1, 0);
+	for (const SeamVertex& seamVertex: seamVertices) {
+		if (seamVertex.patches.size() < 2)
+			continue;
+		for (const SeamVertex::Patch& patch: seamVertex.patches) {
+			ASSERT(patch.idxPatch < numPatches);
+			++patchSeamOffsets[patch.idxPatch+1];
+		}
+	}
+	for (unsigned i=0; i<numPatches; ++i)
+		patchSeamOffsets[i+1] += patchSeamOffsets[i];
+	std::vector<uint32_t> patchSeamVertices(patchSeamOffsets[numPatches]); {
+		std::vector<uint32_t> fill(patchSeamOffsets.begin(), patchSeamOffsets.end()-1);
+		FOREACH(idxSeamVertex, seamVertices) {
+			const SeamVertex& seamVertex = seamVertices[idxSeamVertex];
+			if (seamVertex.patches.size() < 2)
+				continue;
+			for (const SeamVertex::Patch& patch: seamVertex.patches)
+				patchSeamVertices[fill[patch.idxPatch]++] = idxSeamVertex;
+		}
+	}
+
 	// adjust texture patches locally, so that the border continues smoothly inside the patch
 	#ifdef TEXOPT_USE_OPENMP
 	#pragma omp parallel for schedule(dynamic)
@@ -2011,12 +2035,10 @@ void MeshTexture::LocalSeamLeveling()
 		// render the patch border meeting neighbor patches
 		const Sampler sampler;
 		const TexCoord offset(texturePatch.rect.tl());
-		for (const SeamVertex& seamVertex0: seamVertices) {
-			if (seamVertex0.patches.size() < 2)
-				continue;
+		for (uint32_t k=patchSeamOffsets[idxPatch]; k<patchSeamOffsets[idxPatch+1]; ++k) {
+			const SeamVertex& seamVertex0 = seamVertices[patchSeamVertices[k]];
 			const uint32_t idxVertPatch0(seamVertex0.patches.Find(idxPatch));
-			if (idxVertPatch0 == SeamVertex::Patches::NO_INDEX)
-				continue;
+			ASSERT(idxVertPatch0 != SeamVertex::Patches::NO_INDEX);
 			const SeamVertex::Patch& patch0 = seamVertex0.patches[idxVertPatch0];
 			const TexCoord p0(patch0.proj - offset);
 			// for each edge of this vertex belonging to this patch...
