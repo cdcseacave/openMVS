@@ -190,6 +190,7 @@ DepthMapsData::DepthMapsData(Scene& _scene)
 	#ifdef _USE_METAL
 	, pmMetalNextIdx((Thread::safe_t)-1)
 	, pmMetalEpoch(0)
+	, nMetalFallback(0)
 	#endif // _USE_METAL
 {
 } // constructor
@@ -651,6 +652,7 @@ template<typename ESTIMATOR>
 void* STCALL DepthMapsData::EndDepthMapTmp(void* arg)
 {
 	ESTIMATOR& estimator = *((ESTIMATOR*)arg);
+	ASSERT(estimator.fNCCThresholdKeep >= 0);
 	IDX idx;
 	[[maybe_unused]] const float fOptimAngle(D2R(OPTDENSE::fOptimAngle));
 	while ((idx=(IDX)Thread::safeInc(estimator.idxPixel)) < estimator.coords.GetSize()) {
@@ -660,7 +662,7 @@ void* STCALL DepthMapsData::EndDepthMapTmp(void* arg)
 		float& conf = estimator.confMap0(x);
 		// check if the score is good enough
 		// and that the cross-estimates is close enough to the current estimate
-		if (depth <= 0 || conf >= OPTDENSE::fNCCThresholdKeep) {
+		if (depth <= 0 || conf >= estimator.fNCCThresholdKeep) {
 			conf = 0;
 			depth = 0;
 			estimator.normalMap0(x) = Normal::ZERO;
@@ -831,10 +833,18 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 		ConfAdjustRequest confRequest;
 		ConfAdjustRequest* const pConfRequest(IsFusedConfidenceIteration(nGeometricIter) &&
 			MakeConfAdjustRequest(depthData, confRequest) ? &confRequest : NULL);
-		pmMetalPool[s_slotM]->EstimateDepthMap(scene.platforms, depthData, pConfRequest);
-		if (pConfRequest)
-			depthData.bConfAdjusted = confRequest.done;
-		return true;
+		if (pmMetalPool[s_slotM]->EstimateDepthMap(scene.platforms, depthData, pConfRequest)) {
+			if (pConfRequest)
+				depthData.bConfAdjusted = confRequest.done;
+			return true;
+		}
+		// Metal failed for this image: fall back to CPU estimation (serialized across
+		// pool workers because EstimateDepthMapCPU shares coords and prevDepthMapSize).
+		Thread::safeInc(nMetalFallback);
+		std::lock_guard<std::mutex> lock(mtxMetalCPUFallback);
+		if (depthData.GetView().IsSpherical())
+			return EstimateDepthMapCPU<Spherical>(idxImage, nGeometricIter);
+		return EstimateDepthMapCPU<Pinhole>(idxImage, nGeometricIter);
 	}
 	#endif // _USE_METAL
 
@@ -997,13 +1007,12 @@ bool DepthMapsData::EstimateDepthMapCPU(IIndex idxImage, int nGeometricIter)
 	DepthData& depthData(fullResDepthData);
 	// remove all estimates with too big score and invert confidence map
 	{
-		const float fNCCThresholdKeep(OPTDENSE::fNCCThresholdKeep);
-		if (nGeometricIter < 0 && OPTDENSE::nEstimationGeometricIters)
-			OPTDENSE::fNCCThresholdKeep *= 1.2f;
+		const float fNCCThresholdKeep(nGeometricIter < 0 && OPTDENSE::nEstimationGeometricIters ?
+			OPTDENSE::fNCCThresholdKeep * 1.2f : OPTDENSE::fNCCThresholdKeep);
 		// create working threads
 		idxPixel = -1;
 		ASSERT(estimators.empty());
-		while (estimators.size() < nMaxThreads)
+		while (estimators.size() < nMaxThreads) {
 			estimators.emplace_back(0, depthData, idxPixel, pending.get(),
 				#if DENSE_NCC == DENSE_NCC_WEIGHTED
 				weightMap0,
@@ -1011,6 +1020,8 @@ bool DepthMapsData::EstimateDepthMapCPU(IIndex idxImage, int nGeometricIter)
 				imageSum0,
 				#endif
 				coords);
+			estimators.Last().fNCCThresholdKeep = fNCCThresholdKeep;
+		}
 		ASSERT(estimators.size() == threads.size()+1);
 		FOREACH(i, threads)
 			threads[i].start(EndDepthMapTmp<DepthEstimator>, &estimators[i]);
@@ -1019,7 +1030,6 @@ bool DepthMapsData::EstimateDepthMapCPU(IIndex idxImage, int nGeometricIter)
 		FOREACHPTR(pThread, threads)
 			pThread->join();
 		estimators.clear();
-		OPTDENSE::fNCCThresholdKeep = fNCCThresholdKeep;
 	}
 
 	DEBUG_EXTRA("Depth-map for image %3u %s: %dx%d (%s)", depthData.images.front().GetID(),
@@ -3445,6 +3455,9 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 	ASSERT(data.events.IsEmpty());
 	data.events.AddEvent(new EVTProcessImage(0));
 	// start working threads
+	#ifdef _USE_METAL
+	data.depthMaps.nMetalFallback = 0;
+	#endif // _USE_METAL
 	data.progress = new Util::Progress("Estimated depth-maps", data.images.GetSize());
 	GET_LOGCONSOLE().Pause();
 	if (nMaxThreads > 1) {
@@ -3460,6 +3473,11 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 		DenseReconstructionEstimate((void*)&data);
 	}
 	GET_LOGCONSOLE().Play();
+	#ifdef _USE_METAL
+	if (data.depthMaps.nMetalFallback > 0)
+		VERBOSE("Metal photometric: %u/%u depth-maps fell back to CPU",
+			(unsigned)data.depthMaps.nMetalFallback, data.images.GetSize());
+	#endif // _USE_METAL
 	// the balanced shutdown leaves the queue empty on success; anything left is a
 	// genuine worker failure (e.g. a propagated EVTFail)
 	if (!data.events.IsEmpty())
@@ -3484,6 +3502,9 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 			ASSERT(data.events.IsEmpty());
 			data.events.AddEvent(new EVTProcessImage(0));
 			// start working threads
+			#ifdef _USE_METAL
+			data.depthMaps.nMetalFallback = 0;
+			#endif // _USE_METAL
 			data.progress = new Util::Progress("Geometric-consistent estimated depth-maps", data.images.GetSize());
 			GET_LOGCONSOLE().Pause();
 			if (nMaxThreads > 1) {
@@ -3498,6 +3519,12 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 				DenseReconstructionEstimate((void*)&data);
 			}
 			GET_LOGCONSOLE().Play();
+			#ifdef _USE_METAL
+			if (data.depthMaps.nMetalFallback > 0)
+				VERBOSE("Metal geometric %d: %u/%u depth-maps fell back to CPU",
+					data.nEstimationGeometricIter + 1,
+					(unsigned)data.depthMaps.nMetalFallback, data.images.GetSize());
+			#endif // _USE_METAL
 			if (!data.events.IsEmpty())
 				return false;
 			data.progress.Release();

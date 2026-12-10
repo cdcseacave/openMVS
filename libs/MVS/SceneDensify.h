@@ -37,6 +37,9 @@
 
 #include "SemiGlobalMatcher.h"
 #include "ImageCache.h"
+#ifdef _USE_METAL
+#include <mutex>
+#endif
 
 
 // S T R U C T S ///////////////////////////////////////////////////
@@ -173,6 +176,10 @@ public:
 	std::vector<std::unique_ptr<MVS::METAL::PatchMatch>> pmMetalPool;
 	mutable volatile Thread::safe_t pmMetalNextIdx;
 	mutable volatile Thread::safe_t pmMetalEpoch;
+	// Serializes per-image CPU fallbacks from concurrent Metal workers (EstimateDepthMapCPU
+	// shares coords and prevDepthMapSize) and counts them per pass.
+	mutable std::mutex mtxMetalCPUFallback;
+	volatile Thread::safe_t nMetalFallback;
 	#endif // _USE_METAL
 };
 /*----------------------------------------------------------------*/
