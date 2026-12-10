@@ -475,6 +475,7 @@ DepthEstimatorT<MODEL>::DepthEstimatorT(
 	#if DENSE_NCC == DENSE_NCC_WEIGHTED
 	weightMap0(_weightMap0),
 	#endif
+	fNCCThresholdKeep(OPTDENSE::fNCCThresholdKeep),
 	nIteration(nIter),
 	images(_depthData0.images.begin()+1, _depthData0.images.end()), image0(_depthData0.images[0]),
 	#if DENSE_NCC != DENSE_NCC_WEIGHTED
