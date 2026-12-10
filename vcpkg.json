@@ -62,6 +62,7 @@
     "nlohmann-json",
     "pkgconf",
     "poselib",
+    "proj",
     "tiff",
     "tinyexif",
     "tinygltf",

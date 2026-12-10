@@ -6,6 +6,7 @@
 // (See http://www.boost.org/LICENSE_1_0.txt)
 
 #include "Common.h"
+#include "Georeference.h"
 #include "InterfaceMVS.h"
 #include "Scene.h"
 #include "../Math/Camera/CameraUndistort.h"
@@ -546,6 +547,8 @@ bool SFM::ExportMVS(const String& fileName, const Scene& scene, ExportMVSConfig 
 	}
 	TD_TIMER_STARTD();
 	MVSInterface iface;
+	if (scene.status.nState.isSet(Scene::Status::STATE::GEO_ALIGN))
+		iface.transform = ENUToECEFTransform(scene.GetCenterECEF());
 
 	// Detect whether this scene contains any spherical cameras, and whether
 	// they are expanded into N-face rigs using the SphereCubeMap geometry.
