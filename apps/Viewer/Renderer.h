@@ -130,15 +130,6 @@ private:
 	};
 	std::vector<CameraLayerRange> cameraLayerRanges;
 
-	// Pose-uncertainty ellipsoid rendering (translucent shaded solids, lit + per-vertex color)
-	std::unique_ptr<Shader> ellipsoidShader;
-	std::unique_ptr<VAO> ellipsoidVAO;
-	std::unique_ptr<VBO> ellipsoidVBO, ellipsoidNormalVBO, ellipsoidEBO, ellipsoidColorVBO;
-	size_t ellipsoidIndexCount;
-	std::vector<Eigen::Vector3f> ellipsoidCenters; // world-space center per accepted ellipsoid, aligned with the EBO slots
-	std::vector<uint32_t> ellipsoidLayerIDs; // owning layer per accepted ellipsoid, aligned with ellipsoidCenters
-	std::vector<uint32_t> ellipsoidDrawOrder; // reused scratch for the per-frame back-to-front sort
-
 	// Image overlay rendering: the photo of a camera is a static unit mesh placed at the camera by the
 	// shader's model matrix; the pinhole image is the unit quad, the spherical one the unit sphere of its rays.
 	// Vertices are 3D position + texture coordinate (5 floats), drawn with the image overlay shader.
@@ -209,7 +200,6 @@ public:
 	void UploadPointClouds(const Scene& sceneController, float normalLength);
 	void SetPointConfidence(uint32_t layerID, const PointConfidenceFilter& filter); // no re-upload: the window is a uniform
 	void UploadCameras(const Window& window);
-	void UploadUncertaintyEllipsoids(const Window& window);
 	void UploadSelection(const Window& window);
 	void UploadBounds(const MVS::Scene& scene);
 
@@ -224,7 +214,6 @@ public:
 	void RenderPointCloudNormals(const Window& window);
 	void RenderMesh(const Window& window);
 	void RenderCameras(const Window& window);
-	void RenderUncertaintyEllipsoids(const Window& window);
 	// the loaded panoramas on the globes of their cameras, and the photo of the camera view mode
 	// (the latter only in the pass showing the active layer)
 	void RenderImageOverlays(const Window& window, bool bActiveLayerPass);
@@ -280,7 +269,6 @@ private:
 	void SetupPointCloudNormalsBuffers();
 	void SetupMeshBuffers();
 	void SetupCameraBuffers();
-	void SetupEllipsoidBuffers();
 	void SetupImageOverlayBuffers();
 	void SetupSelectionBuffers();
 	void SetupSelectionOverlayBuffers();

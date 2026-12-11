@@ -12,7 +12,7 @@ find_exported_dependency(halfmesh CONFIG REQUIRED)
 FIND_PATH(TINYGLTF_INCLUDE_DIR NAMES "tiny_gltf.h" REQUIRED)
 
 # link Ceres through its config target, which carries the compile definitions recent
-# Ceres and glog need; the SFM library requires the same package, so it is always there
+# Ceres and glog need
 set(CERES_LIBS "")
 if(OpenMVS_USE_CERES)
 	find_exported_dependency(Ceres CONFIG REQUIRED)
@@ -103,21 +103,15 @@ endif()
 TARGET_LINK_LIBRARIES(MVS PUBLIC Common Math IO CGAL::CGAL halfmesh::halfmesh ${CERES_LIBS})
 
 if(_USE_BOOST_PYTHON)
-	# SFM-side wrapper lives in libs/SFM/PythonWrapper.cpp; compile it into the
-	# same pyOpenMVS module so a single .pyd exposes both Scene (MVS) and
-	# SfMScene (SFM) without juggling two extension modules.
-	GET_FILENAME_COMPONENT(PATH_SFMPythonWrapper_cpp
-		${CMAKE_CURRENT_SOURCE_DIR}/../SFM/PythonWrapper.cpp ABSOLUTE)
 	# Create the Python wrapper
 	cxx_library_with_type(pyOpenMVS "Libs" "SHARED" "${cxx_default}"
 		${PATH_PythonWrapper_cpp}
-		${PATH_SFMPythonWrapper_cpp}
 	)
 	# Link its dependencies; CUDA_ARCHITECTURES intentionally not set here so
 	# pyOpenMVS inherits the global CMAKE_CUDA_ARCHITECTURES (defaulted to
 	# "native" by the root CMakeLists when undefined) and respects any
 	# -DCMAKE_CUDA_ARCHITECTURES=... the user or toolchain provides.
-	TARGET_LINK_LIBRARIES(pyOpenMVS PRIVATE MVS SFM ${OpenMVS_PYTHON_LIBS})
+	TARGET_LINK_LIBRARIES(pyOpenMVS PRIVATE MVS ${OpenMVS_PYTHON_LIBS})
 	# Output as a Python extension module: no "lib" prefix, ".pyd" suffix on
 	# Windows so the standard `import pyOpenMVS` machinery loads it directly.
 	SET_TARGET_PROPERTIES(pyOpenMVS PROPERTIES PREFIX "")

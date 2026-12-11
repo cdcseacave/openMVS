@@ -36,7 +36,7 @@
 // In static-only builds the previous code did `#undef _USRDLL`/`#define _LIB`
 // around these includes to neutralize *_API macros. With shared libs we keep
 // _USRDLL set so consumer TUs see __declspec(dllimport) and resolve symbols
-// against the import libs of Common.dll / MVS.dll / SFM.dll at link time.
+// against the import libs of Common.dll / MVS.dll at link time.
 #include "Common.h"
 #include "Scene.h"
 #include "SceneRefineCommon.h"
@@ -44,11 +44,6 @@
 #define BOOST_PYTHON_STATIC_LIB
 #endif
 #include <boost/python.hpp>
-
-// Forward declaration — defined in libs/SFM/PythonWrapper.cpp; called from
-// inside our single BOOST_PYTHON_MODULE so SFM and MVS bindings end up in
-// the same `pyOpenMVS` extension module.
-namespace pySFM { void RegisterBindings(); }
 
 
 // D E F I N E S ///////////////////////////////////////////////////
@@ -241,8 +236,6 @@ BOOST_PYTHON_MODULE(pyOpenMVS) {
 
 	def("set_working_folder", &SetWorkingFolder);
 
-	// Register SFM-side bindings (SfMScene + ImportConfig/ReconstructionConfig/...).
-	pySFM::RegisterBindings();
 } // BOOST_PYTHON_MODULE
 /*----------------------------------------------------------------*/
 

@@ -292,7 +292,7 @@ column and stairs). The gate costs about 1 s of Clean wall on a 5M-face mesh.
 
 - **Load-time centering** for float-quantized large-coordinate point clouds (~6cm quantization at
   UTM magnitude, §4) — an import-side fix touching every pipeline that produces a `PointCloud`
-  (Interface importers, `CreateStructure`), not a mesh-stage change. Not started.
+  (Interface importers), not a mesh-stage change. Not started.
 - **Depth-maps as direct mesh input**, bypassing or supplementing the fused cloud, so the mesh stage
   can recover the geometrically-consistent depth fusion discards for failing to cluster into
   `nMinPixelsFuse` agreeing estimates. Not started.

@@ -29,12 +29,10 @@
  *      containing it.
  */
 
-#include "../../libs/SFM.h"
 #include "../../libs/MVS.h"
 #include "../../libs/Math/LeastAbsoluteDeviationSolver.h"
 #include "../../libs/Math/ConfidenceInterval.h"
 #include "TestsMath.h"
-#include "TestsSFM.h"
 #include "TestsMVS.h"
 #include "TestsSynthetic.h"
 #include "Tests.h"
@@ -144,10 +142,6 @@ bool UnitTests()
 		VERBOSE("ERROR: CImageHEIF::Test failed!");
 		return false;
 	}
-	if (!SFM::HEIFMetadataTest()) {
-		VERBOSE("ERROR: HEIFMetadataTest failed!");
-		return false;
-	}
 	#endif
 	#ifdef _IMAGE_TIFF
 	// the TIFF codec's own semantics (header parsing, channel order, read/write roundtrip,
@@ -207,109 +201,12 @@ int main(int argc, LPCTSTR* argv)
 			if (!UnitTests())
 				return false;
 		} else if (std::atoi(argv[1]) == 1) {
-			// Run SFM smoke tests
+			// Run camera-model and geometry tests
 			if (!SEACAVE::TestCameraModels())
 				return false;
 			if (!SEACAVE::TestSphericalPatchWarp())
 				return false;
 			if (!MVS::SphericalImageSizeTest())
-				return false;
-			if (!SFM::TestSimilarityTransform())
-				return false;
-			if (!SFM::KnownPosesImportTest())
-				return false;
-			if (!SFM::FramesPoseFrameDetectionTest())
-				return false;
-			if (!SFM::KnownPosePairSelectionTest())
-				return false;
-			if (!SFM::AlignToPriorPosesTest())
-				return false;
-			if (!SFM::AlignToPriorPosesCollinearTest())
-				return false;
-			if (!SFM::AlignToGPSDegenerateTest())
-				return false;
-			if (!SFM::PairsWeightingTest())
-				return false;
-			if (!SFM::ViewGraphCalibratorTest())
-				return false;
-			if (!SFM::BAPinholeReprojectionJacobianTest())
-				return false;
-			if (!SFM::RotationEstimatorTest())
-				return false;
-			if (!SFM::ScaleEstimatorTest())
-				return false;
-			if (!SFM::TranslationEstimatorTest())
-				return false;
-			if (!SFM::TripletStarInitTest())
-				return false;
-			if (!SFM::PreMatchTest())
-				return false;
-			if (!SFM::PairMatcherTest())
-				return false;
-			if (!SFM::TwoViewTest())
-				return false;
-			if (!SFM::VocabularyTreeTest())
-				return false;
-			if (!SFM::PipelineTest())
-				return false;
-			if (!SFM::GPSPriorPoseUncertaintyTest())
-				return false;
-			if (!SFM::PoseUncertaintyExportTest())
-				return false;
-			if (!SFM::ReconstructSphericalSyntheticTest())
-				return false;
-			if (!SFM::PairsMatcherSphericalTest())
-				return false;
-			if (!SFM::MatchGeometricSphericalTest())
-				return false;
-			if (!SFM::CubeMapFaceRenderTest())
-				return false;
-			if (!SFM::UndistortDepthMapsTest() || !SFM::CubeMapBridgeGeometryTest())
-				return false;
-			if (!SFM::CubeMapBridgeEndToEndTest())
-				return false;
-			if (!SFM::CubeMapBridgeMVSLoadTest())
-				return false;
-			if (!SFM::CubeMapBridgeMixedSceneTest())
-				return false;
-			if (!SFM::CubeMapBridgeDropTopBottomTest())
-				return false;
-			if (!SFM::ReconstructTest(verbose))
-				return false;
-			// Hierarchical SFM tests - Phase 1: Scene Clustering
-			if (!SFM::SceneClusterSingleClusterTest())
-				return false;
-			if (!SFM::SceneClusterSizeConstraintsTest())
-				return false;
-			if (!SFM::SceneClusterDisconnectedComponentsTest())
-				return false;
-			if (!SFM::SceneClusterMemoryProtocolTest())
-				return false;
-			if (!SFM::SceneClusterIDRemappingTest())
-				return false;
-			if (!SFM::SceneClusterSmallClusterRescueTest())
-				return false;
-			// Hierarchical SFM tests - Phase 3: Global Alignment
-			if (!SFM::GlobalAlignmentBuildGlobalToLocalMapTest())
-				return false;
-			if (!SFM::GlobalAlignmentRotationAveragingExtendedTest())
-				return false;
-			if (!SFM::GlobalAlignmentScaleAveragingExtendedTest())
-				return false;
-			if (!SFM::GlobalAlignmentScaleAveragingFallbackTest())
-				return false;
-			if (!SFM::GlobalAlignmentTranslationAveragingExtendedTest())
-				return false;
-			if (!SFM::GlobalAlignmentMergeSingleSceneTest())
-				return false;
-			if (!SFM::GlobalAlignmentTrackMergeDuplicateImageGuardTest())
-				return false;
-			if (!SFM::GlobalAlignmentTrackMerge3DProximityGuardTest())
-				return false;
-			// Hierarchical SFM tests - End-to-End
-			if (!SFM::HierarchicalSFMSplitMergeRoundtripTest())
-				return false;
-			if (!SFM::HierarchicalSFMWithRandomTransformTest())
 				return false;
 		} else {
 			if (!MVS::InterfaceV8Test())

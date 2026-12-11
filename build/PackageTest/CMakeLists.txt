@@ -10,4 +10,4 @@ find_package(OpenMVS CONFIG REQUIRED)
 message(STATUS "OpenMVS ${OpenMVS_VERSION} found (include: ${OpenMVS_INCLUDE_DIRS})")
 
 add_executable(PackageTest main.cpp)
-target_link_libraries(PackageTest PRIVATE OpenMVS::MVS OpenMVS::SFM)
+target_link_libraries(PackageTest PRIVATE OpenMVS::MVS)

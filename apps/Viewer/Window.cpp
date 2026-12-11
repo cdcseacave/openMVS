@@ -66,7 +66,6 @@ Window::Window()
 	, minViews(2)
 	, userFontScale(1.f)
 	, cameraSize(0.1f)
-	, uncertaintyEllipsoidScale(1.f)
 	, cameraDisplayType(CAMERA_DISPLAY_FRUSTUM)
 	, showCameraLookAt(true)
 	, useCameraJetColor(false)
@@ -81,7 +80,6 @@ Window::Window()
 	, showMeshWireframe(false)
 	, showMeshTextured(true)
 	, showBounds(true)
-	, showUncertaintyEllipsoids(false)
 	, compareMode(COMPARE_DISABLED)
 	, compareSplitPos(0.5f)
 	, compareSyncCameras(true)
@@ -396,9 +394,6 @@ void Window::UploadRenderData() {
 	renderer->UploadLayers(scene, *this);
 	meshSubMeshVisible.assign(renderer->GetMeshSubMeshCount(), true);
 
-	// Upload pose-uncertainty ellipsoids if loaded
-	renderer->UploadUncertaintyEllipsoids(*this);
-
 	// Upload bounds if available
 	if (scene.GetActiveLayer() != NULL)
 		renderer->UploadBounds(scene.GetActiveLayer()->scene);
@@ -461,8 +456,6 @@ void Window::Render() {
 				renderer->RenderMesh(*this);
 			if (showCameras)
 				renderer->RenderCameras(*this);
-			if (showUncertaintyEllipsoids)
-				renderer->RenderUncertaintyEllipsoids(*this);
 			if (renderActiveLayerExtras) {
 				renderer->RenderSelection(*this);
 				renderer->RenderSelectedGeometry(*this);

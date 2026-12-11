@@ -49,7 +49,6 @@ namespace OPT {
 String strInputFileName;
 std::vector<std::string> strLayerFileNames;
 String strGeometryFileName;
-String strPoseQualityFileName;
 String strOutputFileName;
 String strScreenshotFileName;
 String strViewFileName;
@@ -116,7 +115,6 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 		("input-file,i", boost::program_options::value<std::string>(&OPT::strInputFileName), "input project filename containing camera poses and scene (point-cloud/mesh)")
 		("layer-file,l", boost::program_options::value<std::vector<std::string>>(&OPT::strLayerFileNames)->composing(), "additional scene or geometry file to load as a layer (repeat for multiple layers)")
 		("geometry-file,g", boost::program_options::value<std::string>(&OPT::strGeometryFileName), "mesh or point-cloud with views file name (overwrite existing geometry)")
-		("pose-quality-file", boost::program_options::value<std::string>(&OPT::strPoseQualityFileName), "per-image pose quality CSV report (CreateStructure --export-pose-quality) to display as camera uncertainty ellipsoids")
 		("output-file,o", boost::program_options::value<std::string>(&OPT::strOutputFileName), "output filename for storing the mesh")
 		("screenshot-file,S", boost::program_options::value<std::string>(&OPT::strScreenshotFileName), "render the scene off-screen to this image file and exit (scriptable; extension selects the format, .png if omitted)")
 		("compare-mode", boost::program_options::value<std::string>(&OPT::strCompareMode), "enable multi-layer comparison in swipe or split mode (requires at least two layers)")
@@ -188,7 +186,6 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 
 	// initialize optional options
 	resolveOptionPath(OPT::strGeometryFileName);
-	resolveOptionPath(OPT::strPoseQualityFileName);
 	resolveOptionPath(OPT::strOutputFileName);
 	resolveOptionPath(OPT::strScreenshotFileName);
 	resolveOptionPath(OPT::strViewFileName);
@@ -253,11 +250,6 @@ int main(int argc, LPCTSTR* argv)
 			return EXIT_FAILURE;
 		}
 		viewer.EnableCompareMode(OPT::strCompareMode == _T("swipe") ? Window::COMPARE_SWIPE : Window::COMPARE_SPLIT);
-	}
-	if (viewer.IsOpen() && !OPT::strPoseQualityFileName.empty()) {
-		// load and display the per-image pose uncertainty
-		if (!viewer.LoadPoseUncertainty(MAKE_PATH_SAFE(OPT::strPoseQualityFileName)))
-			return EXIT_FAILURE;
 	}
 	if (viewer.IsOpen() && !OPT::strOutputFileName.empty()) {
 		// export the scene

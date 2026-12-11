@@ -22,8 +22,7 @@ models).
 The stages past the dense cloud project through the pinhole camera only and call
 `Scene::CheckPinholeOnly(stage)`, an error that names the stage and `--spherical-export cubemap`:
 `Scene::ReconstructMesh`, `RefineMesh`, `RefineMeshCUDA`, `TextureMesh`, `ComputeVertexColors`,
-`ExportMeshToDepthMaps`, and the apps before `RemoveUnseenMeshFaces`. `MvgMvsPipeline.py` passes
-`--spherical-export cubemap` to `CreateStructure` when the run includes a mesh step;
+`ExportMeshToDepthMaps`, and the apps before `RemoveUnseenMeshFaces`.
 `MvsScalablePipeline.py` takes a scene as it is. `Scene::Split` back-projects depth-maps through the image cameras.
 
 ## 2. Algorithm as implemented

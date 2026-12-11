@@ -5,7 +5,7 @@ Dependencies
 *OpenMVS* relies on a number of open source libraries, some optional, which are managed automatically by [vcpkg](https://github.com/Microsoft/vcpkg). For details on customizing the build process, see the build instructions.
 * [Eigen](http://eigen.tuxfamily.org) version 3.4 or higher
 * [OpenCV](http://opencv.org) version 2.4 or higher
-* [Ceres](http://ceres-solver.org) version 1.10 or higher (required for the native Structure-from-Motion module; optional otherwise)
+* [Ceres](http://ceres-solver.org) version 1.10 or higher (optional)
 * [CGAL](http://www.cgal.org) version 4.2 or higher
 * [Boost](http://www.boost.org) version 1.56 or higher
 * [CUDA](https://developer.nvidia.com/cuda-downloads) (optional)
@@ -28,7 +28,6 @@ Pre-built stable binaries for every supported platform (Windows x64, Windows x64
 #Install necesary system packages, for ex. on Debian OS:
 #  The libav*-dev / libsw*-dev packages provide system FFmpeg, which the opencv4 overlay
 #  generated at configure time on Linux links against (via pkg-config) so OpenCV's videoio can
-#  decode video files. Windows and macOS need no extra packages — OpenCV's
 #  videoio uses Media Foundation (Windows) or AVFoundation (macOS).
 sudo apt install git cmake autoconf autoconf-archive automake libtool bison gfortran pkg-config nasm libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
 #  The X11 and OpenGL packages are needed only by the Viewer

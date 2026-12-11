@@ -982,7 +982,7 @@ bool SEACAVE::LoadImage(const String& fileName, cv::Mat& img, PIXELFORMAT format
 	if (pImage == NULL || !pImage->ReadHeader())
 		return false;
 	// decode into a local buffer and publish it into 'img' only once fully populated: callers
-	// can treat a non-empty matrix as "fully loaded" (ex. SFM::Image::HasPixels()) while the
+	// can treat a non-empty matrix as "fully loaded" while the
 	// decoding runs as a detached prefetch task concurrently with the consumer, so filling
 	// 'img' in place would expose a partially decoded image; the OpenCV path above likewise
 	// assigns the destination only after decoding

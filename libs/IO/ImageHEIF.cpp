@@ -130,7 +130,7 @@ bool CImageHEIF::ReadHeader() {
 	m_stride = FormatHasAlpha(m_format) ? 4 : 3;
 	m_lineWidth = m_width * m_stride;
 	// 10/12-bit HDR sources: libheif down-converts to 8-bit when 8-bit interleaved chroma is
-	// requested (as we do in ReadData); acceptable for SfM/MVS, a 16-bit PF path is future work
+	// requested (as we do in ReadData); acceptable for MVS, a 16-bit PF path is future work
 	return true;
 }
 
@@ -264,15 +264,14 @@ bool CImageHEIF::Test(const String& folder)
 {
 	String dir(folder);
 	Util::ensureValidFolderPath(dir);
-	// There are no HEIF-only fixtures: two of the four pipeline images are HEIC, so the SFM and
+	// There are no HEIF-only fixtures: two of the four pipeline images are HEIC, so the
 	// MVS tests decode them for real on every run, which is what covers pixel content as a whole.
 	//  - 00001.heic: decodes 640x479, no container rotation, carries a genuine fully-opaque alpha
 	//                channel like a real iPhone photo; feature extraction gray-loads it every run
 	//  - 00002.heic: stored landscape but carrying a container 'irot' for 90deg CCW, so it DECODES
 	//                portrait 479x640, AND a stored EXIF Orientation=8 naming the same rotation.
 	//                Honoring the tag on top of the irot libheif already applied would rotate a
-	//                second time. SFM turns it back into the landscape working raster
-	//                (View::ToWorkingOrientation rotates 90deg CW); MVS, which has no
+	//                second time. MVS, which has no
 	//                EXIF-rotation concept, is given a matching portrait camera by scene.mvs.
 	const String pathAlpha(dir + "00001.heic");
 	const String pathRotated(dir + "00002.heic");

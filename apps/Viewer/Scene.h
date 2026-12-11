@@ -37,22 +37,6 @@ namespace VIEWER {
 
 class Scene {
 public:
-	// Per-image pose uncertainty loaded from a CreateStructure pose-quality CSV report
-	struct CameraUncertainty {
-		enum State : uint8_t {
-			NOT_COMPUTED = 0,
-			COMPUTED,
-			DATUM
-		};
-		Matrix3x3f posCov; // world-frame camera-center covariance (m^2 when geo-referenced)
-		Point3f posSigma; // camera-center 1-sigma along the world axes (sqrt of posCov diagonal)
-		Point3f rotSigma; // rotation 1-sigma about the camera x/y/z axes (deg)
-		State state{NOT_COMPUTED};
-		bool IsComputed() const { return state != NOT_COMPUTED; }
-		float MaxPosSigma() const { return MAXF(MAXF(posSigma.x, posSigma.y), posSigma.z); }
-	};
-	typedef CLISTDEF0IDX(CameraUncertainty, uint32_t) CameraUncertaintyArr;
-
 	struct Layer {
 		uint32_t id{NO_ID};
 		uint32_t revision{0}; // bumped by RefreshLayerState() whenever the layer's content may have changed
@@ -68,9 +52,6 @@ public:
 		Point3f cameraColor{1.f, 1.f, 0.f};
 		MVS::Scene scene;
 		ImageArr images; // valid scene photos for this layer
-		CameraUncertaintyArr cameraUncertainty; // per viewer-image (indexed like images), empty when not loaded
-		float cameraUncertaintyNorm{0.f}; // ellipsoid colormap normalization (robust max of MaxPosSigma)
-		float cameraUncertaintyAutoScale{1.f}; // scene-fit radius scale (Window::uncertaintyEllipsoidScale multiplies it)
 		AABB3f bounds{true};
 		Point3f sceneSize{0, 0, 0};
 		float sceneDistance{1.f};
@@ -266,10 +247,6 @@ public:
 	bool Export(const String& fileName, const String& exportType = String(), bool bViews = true, ExportGeometry geometry = EXPORT_ALL) const;
 	bool ExportVisibleLayers(const String& fileName, const String& exportType = String(), ExportGeometry geometry = EXPORT_ALL) const;
 
-	// Pose uncertainty display (per-image quality report produced by CreateStructure)
-	bool LoadPoseUncertainty(const String& fileName);
-	bool HasCameraUncertainty() const;
-
 	// Workflows (async execution)
 	bool RunEstimateROIWorkflow(const EstimateROIWorkflowOptions& options);
 	bool RunDensifyWorkflow(const DensifyWorkflowOptions& options);
@@ -333,7 +310,7 @@ public:
 	// side A and every other layer to side B
 	void EnableCompareMode(Window::CompareMode mode);
 	// Align every other layer to the active layer with a similarity transform estimated from
-	// cameras matched by image name (fallback: preserved SFM image ID); returns true if any layer moved
+	// cameras matched by image name (fallback: preserved image ID); returns true if any layer moved
 	bool AlignLayersToActive();
 	const MVS::Scene& GetScene() const
 	{

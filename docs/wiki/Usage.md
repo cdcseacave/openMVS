@@ -1,143 +1,20 @@
-Next a usage example of the available modules is presented. The walkthrough uses the [Sceaux Castle](https://github.com/openMVG/ImageDataset_SceauxCastle) images, reconstructed end-to-end with the **native OpenMVS pipeline** — sparse Structure-from-Motion (`CreateStructure`), dense reconstruction, meshing, refinement and texturing — without any external SfM dependency. If you prefer another SfM solver (OpenMVG, COLMAP, Metashape, Polycam, …), the corresponding importers are documented in the *Convert SfM scene* sections further down. All output presented here is the original output obtained automatically by the `OpenMVS` pipeline, with no manual manipulation of the results. Pre-built binaries for Windows x64 (with and without CUDA), Ubuntu x64 and macOS arm64 are attached to every tagged release on the [OpenMVS releases page](https://github.com/cdcseacave/openMVS/releases/latest).
+Next a usage example of the available modules is presented. The walkthrough uses the [Sceaux Castle](https://github.com/openMVG/ImageDataset_SceauxCastle) images. The camera poses and the sparse point-cloud come from an SfM solver (OpenMVG, COLMAP, Metashape, Polycam, …); the corresponding importers are documented in the *Convert SfM scene* sections further down. All output presented here is the original output obtained automatically by the `OpenMVS` pipeline, with no manual manipulation of the results. Pre-built binaries for Windows x64 (with and without CUDA), Ubuntu x64 and macOS arm64 are attached to every tagged release on the [OpenMVS releases page](https://github.com/cdcseacave/openMVS/releases/latest).
 
 All `OpenMVS` binaries support some command line parameters, which are explained in detail if executed with no parameters or with `-h`.
 
 <details>
-<summary><strong>Extract Keyframes from a Video</strong></summary>
-
-When starting from video (for example a 360° tour, a drone flyover, or any hand-held capture), the `ExtractKeyframes` module selects a stable, well-spaced subset of frames and writes them out together with a native `.sfm` project containing the initial calibration, per-frame features and the pairwise matches discovered during keyframe selection — so the next step does not have to redo any of that work:
-
-```
-ExtractKeyframes -i input.mp4 -o scene_keyframes.sfm -d keyframes
-```
-
-Notable options:
-
-- `--overlap-threshold` (default `0.85`) — minimum feature-overlap kept between two consecutive keyframes.
-- `--detector-type` (`SIFT` | `AKAZE` | `ORB` | `SIFTGPU`, default `SIFTGPU` when OpenMVS is built with SiftGPU, `SIFT` otherwise) — feature detector used for the overlap estimation.
-- `--focal-length` (default `0`, auto-calibrate) — known focal length in pixels; the module will auto-calibrate from the fundamental matrices when left at `0`.
-- `--camera-type` (`0` pinhole, `1` spherical, default `0`) — set to `1` for equirectangular 360° video.
-- `--cubemap-faces` (`4`, `6`, `8`, `12` or `20`, default `6`) — number of tangent-pinhole faces used internally for feature extraction on spherical frames.
-- `--blur-size` (default `0`, disabled) — Gaussian kernel applied to the optical-flow image to reject motion-blurred frames.
-- `--image-format` (`jxl` | `jpg` | `png`, default `jxl`) — file type of the keyframe images written to the output directory.
-- `--export-timestamps-csv <file>` — also write a `filename,time` CSV with each keyframe's image file name and its time in the video in seconds (the video backend's frame time stamp, which also follows variable frame rate video), for tools that cannot read the `.sfm` project.
-- `--refine-calibration` (`0` disabled, `1` two-view, `2` three-view, `3` view-graph; default `3`) — level of intrinsic refinement performed during matching.
-
-Running the native SfM step (see next section) on the resulting `.sfm` produces the sparse reconstruction shown below — the keyframe camera frustums and the triangulated sparse cloud are visualized together:
-
-```
-CreateStructure -s scene_keyframes.sfm -o scene.sfm --export-mvs scene.mvs --extract-colors 1
-```
-
-![keyframe-driven sparse reconstruction](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_keyframes.jpg)
-
-</details>
-
-
-<details>
-<summary><strong>Sparse Reconstruction with Native SfM</strong></summary>
-
-From either the keyframes produced above or any folder / semicolon-separated list of still images, the `CreateStructure` module performs a full incremental SfM and writes a sparse reconstruction. The `--export-mvs` option additionally writes a ready-to-consume `.mvs` project for the downstream dense-reconstruction step, and `--extract-colors` samples the input images to attach a per-point color to the sparse cloud (needed for any sparse-cloud visualization):
-
-```
-CreateStructure -s images_folder -o scene.sfm --export-mvs scene.mvs --extract-colors 1
-```
-
-The exported project references the original images: distorted cameras are written with their Brown distortion and undistorted by the MVS modules when they load the images. `--undistort-extension .png` (or `.jpg`, `.jxl`) writes undistorted copies into an `undistorted` folder instead, with `--undistort-alpha` choosing how much of the image they keep.
-
-![native sparse reconstruction](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_sparse.jpg)
-
-When the input is a `.sfm` produced by `ExtractKeyframes` or `CreateStructure` with feature extraction and matching only, point `--source` at that file directly: `CreateStructure` loads the saved features and pair matches and skips re-detection.
-
-Notable options:
-
-- `--detector-type` (default `SIFTGPU` when built with SiftGPU, `SIFT` otherwise) — feature detector; same choices as above.
-- `--match-mode` (`-1` skip, `0` exhaustive, `1` vocabulary, `2` sequential, `3` known-poses; default `1`) — pairwise-matching strategy.
-- `--match-sequence-overlap` (default `3`) — sequence overlap when using sequential matching.
-- `--vocab-max-pairs` (default `50`) — target pairs per image for vocabulary-tree and known-poses matching (with `--match-verification-feedback`, the default, part of this budget is re-invested in pairs suggested by the verified matches).
-- `--import-poses-file` (default `poses.csv`) with `--import-poses-mode` (`0` none, `1` poses+intrinsics, `2` poses only, `3` positions only) — import camera data from an OpenMVS pose `.csv` or a Polycam-style `frames.json`; modes `1` and `2` select the known-poses workflow described below.
-- `--known-poses-convention` (`auto` | `arkit` | `opencv`, default `auto`) — camera-axes convention of the poses in a `frames.json`.
-- `--export-poses-csv` — write the recovered poses alongside the scene.
-- `--export-pose-quality` — estimate the per-image pose covariance during the final bundle adjustment and write a per-image quality report to CSV: 1-sigma camera-position accuracy per axis (with the full 3x3 covariance), rotation accuracy per axis in degrees, observation counts and the a-priori GPS accuracy. On a GPS-aligned scene the position values are ENU meters (East/North/Up); with GPS priors enabled they are absolute accuracies, otherwise relative to a reference (datum) image. The report can be visualized as per-camera error ellipsoids by the `Viewer` (`--pose-quality-file`).
-- `--align-gps-threshold` (default `5` m, `0` disabled) — rigidly align the reconstruction to the image GPS metadata (metric ENU frame).
-- `--gps-position-weight` / `--gps-position-weight-z` (default `0`, disabled) — after GPS alignment, refine the reconstruction with a bundle adjustment that constrains each camera to its GPS position (weighted by the per-image accuracy metadata); this anchors the global position, orientation and scale to the GPS data.
-- `--import-openmvg-dir` / `--export-openmvg-dir` — interoperate with OpenMVG feature files.
-- `--focal-length` (default `0`, disabled) and `--default-focal-ratio` (default `1.2`, used as `ratio * max(width,height)` when the focal length is unknown) — intrinsic overrides.
-- `--extract-colors` (default `false`) — attach image colors to the reconstructed sparse points.
-
-</details>
-
-<details>
-<summary><strong>Finetune from Known Poses</strong></summary>
-
-When the camera poses are already known — an AR capture (ARKit/ARCore, Polycam), a drone flight log, or a previous reconstruction — `CreateStructure` can skip pose estimation and instead *refine* the poses it was given, producing a densification-ready sparse reconstruction **in the input coordinate frame**. Point `--import-poses-file` at the poses and pick a mode that brings in the extrinsics (`1` or `2`):
-
-```
-# poses only (ARKit phone capture, intrinsics taken from EXIF)
-CreateStructure -w . -s ../keyframes/images --import-poses-file ../frames.json --import-poses-mode 2 --export-mvs scene.mvs --extract-colors 1 -v 3
-
-# poses + intrinsics (DJI drone survey, intrinsics taken from the file)
-CreateStructure -w . -s ../images --import-poses-file ../frames.json --import-poses-mode 1 --export-mvs scene.mvs --extract-colors 1 -v 3
-```
-
-Run these from a working subfolder of the dataset (`-w`); the other paths are relative to it.
-
-**Pose file formats.** The extension selects the parser:
-
-- `.csv` — the OpenMVS pose CSV, the same schema `--export-poses-csv` writes: `filename,fx,fy,cx,cy,qx,qy,qz,qw,Cx,Cy,Cz,score` per row. Rows are matched to the images by file-name stem (case-insensitive); ambiguous stems are rejected, and a row whose `score` is `0` or negative explicitly marks that image as unposed.
-- `.json` — a Polycam-style `frames.json`: an array of `{name, transform[16], params?}` entries, where `transform` is a **column-major 4x4 camera-to-world** matrix and the optional `params` block holds an `OPENCV` camera model (`w, h, fx, fy, cx, cy, k1, k2, p1, p2`). The intrinsics may be declared for a different resolution than the images on disk and are rescaled automatically. Entries are matched to the images by file name — the full name first, then the stem, both case-insensitive. Ambiguous image names and duplicate entries for one image are rejected.
-
-Images with no entry are simply left unposed and are registered by the usual resection at the end of the pipeline; if fewer than 20% of the images end up posed, the run stops and lists the unmatched names rather than quietly degrading into a from-scratch reconstruction — the gate catches a file-name mismatch between the poses file and the images, while partially covered captures are legitimate.
-
-**Modes.** `--import-poses-mode 1` imports the intrinsics (when the file carries them) *and* the poses, `2` imports the poses only and leaves the intrinsics to EXIF, `3` imports only the camera positions and does *not* select this workflow. Note that mode `1` previously imported the intrinsics *without* the poses, and mode `2` the poses without the intrinsics — no mode imported both. They now do what their names say, which is a behavior change if you were relying on the old, undocumented meaning.
-
-**Camera-axes convention.** A `frames.json` does not record whether its `transform` uses the ARKit/OpenGL camera axes (X right, Y up, Z backward) or the OpenCV ones (X right, Y down, Z forward), and the two differ by a 180&deg; rotation about the camera X axis — pick wrong and every optical axis is reversed. The default `--known-poses-convention auto` decides after matching, by checking the imported relative rotations against the ones recovered from the images themselves; when the evidence is inconclusive the run stops and asks you to pass `arkit` or `opencv` explicitly. EXIF-rotated portrait images are handled automatically.
-
-**What changes compared to a normal run:**
-
-- The match mode switches to `3` (known-poses) unless you passed `--match-mode` yourself: pairs between posed images are chosen geometrically. If the pose file is incomplete, vocabulary retrieval also supplies pairs touching the unposed images so the final resection can register them. The substitution is logged at startup.
-- The reconstruction is similarity-aligned back to the imported pose frame instead of to GPS — preserving the input frame is the point of this mode, so the prior-pose alignment takes precedence over `--align-gps-threshold`. This also anchors the scale that a non-GPS bundle adjustment leaves free. Straight-line captures (a corridor walk, a single flight line), whose camera centers cannot constrain the roll about the trajectory, are aligned using the imported camera rotations for the rotation part.
-
-At `-v 3` the final alignment reports how far the finetune actually moved the cameras — median and maximum position delta (in the units of the input poses) and median and maximum rotation delta in degrees — which is the quickest sanity check that the import was interpreted correctly. If that final similarity cannot be estimated, the run warns and the output stays in the refined (arbitrary-gauge) frame instead of being discarded.
-
-</details>
-
-<details>
-<summary><strong>End-to-End Pipeline: Video &rarr; Textured Mesh</strong></summary>
-
-A complete reconstruction starting from a 360° video file:
-
-```
-ExtractKeyframes -i pano.mp4 -o scene_keyframes.sfm -d frames --camera-type 1
-CreateStructure -s scene_keyframes.sfm -o scene.sfm --export-mvs scene.mvs --extract-colors 1 --spherical-export cubemap
-DensifyPointCloud scene.mvs
-ReconstructMesh scene_dense.mvs -p scene_dense.ply
-TextureMesh scene_dense.mvs -m scene_dense_mesh.ply
-```
-
-![spherical untextured mesh](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_spherical_dense_mesh.jpg)
-![spherical reconstruction result](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_spherical_dense.jpg)
-
-Equirectangular images and video are processed natively by the SfM stage. The `.mvs` export writes them as native spherical cameras, whose depth-maps `DensifyPointCloud` estimates and fuses natively (CPU, CUDA or Metal; the mesh modules do not support them). `CreateStructure --spherical-export cubemap`, used in the example above because it continues to a textured mesh, writes instead each panorama as an automatic six-face cube-map of pinhole views, which the downstream MVS modules consume as they are — no manual flat-panorama unwrapping is needed.
-
-</details>
-
-<details>
 <summary><strong><code>MvgMvsPipeline.py</code> &mdash; end-to-end one-shot helper (optional)</strong></summary>
 
-The bundled [script](https://github.com/cdcseacave/openMVS/blob/master/scripts/python/MvgMvsPipeline.py) chains a sparse SfM frontend with the full `OpenMVS` dense → mesh → refine → texture pipeline in a single command. Three frontends are supported — the **native OpenMVS** `CreateStructure` (default), **OpenMVG** (incremental or global), and **COLMAP** — selectable through `--preset`. The script auto-discovers `CreateStructure` / `ReconstructMesh` in `PATH` (`OpenMVS`), `openMVG_main_SfMInit_ImageListing` (`OpenMVG`) and `colmap` (`COLMAP`), and only prompts for the folders it cannot find **and** that are actually needed by the chosen preset — so the default native run does not require OpenMVG or COLMAP to be installed.
-
-Default run — native OpenMVS SfM followed by the full OpenMVS dense / mesh / refine / texture pipeline. When `<input>` is a single video file (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm`, …) instead of an image folder, the script automatically prepends an `ExtractKeyframes` step and points `CreateStructure` at the resulting `scene_keyframes.sfm` so the keyframe-time features and matches are reused:
+The bundled [script](https://github.com/cdcseacave/openMVS/blob/master/scripts/python/MvgMvsPipeline.py) chains a sparse SfM frontend with the full `OpenMVS` dense → mesh → refine → texture pipeline in a single command. Two frontends are supported — **OpenMVG** (incremental or global, default) and **COLMAP** — selectable through `--preset`. The script auto-discovers `ReconstructMesh` in `PATH` (`OpenMVS`), `openMVG_main_SfMInit_ImageListing` (`OpenMVG`) and `colmap` (`COLMAP`), and only prompts for the folders it cannot find **and** that are actually needed by the chosen preset.
 
 ```
-python MvgMvsPipeline.py <images_folder_or_video> <output_folder>
+python MvgMvsPipeline.py <images_folder> <output_folder>
 ```
 
 Use `--preset` to switch frontend or skip stages. The built-in presets are:
 
 | Preset | Frontend → backend |
 |---|---|
-| `NATIVE` *(default)* | Native OpenMVS `CreateStructure` → OpenMVS dense / mesh / refine / texture |
 | `SEQUENTIAL` | OpenMVG incremental SfM → OpenMVS dense / mesh / refine / texture |
 | `GLOBAL` | OpenMVG global SfM → OpenMVS dense / mesh / refine / texture |
 | `COLMAP_MVS` | COLMAP feature extraction / matching / mapper / undistort → OpenMVS dense / mesh / refine / texture |
@@ -149,10 +26,8 @@ Use `--preset` to switch frontend or skip stages. The built-in presets are:
 Examples:
 
 ```
-# Native SfM + full OpenMVS backend (default)
 python MvgMvsPipeline.py <images_folder> <output_folder>
 
-# Drive the full chain through COLMAP instead of the native SfM
 python MvgMvsPipeline.py <images_folder> <output_folder> --preset COLMAP_MVS
 
 # Drive the full chain through OpenMVG (incremental SfM)
@@ -219,9 +94,7 @@ A typical sparse point-cloud and camera poses obtained by the previous steps wil
 
 ![sparse point-cloud](https://github.com/cdcseacave/openMVS_sample/blob/master/Sparse.jpg)
 
-`Viewer` module can be used to visualize any `OpenMVS` scene file (`MVS` project, `SFM` sparse reconstruction, or individual `DMAP` depth-map) or geometry file (`PLY`, `OBJ`, `OFF`, `GLTF`, `GLB`). The viewer expects the input file either on the command line or to drag & drop it inside the viewer window. `Viewer` is used to create all the screenshots below.
-
-A pose-quality report produced by `CreateStructure --export-pose-quality` can be loaded alongside the scene with `--pose-quality-file quality.csv`: each camera gets a translucent shaded error ellipsoid (shape and orientation from its 3x3 position covariance, colored blue = best localized to red = worst), a magnification slider in the render settings scales the 1-sigma radii, and selecting a camera shows its per-axis position and rotation accuracy. Report rows are matched to scene images by ID, which the `.mvs` export preserves from the SfM scene.
+`Viewer` module can be used to visualize any `OpenMVS` scene file (`MVS` project or individual `DMAP` depth-map) or geometry file (`PLY`, `OBJ`, `OFF`, `GLTF`, `GLB`). The viewer expects the input file either on the command line or to drag & drop it inside the viewer window. `Viewer` is used to create all the screenshots below.
 
 The output of each `OpenMVS` module is displayed by default both on the console and stored in a `LOG` file. Example of the generated `LOG` files can also be found at [OpenMVS_sample](https://github.com/cdcseacave/openMVS_sample).
 
@@ -424,7 +297,7 @@ Viewer [--input-file|-i] scene.mvs
 
 The input file (or any of the supported formats listed below) can be passed on the command line or dragged and dropped onto the viewer window at any time.
 
-**Supported input formats:** `.mvs` (native scene), `.sfm` (native SfM project), `.dmap` (single depth-map), `.ply`, `.obj`, `.gltf`, `.glb`.
+**Supported input formats:** `.mvs` (native scene), `.dmap` (single depth-map), `.ply`, `.obj`, `.gltf`, `.glb`.
 
 **Viewer-specific CLI options:**
 
@@ -480,7 +353,7 @@ Tools
 #### Headline features
 
 - **Multi-scene layers.** Several scenes or geometry files can be loaded at the same time as independent layers (`-l` on the command line, `Ctrl+O` or drag-and-drop) with per-layer visibility, solo, active selection and appearance controls in the *View ▸ Layers* panel; `[` / `]` cycle the active layer, on which the in-GUI pipeline and all editing tools operate.
-- **Side-by-side compare.** The Layers panel places each layer on side A or B of a vertical divider, in one of two modes: *Swipe* renders both sides with the same full-window camera separated by a draggable divider, so aligned scenes match pixel-exact across it, while *Split* shows two equal viewports with each scene centered in its own frustum. Camera movement is synchronized between the two sides by default; uncheck *Sync Cameras* to adjust each viewport's camera individually with the mouse over it. *Align to Active* moves every other layer onto the active one with a similarity transform estimated from cameras shared between the scenes (matched by photo file name, then by preserved SfM image ID; at least 3 shared cameras are required).
+- **Side-by-side compare.** The Layers panel places each layer on side A or B of a vertical divider, in one of two modes: *Swipe* renders both sides with the same full-window camera separated by a draggable divider, so aligned scenes match pixel-exact across it, while *Split* shows two equal viewports with each scene centered in its own frustum. Camera movement is synchronized between the two sides by default; uncheck *Sync Cameras* to adjust each viewport's camera individually with the mouse over it. *Align to Active* moves every other layer onto the active one with a similarity transform estimated from cameras shared between the scenes (matched by photo file name, then by preserved image ID; at least 3 shared cameras are required).
 - **ROI editing.** Press `Shift+B` to overlay an interactive oriented bounding box on the scene; drag the corner, face or rotation handles to define the region that subsequent pipeline stages will focus on. ROI can also be auto-estimated from the scene (`Ctrl+B`) or loaded from a file.
 - **Camera trajectory colouring.** In *Camera Controls ▸ Camera Display Color*, *Sequence* colours the cameras of the active layer along a Jet colormap by their index in the capture sequence — red at the start, blue at the end — making it easy to spot loop closures, gaps or ordering issues; *Solid* uses a single colour picked next to it. The last choice is remembered between sessions and applied to newly loaded layers. Cameras can be rendered as full frustums or as simple dots; the currently selected camera and its neighbours are highlighted distinctly.
 - **Point observations.** Select a point of a cloud that stores its views (e.g. a dense cloud) and press `Shift+P`: the *Point Observations* panel shows, for every view seeing the point, the image patch centered on its projection (red cross), cropped from the full resolution photo in the background. *Equalized* sizes every patch to cover the same surface around the point, *Original* shows every photo's pixels at the same magnification; *Zoom* sets the magnification and *Sort by confidence* orders the views by their fusion confidence. Hovering a patch shows the image name, pixel position, depth, footprint, confidence and angle to the normal; clicking it views the scene from that camera.

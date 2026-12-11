@@ -33,7 +33,6 @@ OPTION(OpenMVS_USE_BREAKPAD "Enable BreakPad library" ON)
 OPTION(OpenMVS_USE_PYTHON "Enable Python library bindings" ON)
 OPTION(OpenMVS_USE_CERES "Enable CERES optimization library" OFF)
 OPTION(OpenMVS_USE_CUDA "Enable CUDA library" ON)
-OPTION(OpenMVS_USE_SIFTGPU "Enable SIFTGPU library" ON)
 OPTION(OpenMVS_USE_FAST_FLOAT2INT "Use an optimized code to convert real numbers to int" OFF)
 OPTION(OpenMVS_USE_FAST_INVSQRT "Use an optimized code to compute the inverse square root (slower in fact on modern compilers)" OFF)
 OPTION(OpenMVS_USE_FAST_CBRT "Use an optimized code to compute the cubic root" OFF)
@@ -75,9 +74,6 @@ IF(OpenMVS_BUILD_TOOLS AND OpenMVS_BUILD_VIEWER)
 ENDIF()
 IF(OpenMVS_USE_CUDA)
 	LIST(APPEND VCPKG_MANIFEST_FEATURES "cuda")
-ENDIF()
-IF(OpenMVS_USE_SIFTGPU)
-	LIST(APPEND VCPKG_MANIFEST_FEATURES "siftgpu")
 ENDIF()
 IF(OpenMVS_USE_PYTHON)
 	LIST(APPEND VCPKG_MANIFEST_FEATURES "python")
@@ -382,18 +378,6 @@ else()
 	MESSAGE(STATUS "Can't find OpenCV. Please specify OpenCV directory using OpenCV_DIR variable")
 endif()
 
-# Optional SiftGPU support via vcpkg manifest feature; detected here so that
-# _USE_SIFTGPU lands in ConfigLocal.h and every library and app sees the same value
-if(OpenMVS_USE_SIFTGPU)
-	find_exported_dependency(siftgpu CONFIG QUIET)
-	if(siftgpu_FOUND)
-		SET(_USE_SIFTGPU TRUE)
-		MESSAGE(STATUS "SiftGPU found")
-	else()
-		MESSAGE(STATUS "Can't find SiftGPU. Continuing without it.")
-	endif()
-endif()
-
 # vcpkg's ceres carries a bare `gflags` in the ceres target's INTERFACE_LINK_LIBRARIES
 # (leaked in through glog), yet its CeresConfig.cmake is generated with CERES_USES_GFLAGS
 # OFF and so never calls FIND_PACKAGE(gflags) itself. vcpkg's gflags cmake-wrapper forces
@@ -453,7 +437,7 @@ if (OpenMVS_ENABLE_TESTS)
 	ENABLE_TESTING()
 	# define tests
 	ADD_TEST(NAME CommonUnitTests COMMAND $<TARGET_FILE:Tests> "0")
-	ADD_TEST(NAME SFMPipelineTest COMMAND $<TARGET_FILE:Tests> "1")
+	ADD_TEST(NAME CameraModelTests COMMAND $<TARGET_FILE:Tests> "1")
 	ADD_TEST(NAME MVSPipelineTest COMMAND $<TARGET_FILE:Tests> "2")
 endif()
 

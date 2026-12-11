@@ -1,13 +1,13 @@
 # Tests Application
 
-Unit and integration tests for the SFM and MVS libraries. No test framework — tests are dispatched manually from `main()` with early-exit on first failure.
+Unit and integration tests for the MVS library. No test framework — tests are dispatched manually from `main()` with early-exit on first failure.
 
 ## Test Dispatch
 
 ```
 main(argv)
   argv[1] == 0 or missing → UnitTests()      — data structures & math
-  argv[1] == 1            → SFM smoke tests   — multiple sequential tests
+  argv[1] == 1            → CameraModelTests  — camera-model tests
   argv[1] >= 2            → MVS::PipelineTest() — full dense reconstruction
   argv[1] not a number    → MVS::SynthTool()    — tool modes (see Synthetic Depth GT)
 ```
@@ -18,7 +18,7 @@ Each test prints `VERBOSE` progress and returns `false` on failure, causing `mai
 
 Located in `data/` (path compiled as `_DATA_PATH`):
 - `scene.mvs` — binary MVS scene for pipeline testing
-- `images/00000.jpg` through `images/00003.jpg` — 4 photographs for SFM reconstruction
+- `images/00000.jpg` through `images/00003.jpg` — 4 photographs
 
 ## Unit Tests (`Tests.cpp`)
 
@@ -42,50 +42,6 @@ if (!tmpDir.IsValid())
     return false;
 const String path = tmpDir(_T("scene.mvs"));
 ```
-
-## SFM Tests (`TestsSFM.h` / `TestsSFM.cpp`)
-
-All in `namespace SFM`. Called sequentially when `argv[1] == 1`.
-
-### Synthetic Scene Generator
-
-`SceneConfig` (line ~244) drives most SFM tests:
-- `CameraType`: PINHOLE or SPHERICAL
-- `PoseMode`: SIMPLE_TRANSLATION, RANDOM_POSES, CIRCULAR_ARRANGEMENT
-- `PerturbOptions`: Bitmask — PERTURB_POSES, PERTURB_POINTS, PERTURB_INTRINSICS, PERTURB_KEYPOINTS, PERTURB_PAIR_POSES, PERTURB_ALL
-- `GenerateTestScene()` creates a fully synthetic scene with configurable cameras, points, noise, and distortion
-
-### Test Catalog
-
-| Test | Purpose | Key Tolerance |
-|------|---------|---------------|
-| `VocabularyTreeTest()` | VocTree build/save/load/query roundtrip (RootSIFT-like + binary descriptors) | Top matches contain expected images |
-| `KnownPosesImportTest()` | frames.json/CSV pose import, intrinsics trust, duplicate and malformed-row handling | Unique images imported; invalid rows make no partial updates |
-| `KnownPosePairSelectionTest()` | Pose-guided selection with partial pose coverage | Unique candidate set includes the unposed image |
-| `AlignToPriorPosesTest()` | Sim(3) restoration of a transformed known-pose scene | Camera centers and rotations return to their prior frame |
-| `AlignToPriorPosesCollinearTest()` | Restoration of a straight-line capture (collinear centers) | Rotation-averaging fallback recovers the roll the centers cannot |
-| `BAPinholeReprojectionJacobianTest()` | Analytical vs AutoDiff Jacobian validation for pinhole BA | Gradient agreement |
-| `PipelineTest()` | 6-subtest BA suite: quaternion poses + pose covariance, spherical camera, focal refinement, radial distortion, GPS constraints, scene transform | Reprojection < 1.0 px; focal < 5%; k1/k2 < 0.01; covariance finite/PSD, one datum |
-| `GPSPriorPoseUncertaintyTest()` | GPS-prior BA on a geo-aligned scene: absolute (datum-free) pose covariance + missing-accuracy fallback | No gauge datum; all finite; mean position error < 0.2 m |
-| `PoseUncertaintyExportTest()` | Pose-quality report roundtrip: covariance recorded on the scene, CSV export re-read, ExportMVS image-ID preservation, `Scene::Transform` covariance mapping, `.sfm` serialization | 1 datum row; IDs match; Cov' = s²RCovRᵀ; save/load identical |
-| `TripletStarInitTest()` | 3-view initialization via `StarInitializer` with track building and intrinsic refinement | >75% tracks recovered; focal < 5%; k1/k2 < 0.01 |
-| `TwoViewTest()` | Epipolar geometry: essential/fundamental matrix, pose recovery, distortion roundtrip | Rotation < 0.1 rad; translation dot > 0.95; distortion reproj < 1e-4 |
-| `ReconstructTest()` | Full SFM on real images: import → AKAZE features → exhaustive matching → geometric filter → tracks → BA | 4 images loaded; BA converges; tracks non-empty |
-| `RotationEstimatorTest()` | Global rotation averaging (16 circular cameras, 1 disconnected) | Relative rotation < 5 deg |
-| `ScaleEstimatorTest()` | Global scale averaging from pairwise ratios (auto + fixed gauge) | Scale ratio error < 1e-4 |
-| `TranslationEstimatorTest()` | Global translation averaging from pairwise constraints | Translation error < 1e-4 |
-| `PairsWeightingTest()` | Spatial, connectivity, and triplet weight computation for image pairs | Spread > clumped; valid triplets > 0 |
-| `ViewGraphCalibratorTest()` | Focal length refinement via view graph (8 images, +30% perturbation) | Focal < 2% error |
-| `PairMatcherTest()` | Sequential matching mode (5 images, overlap=2, 10 expected pairs) | Exact pair count and membership |
-| `PreMatchTest()` | Pre-matching threshold filtering (3 images, manual descriptors) | Correct accept/reject per threshold |
-
-### Key Helpers
-
-- `GenerateRandomRotation()` / `GenerateRandomTranslation()` — synthetic pose generation
-- `ComputeTracksMeanReprojectionError()` — BA quality metric
-- `TriangulateTracks()` / `BuildTracks()` — track construction and triangulation
-- `ComputePairsWeights()` — pair importance scoring
-- `ComputeAngle()` — angle between rotation matrices
 
 ## MVS Test (`TestsMVS.h` / `TestsMVS.cpp`)
 
@@ -153,7 +109,7 @@ model (pinhole, Brown 5 and 8 coefficients, spherical) with and without observat
 written and loaded back; the size identity (v8 = v7 + 1 byte per camera + 1 flags byte without
 observations); `MVS::Scene` load/save of the models (Brown lens kept exactly, observations within
 1e-3 px), also through the native boost archive (interface -> native -> interface); `K'` identical
-between `UndistortedK`, the SfM `UndistortMaps::Init`, the map cache and the loaded image camera; a
+between `UndistortedK`, `UndistortMaps::Init`, the map cache and the loaded image camera; a
 standalone spherical `.dmap` loaded by `Scene::LoadDMAP` keeps the SPHERICAL model and its points at
 the stored range.
 
@@ -182,11 +138,10 @@ Tests facescene <scene.mvs> <gtFolder> <outFolder> <panoWidth> [faceSize]   # cu
 Each file defines its own log name:
 ```cpp
 DEFINE_LOG_NAME(lt, "Test    ")  // Tests.cpp
-DEFINE_LOG_NAME(lt, "TestSFM ")  // TestsSFM.cpp
 DEFINE_LOG_NAME(lt, "TestMVS ")  // TestsMVS.cpp
 DEFINE_LOG_NAME(lt, "TestSyn ")  // TestsSynthetic.cpp
 ```
 
 ## Build
 
-Links against both SFM and MVS libraries. `_DATA_PATH` is set at compile time to `${CMAKE_CURRENT_SOURCE_DIR}/data/`, so the test binary locates data files relative to the source tree. Installed to `${INSTALL_BIN_DIR}`.
+Links against the MVS library. `_DATA_PATH` is set at compile time to `${CMAKE_CURRENT_SOURCE_DIR}/data/`, so the test binary locates data files relative to the source tree. Installed to `${INSTALL_BIN_DIR}`.

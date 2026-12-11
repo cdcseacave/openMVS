@@ -145,11 +145,9 @@ public:
 	void ShowCameraInfoDialog(Window& window);
 	void ShowSelectionDialog(Window& window);
 	void ShowSavePromptDialog(Window& window);
-	void PromptOpenPoseQualityReport(Window& window); // prompt for and load a pose-quality CSV onto the active layer
 	static bool ShowOpenFileDialog(std::vector<String>& filenames);
 	static bool ShowSaveFileDialog(String& filename);
 	static bool ShowSaveImageDialog(String& filename);
-	static bool ShowOpenPoseQualityDialog(String& filename);
 	static bool ConfirmDiscardChanges(const Scene& scene, const char* action);
 	static bool ConfirmDiscardLayer(const Scene& scene, size_t layerIndex);
 

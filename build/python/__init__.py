@@ -16,10 +16,6 @@ re-exports the extension module's public API.
 Typical usage::
 
     import openmvs as ovs
-    sfm = ovs.SfMScene(max_threads=8)
-    sfm.reconstruct("path/to/images", ovs.ReconstructionConfig())
-    sfm.export_to_mvs("scene.mvs")
-
     mvs = ovs.Scene(max_threads=8)
     mvs.load("scene.mvs")
     mvs.dense_reconstruction()
@@ -92,38 +88,14 @@ if sys.platform == "win32":
 from .pyOpenMVS import *  # noqa: F401, F403, E402
 from .pyOpenMVS import (  # noqa: E402
     CameraModel,
-    ExportMVSConfig,
-    FeatureExtractionConfig,
-    FramesConvention,
-    ImportConfig,
-    MatchConfig,
-    PoseImportMode,
-    ROMA2Config,
-    ReconstructionConfig,
     ReconstructMeshParams,
     Scene,
-    SfMScene,
-    SphericalExport,
-    ViewGraphCalibratorConfig,
-    export_sfm_to_mvs,
     set_working_folder,
 )
 
 __all__ = [
     "CameraModel",
-    "ExportMVSConfig",
-    "FeatureExtractionConfig",
-    "FramesConvention",
-    "ImportConfig",
-    "MatchConfig",
-    "PoseImportMode",
-    "ROMA2Config",
-    "ReconstructionConfig",
     "ReconstructMeshParams",
     "Scene",
-    "SfMScene",
-    "SphericalExport",
-    "ViewGraphCalibratorConfig",
-    "export_sfm_to_mvs",
     "set_working_folder",
 ]

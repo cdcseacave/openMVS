@@ -61,7 +61,6 @@
     "nanoflann",
     "nlohmann-json",
     "pkgconf",
-    "poselib",
     "tiff",
     "tinyexif",
     "tinygltf",
@@ -85,31 +84,12 @@
         "portable-file-dialogs"
       ]
     },
-    "siftgpu": {
-      "description": "SiftGPU support in OpenMVS",
-      "dependencies": [
-        "siftgpu",
-        {
-          "name": "siftgpu",
-          "features": [
-            "egl"
-          ],
-          "platform": "!windows & !osx"
-        }
-      ]
-    },
     "cuda": {
       "description": "CUDA support for OpenMVS",
       "dependencies": [
         "cuda",
         {
           "name": "ceres",
-          "features": [
-            "cuda"
-          ]
-        },
-        {
-          "name": "siftgpu",
           "features": [
             "cuda"
           ]

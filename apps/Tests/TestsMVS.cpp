@@ -4118,7 +4118,7 @@ bool InterfaceV8Test()
 	}
 
 	// MVS::Scene load/save round trip: the models, the lens of the image files kept exactly, the
-	// observations in the undistorted frame and back; the K' rule identical between SfM and MVS
+	// observations in the undistorted frame and back; the K' rule identical everywhere
 	for (int bObservations = 0; bObservations < 2; ++bObservations) {
 		const Interface obj(MakeTestInterface(allModels, bObservations != 0));
 		const String fileName(tmpDir(String::FormatString("scene%d.mvs", bObservations)));
@@ -4146,14 +4146,14 @@ bool InterfaceV8Test()
 			}
 			if (camera.model != ICamera::BROWN)
 				continue;
-			// the camera every MVS consumer sees is K' of the one rule, the same the SfM undistortion uses
+			// the camera every MVS consumer sees is K' of the one rule
 			const cv::Size size((int)camera.width, (int)camera.height);
 			const KMatrix K(camera.K);
 			const BrownDistortion<REAL>& distortion = mvsCamera.lens.distortion;
 			const KMatrix Ku(UndistortedK(K, distortion, size));
-			UndistortMaps sfmMaps;
-			sfmMaps.Init(K, distortion, size, UNDISTORT_ALPHA);
-			if (!EqualMat(Ku, UndistortedK(K, distortion, size), 0) || !EqualMat(Ku, sfmMaps.K, 0) ||
+			UndistortMaps refMaps;
+			refMaps.Init(K, distortion, size, UNDISTORT_ALPHA);
+			if (!EqualMat(Ku, UndistortedK(K, distortion, size), 0) || !EqualMat(Ku, refMaps.K, 0) ||
 				!EqualMat(Ku, GetCameraUndistortMaps(K, distortion, size)->K, 0)) {
 				VERBOSE("ERROR: InterfaceV8Test: the undistorted camera K' differs between its users");
 				return false;

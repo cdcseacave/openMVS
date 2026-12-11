@@ -34,7 +34,7 @@ constexpr double UNDISTORT_ALPHA = 0.6;
 // camera matrix of the undistorted pinhole image of a Brown-distorted camera, same image size:
 // cv::getOptimalNewCameraMatrix with free scaling alpha in [0,1] (0: only valid pixels are kept,
 // 1: all source pixels are kept); K and size describe the source image; the one rule shared by
-// the SfM export, the MVS loader and the depth-map undistortion, deterministic for given inputs
+// the MVS loader and the depth-map undistortion, deterministic for given inputs
 MATH_API KMatrix UndistortedK(const KMatrix& K, const BrownDistortion<REAL>& distortion, const cv::Size& size, double alpha=UNDISTORT_ALPHA);
 
 // remap tables from an undistorted pinhole image to its Brown-distorted source image

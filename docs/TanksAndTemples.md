@@ -4,7 +4,7 @@ Best-performing OpenMVS configurations on the Tanks & Temples *training* set, an
 behind them. Screening runs at `--resolution-level 0` on the **six training scenes that can be
 reconstructed and scored here** - Truck (tau 5 mm), Ignatius (3 mm), Barn (10 mm), Caterpillar
 (5 mm), Meetingroom (10 mm) and Church (25 mm). Poses are frozen Metashape poses throughout, so
-these numbers isolate the dense pipeline; our own SfM is a separate arm.
+these numbers isolate the dense pipeline.
 
 ## Recommended settings
 

@@ -117,7 +117,6 @@ public:
 	MVS::IIndex minViews;
 	float userFontScale; // UI font scale
 	float cameraSize;
-	float uncertaintyEllipsoidScale; // multiplies the 1-sigma pose-uncertainty ellipsoid radii
 	CameraDisplayType cameraDisplayType;
 	bool showCameraLookAt;
 	bool useCameraJetColor; // camera color mode of new layers: jet by image order or solid (persisted)
@@ -132,7 +131,6 @@ public:
 	bool showMeshWireframe;
 	bool showMeshTextured;
 	bool showBounds; // draw the scene oriented bounding-box wireframe
-	bool showUncertaintyEllipsoids; // draw the per-camera pose-uncertainty ellipsoids (when loaded)
 	// Compare view (A|B): each layer renders only on its assigned side. Two flavors:
 	//  - swipe: both sides share the full-window projection and are separated by a
 	//    draggable divider (scissor), so aligned scenes match pixel-exact across it;

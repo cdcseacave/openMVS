@@ -1,5 +1,5 @@
 # Configure file for the OpenMVS package, defining the imported targets OpenMVS::Common,
-# OpenMVS::Math, OpenMVS::IO, OpenMVS::SFM, OpenMVS::MVS and the tools, and the variables:
+# OpenMVS::Math, OpenMVS::IO, OpenMVS::MVS and the tools, and the variables:
 #  OpenMVS_INCLUDE_DIRS - include directories
 #  OpenMVS_DEFINITIONS  - definitions to be used
 #  OpenMVS_LIBRARIES    - libraries to link against

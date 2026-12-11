@@ -3,16 +3,14 @@
 ## 1. Purpose and scope
 
 `libs/Math/Camera/` is the one implementation of the camera projection math of OpenMVS, shared by
-the SfM library, bundle adjustment, the Metashape importer, the MVS library and the PatchMatch
+the Metashape importer, the MVS library and the PatchMatch
 backends. It holds three models (pinhole, Brown-Conrady distortion, equirectangular spherical), the
 resampling between them (undistortion maps, depth-map undistortion, equirectangular to tangent
 faces). The scene-file camera description is in `libs/IO/Interface.h` (version 8).
 
-It does not hold the per-library camera classes: `SFM::PinholeCamera` / `SFM::SphericalCamera`
-(`libs/SFM/Camera.h`) and `MVS::Camera` / `MVS::Image` (`libs/MVS/Camera.h`, `Image.h`) keep their
+It does not hold the per-library camera classes: `MVS::Camera` / `MVS::Image` (`libs/MVS/Camera.h`, `Image.h`) keep their
 own state and call the models. The depth-map algorithms built on the models are described in
-`SphericalPatchMatch.md`; the SfM side of spherical cameras and the MVS scene loading in
-`SphericalCameraSupport.md`.
+`SphericalPatchMatch.md`.
 
 ## 2. Algorithm as implemented
 
@@ -61,8 +59,7 @@ own state and call the models. The depth-map algorithms built on the models are 
 ### Sharing: scalar templating, CUDA, Metal
 
 - Every model and `DistortBrown` is a template on the scalar type and written with Eigen fixed-size
-  types, so the same code runs on `double`/`float`, on `ceres::Jet` (bundle adjustment cost functors,
-  `libs/SFM/BundleAdjustmentCostFunctions.h`) and in CUDA. The including context provides Eigen,
+  types, so the same code runs on `double`/`float`, on `ceres::Jet` and in CUDA. The including context provides Eigen,
   `ASSERT` and `HOST_DEVICE` (`libs/Common/Config.h`, or `libs/MVS/CUDA/Maths.h` in `.cu` files).
 - The numeric constants of the code Ceres differentiates (`DistortBrown`, `Pinhole::Perspective`) are
   written in `ScalarOf<T>::type`, the plain scalar of `T` (the value type of a Jet): a constant Jet would
@@ -81,7 +78,7 @@ own state and call the models. The depth-map algorithms built on the models are 
 ### Resampling (`libs/Math/Camera/CameraUndistort.h/.cpp`)
 
 - `UndistortedK(K, distortion, size, alpha=UNDISTORT_ALPHA)`: `cv::getOptimalNewCameraMatrix` with free
-  scaling `alpha` (0.6 by default), same image size. The one rule shared by the SfM export, the MVS
+  scaling `alpha` (0.6 by default), same image size. The one rule shared by the MVS
   loader and the depth-map undistortion; deterministic for given inputs.
 - `UndistortMaps` (`Init`, `Remap`, `RemapDepth`): fixed-point remap tables from the undistorted image
   to the distorted source; `RemapDepth` interpolates only depths similar to the nearest one
@@ -94,7 +91,7 @@ own state and call the models. The depth-map algorithms built on the models are 
   (holders keep theirs alive).
 - `SphereCubeMap`: `MakeTangentFacesGeometry(numFaces, faceSize)` (4, 6, 8, 12 or
   20 faces, `IsSupportedNumFaces`) and `SphericalToTangentialFaces` (bilinear, wraps across the seam;
-  `Pixel8U`, `Pixel32F`), used by SfM feature extraction and the cube-map export.
+  `Pixel8U`, `Pixel32F`).
 
 ### Scene-file camera, Interface version 8 (`libs/IO/Interface.h`, `MVSI_PROJECT_VER 8`)
 
@@ -115,14 +112,6 @@ own state and call the models. The depth-map algorithms built on the models are 
 
 ### Users of the library
 
-- SfM: `PinholeCamera::GetModel()/GetDistortion()` and `SphericalCamera::GetModel()` (`libs/SFM/Camera.h`)
-  make `Project`, `Unproject`, `Distort`, `Undistort` thin wrappers (`libs/SFM/Camera.cpp`).
-- Bundle adjustment: `libs/SFM/BundleAdjustmentCostFunctions.h` (`ProjectPinhole`) evaluates
-  `Pinhole<T>::Perspective` and `DistortBrown` on Jets and applies `fx, fy, cx, cy` from the parameter
-  block in place (no `Pinhole` of Jets is built); the spherical angular residual takes its tangent basis
-  from `Spherical<double>`.
-- `SFM::Scene::UndistortImages` and `SFM::UndistortDepthMaps` (`libs/SFM/Scene.cpp`, `InterfaceMVS.cpp`)
-  use `UndistortMaps`; SfM feature extraction uses `SphereCubeMap`.
 - Importers pass the distortion through, with the feature observations of the sparse points:
   `InterfaceCOLMAP` maps SIMPLE_RADIAL, RADIAL, OPENCV and FULL_OPENCV to BROWN (the fisheye, FOV and
   thin-prism models are refused) and reads the observations from `images.bin/txt`; on export it writes a
@@ -136,10 +125,6 @@ own state and call the models. The depth-map algorithms built on the models are 
   `Spherical`; a BlocksExchange spherical photogroup has no `CameraModelType` and the angular focal
   length), and reads the BlocksExchange tie-point measurements as observations, mapped into the camera
   frame by `ObservationMap` (`libs/MVS/Image.h`).
-- SfM export (`SFM::ExportMVS`, `libs/SFM/InterfaceMVS.cpp`) writes Brown cameras natively with the
-  original image paths and no undistortion, unless `CreateStructure --undistort-extension` is set;
-  spherical cameras are written natively (`--spherical-export native`, default) or through the
-  cube-map bridge (`--spherical-export cubemap`). Details: `SphericalCameraSupport.md`.
 - MVS: `Scene::LoadInterface` (`libs/MVS/Scene.cpp`) keeps `model` and the Brown lens in
   `MVS::Platform::Camera`; for `BROWN` the camera `K` every consumer sees is
   `UndistortedK(lens.K, lens.distortion, lens.size)` (alpha 0.6). `Image::ReadPixels` remaps the image
@@ -175,8 +160,6 @@ own state and call the models. The depth-map algorithms built on the models are 
 | `UNDISTORT_ALPHA` | `CameraUndistort.h` | 0.6, fixed (not an option) |
 | cache budget | `CameraUndistort.cpp` (`CameraUndistortCache::budget`) | 1 GiB (~7 bytes per cached pixel) |
 | `Undistort` iterations / step tolerance | `BrownDistortion::Undistort` | 20 / 1e-12 |
-| `--spherical-export` | `CreateStructure` | `native` (`cubemap` for the bridge) |
-| `--undistort-extension` | `CreateStructure` | empty: Brown cameras exported natively |
 
 ## 4. Invariants
 
@@ -200,25 +183,16 @@ own state and call the models. The depth-map algorithms built on the models are 
 | Remap cost on load (ETH3D 6048x4032 JPEG) | 10.5-10.8 ms per image vs 108-121 ms decode; 34-43 ms once per camera for the maps |
 | ETH3D F1@2cm, native Brown vs undistorted-on-export (pipes / office ICP-refined) | 0.7068 vs 0.7043 / 0.3106 vs 0.3104 |
 | v7 to v8 file size | + one byte per camera + 1 |
-| SfM reconstruct-only on 12 scenes against the pre-model code (same matches) | identical registrations, points within 0.02 % (CasaBatllo within its run-to-run spread), equal reprojection errors, equal BA cost and time |
-| Spherical SfM from video against the pre-model code (`ExtractKeyframes` + `CreateStructure`, 91 keyframes) | 91/91 registered, 977k vs 981k points, reprojection 1.03 vs 1.01 px |
 
 ## 6. Rejected alternatives
 
 - Undistorting once into an on-disk cache folder: every app re-derives the same pixels from the maps,
   no disk state.
-- `K' = K` instead of `getOptimalNewCameraMatrix(alpha)`: the SfM export, the loader and the depth-map undistortion share one rule (alpha 0.6).
+- `K' = K` instead of `getOptimalNewCameraMatrix(alpha)`: the loader and the depth-map undistortion share one rule (alpha 0.6).
 - A flat side array of observations: costs a uint64 when unset and is awkward to index.
 - The spherical axis flip (Y-up): the Y-down frame is identical to the pinhole frame and mirror-free.
 
 ## 7. Open items
 
-- Spherical keypoints in `.sfm` projects extracted with the older half-pixel convention sit half a pixel off in
-  latitude in the current model (a spherical camera has no principal point to absorb it): such a project
-  reconstructs with a higher reprojection error and should be re-extracted.
 - InterfacePolycam still undistorts on its own instead of passing the distortion through.
 - Metal runs the hand mirror on Apple hardware only; it is checked there by `MetalModelMathTest`.
-- Nothing bounds the Brown coefficients in the SfM bundle adjustment (no parameter bounds, no check
-  after it), so BA can converge to a distortion that folds inside the image, typically in the corners
-  with few observations; `BrownDistortion::Undistort` (Newton) ASSERTs a positive Jacobian
-  determinant and does not handle such a fold.

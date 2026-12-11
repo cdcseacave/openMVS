@@ -60,8 +60,6 @@
 // Apple Metal compute backend
 #cmakedefine _USE_METAL
 
-// SiftGPU feature extractor (CUDA and/or OpenGL)
-#cmakedefine _USE_SIFTGPU
 
 // Fast float to int support
 #cmakedefine _USE_FAST_FLOAT2INT

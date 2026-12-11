@@ -75,7 +75,7 @@
 // archive size down and provide a user-defined `boost::throw_exception` in
 // libs/Common/Common.cpp. In shared builds that approach is fragile across
 // DLL boundaries (forward decls in boost headers don't carry dllexport, so
-// SFM/MVS can't link the user-defined version), and there is no archive-size
+// MVS can't link the user-defined version), and there is no archive-size
 // concern, so let boost use its native exception path. The OPENMVS_SHARED
 // macro is defined globally via CMake when BUILD_SHARED_LIBS=ON.
 #ifndef OPENMVS_SHARED

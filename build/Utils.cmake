@@ -981,7 +981,7 @@ endfunction()
 # extra CMake flags so OpenCV's videoio links against the system FFmpeg
 # (apt's libav*-dev) via pkg-config instead of vcpkg compiling its hermetic
 # `ffmpeg` port (a 30+ minute build otherwise unavoidable just to support
-# cv::VideoCapture in KeyframeExtractor).
+# cv::VideoCapture).
 #
 # Avoids carrying the full upstream opencv4 port (~22 files, 700+ lines,
 # version-tied patches) inside this repo: when the user bumps VCPKG_COMMIT

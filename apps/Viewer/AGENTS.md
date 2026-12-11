@@ -95,28 +95,6 @@ panorama, depth tested with the scene; in its camera view mode it is drawn over 
 keeps its field of view with the navigation target next to the center, so dragging looks around inside
 the panorama. Every projection of a scene point into an image goes through its model-aware `MVS::Camera`.
 
-### Pose-Uncertainty Ellipsoids
-`Scene::LoadPoseUncertainty(csv)` (triggered by `--pose-quality-file`) parses a CreateStructure
-pose-quality report, matches rows to scene images by ID (`scene.images[image.idx].ID` — preserved
-from the SFM scene by ExportMVS), and fills the active `Layer::cameraUncertainty` array (per
-VIEWER-image index). Visible layers with reports are rendered together.
-`UploadUncertaintyEllipsoids` eigen-decomposes each 3x3 position covariance into an oriented
-solid (triangulated UV-sphere) ellipsoid at the camera center, scaled by
-`cameraUncertaintyAutoScale * Window::uncertaintyEllipsoidScale` (scene auto-fit base times the user
-slider) and colored via the jet colormap normalized to the 95th-percentile sigma
-(`Layer::cameraUncertaintyNorm`). It is drawn by `ellipsoidShader` (lit head-light shading + per-vertex color)
-as a translucent surface — blended, depth-tested but not depth-writing, so the camera frustum at the
-center stays visible. `LoadPoseUncertainty` AUTO-SETS `cameraUncertaintyAutoScale` — kept SEPARATE from
-the user-facing `Window::uncertaintyEllipsoidScale` (which multiplies it, defaulting to x1) so the
-deferred ImGui-ini load of that persisted slider cannot clobber the auto-fit — so the MEDIAN
-ellipsoid's largest axis is ~3% of the scene bbox diagonal (`Camera::GetSceneSize().norm()`) — raw
-sigmas are world-units and would otherwise render sub-pixel (tiny sigma) or scene-spanning (no-GPS
-needle covariances); it logs matched/drawable/datum counts + the chosen scale via DEBUG. NOTE
-`Pixel32F::gray2color(0)` is RED
-and `(1)` is BLUE — pass `1 - value` for blue = good / red = bad ramps. Gauge-datum entries have zero
-covariance (nothing drawn; the selection overlay labels them "reference"). UI: checkbox + log-scale
-magnification slider in Render Settings; per-axis sigmas shown for the selected camera.
-
 ### UBO Layout (std140)
 - **ViewProjection**: `view`, `projection`, `viewProjection` (mat4) + `cameraPos` (vec3)
 - **Lighting**: `lightDirection` (vec3), `lightIntensity` (float), `lightColor` (vec3), `ambientStrength` (float), `ambientColor` (vec3)
@@ -135,10 +113,10 @@ Visible meshes are packed into shared GPU buffers. `meshFaceCounts` stores cumul
 
 Camera synchronization (`Window::compareSyncCameras`, default on) renders both sides from the same `Camera` object, so the views cannot drift apart. Unchecking it copies the current view into a second camera (`Window::cameraB`, driven by a second `ArcballControls`) and routes mouse input to the camera of the viewport under the cursor — the side is latched at button-press (`compareDragSide`) so a drag crossing the divider never switches cameras mid-gesture, and cursor positions are normalized into the side's viewport NDC. The main `camera` always renders the ACTIVE layer's side (poses are swapped when the active layer changes sides, see `Window::UpdateCompareState`), which keeps every active-layer interaction (selection, bbox edit, camera view mode, overlays) on the main camera and thus correct by construction; `Window::GetSize()` reports the framebuffer size independently of the (possibly half-window) camera viewport size.
 
-Per-layer GPU buffer sub-ranges (points, normals, camera EBO point/line blocks, ellipsoid slots, per-sub-mesh layer IDs) make the filtered passes cheap draw-call subsets, with no re-upload when sides change. Active-layer extras (selection, bounds, bbox gizmos, image overlay) draw only in the pass showing the active layer; `PickPrimitiveAt` restricts the pick pass to the layers displayed under the cursor and rasterizes it with that side's camera and viewport. Side assignment lives in `Layer::compareRight` (Layers panel A/B buttons; enabling compare defaults the active layer to A, the rest to B; switching between swipe and split keeps the assignment).
+Per-layer GPU buffer sub-ranges (points, normals, camera EBO point/line blocks, per-sub-mesh layer IDs) make the filtered passes cheap draw-call subsets, with no re-upload when sides change. Active-layer extras (selection, bounds, bbox gizmos, image overlay) draw only in the pass showing the active layer; `PickPrimitiveAt` restricts the pick pass to the layers displayed under the cursor and rasterizes it with that side's camera and viewport. Side assignment lives in `Layer::compareRight` (Layers panel A/B buttons; enabling compare defaults the active layer to A, the rest to B; switching between swipe and split keeps the assignment).
 
 ### Layer Alignment
-`Scene::AlignLayersToActive()` moves every other layer onto the active layer with a similarity transform (`SimilarityTransform` + `DecomposeSimilarityTransform` from libs/Math, applied via `MVS::Scene::Transform`) estimated from camera centers matched by photo file name, falling back to the preserved SFM image ID. Requires ≥3 shared cameras per layer; aligned layers are marked dirty and all render data is re-uploaded while the current viewpoint is kept.
+`Scene::AlignLayersToActive()` moves every other layer onto the active layer with a similarity transform (`SimilarityTransform` + `DecomposeSimilarityTransform` from libs/Math, applied via `MVS::Scene::Transform`) estimated from camera centers matched by photo file name, falling back to the preserved image ID. Requires ≥3 shared cameras per layer; aligned layers are marked dirty and all render data is re-uploaded while the current viewpoint is kept.
 
 ## Shader System
 
@@ -233,8 +211,6 @@ The mesh workflows (ReconstructMesh, RefineMesh, TextureMesh) support pinhole ca
 -i, --input-file      MVS project file (positional)
 -l, --layer-file      Additional scene/geometry layer (repeatable)
 -g, --geometry-file   Mesh/point-cloud to override existing geometry
-    --pose-quality-file  Pose-quality CSV (CreateStructure --export-pose-quality) shown as
-                         per-camera uncertainty ellipsoids
 -o, --output-file     Output filename for saving
     --export-type     Export format: ply or obj
     --archive-type    Project format: -1=interface, 0=text, 1=binary, 2=compressed
