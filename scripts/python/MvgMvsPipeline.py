@@ -3,10 +3,8 @@
 """
 This script is for an easy use of OpenMVS, with optional OpenMVG or COLMAP frontends
 
-By default the script runs the fully native OpenMVS pipeline (`CreateStructure`
-for sparse SfM, then dense / mesh / refine / texture). The OpenMVG and COLMAP
-binaries are only consulted when a preset that needs them is selected — they
-do not have to be installed for the default `NATIVE` preset.
+The OpenMVG and COLMAP binaries are only consulted when a preset that needs
+them is selected.
 
 Example usage:
   python3 MvgMvs_Pipeline.py [-h]
@@ -20,7 +18,6 @@ Example usage:
     [--15 15 [15 ...]] [--16 16 [16 ...]] [--17 17 [17 ...]]
     [--18 18 [18 ...]] [--19 19 [19 ...]] [--20 20 [20 ...]]
     [--21 21 [21 ...]] [--22 22 [22 ...]] [--23 23 [23 ...]]
-    [--24 24 [24 ...]] [--25 25 [25 ...]]
 
 Photogrammetry reconstruction with these steps:
     0. Intrinsics analysis             openMVG_main_SfMInit_ImageListing
@@ -47,8 +44,6 @@ Photogrammetry reconstruction with these steps:
     21. Texture the mesh               TextureMesh
     22. Estimate disparity-maps        DensifyPointCloud
     23. Fuse disparity-maps            DensifyPointCloud
-    24. Sparse reconstruction (native) CreateStructure
-    25. Extract video keyframes        ExtractKeyframes (auto-inserted when input_dir is a video file)
 
 Positional arguments:
   input_dir                 the directory which contains the pictures set.
@@ -58,7 +53,6 @@ Optional arguments:
   -h, --help                show this help message and exit
   --steps STEPS [STEPS ...] steps to process
   --preset PRESET           steps list preset in
-                            NATIVE = [24, 18, 19, 20, 21]
                             SEQUENTIAL = [0, 1, 2, 3, 4, 5, 11, 18, 19, 20, 21]
                             GLOBAL = [0, 1, 2, 3, 4, 6, 11, 18, 19, 20, 21]
                             MVG_SEQ = [0, 1, 2, 3, 4, 5, 7, 8, 9, 11]
@@ -67,7 +61,7 @@ Optional arguments:
                             COLMAP = [12, 13, 14, 15, 16, 17]
                             MVS = [18, 19, 20, 21]
                             MVS_SGM = [22, 23]
-                            default : NATIVE
+                            default : SEQUENTIAL
 
 Passthrough:
   Option to be passed to command lines (remove - in front of option names)
@@ -166,8 +160,7 @@ def count_db_gps_priors(db_path):
 
 # Try to find openMVG, COLMAP, and openMVS binaries in PATH.
 # Missing entries are deferred — we only prompt for binaries actually used by
-# the resolved step list (see ensure_binaries() below). This keeps the default
-# native-SfM run usable without OpenMVG or COLMAP installed.
+# the resolved step list (see ensure_binaries() below).
 OPENMVG_BIN = whereis("openMVG_main_SfMInit_ImageListing")
 COLMAP_BIN = whereis("colmap")
 OPENMVS_BIN = whereis("ReconstructMesh")
@@ -175,8 +168,7 @@ OPENMVS_BIN = whereis("ReconstructMesh")
 CAMERA_SENSOR_DB_FILE = "sensor_width_camera_database.txt"
 CAMERA_SENSOR_DB_DIRECTORY = find(CAMERA_SENSOR_DB_FILE) or ''
 
-PRESET = {'NATIVE': [24, 18, 19, 20, 21],
-          'SEQUENTIAL': [0, 1, 2, 3, 4, 5, 11, 18, 19, 20, 21],
+PRESET = {'SEQUENTIAL': [0, 1, 2, 3, 4, 5, 11, 18, 19, 20, 21],
           'GLOBAL': [0, 1, 2, 3, 4, 6, 11, 18, 19, 20, 21],
           'MVG_SEQ': [0, 1, 2, 3, 4, 5, 7, 8, 9, 11],
           'MVG_GLOBAL': [0, 1, 2, 3, 4, 6, 7, 8, 9, 11],
@@ -185,7 +177,7 @@ PRESET = {'NATIVE': [24, 18, 19, 20, 21],
           'MVS': [18, 19, 20, 21],
           'MVS_SGM': [22, 23]}
 
-PRESET_DEFAULT = 'NATIVE'
+PRESET_DEFAULT = 'SEQUENTIAL'
 
 # HELPERS for terminal colors
 BLACK, RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN, WHITE = range(8)
@@ -315,13 +307,7 @@ class StepsStore:
              ["scene.mvs", "--dense-config-file", "Densify.ini", "--fusion-mode", "-1", "-w", "\"%mvs_dir%\""]],
             ["Fuse disparity-maps",          # 23
              os.path.join(OPENMVS_BIN, "DensifyPointCloud"),
-             ["scene.mvs", "--dense-config-file", "Densify.ini", "--fusion-mode", "-2", "-w", "\"%mvs_dir%\""]],
-            ["Sparse reconstruction (native SfM)",  # 24
-             os.path.join(OPENMVS_BIN, "CreateStructure"),
-             ["-s", "%input_dir%", "-o", "scene.sfm", "--export-mvs", "scene.mvs", "--extract-colors", "1", "-w", "\"%mvs_dir%\""]],
-            ["Extract video keyframes",      # 25
-             os.path.join(OPENMVS_BIN, "ExtractKeyframes"),
-             ["-i", "%input_dir%", "-o", "scene_keyframes.sfm", "-d", "keyframes", "-w", "\"%mvs_dir%\""]]
+             ["scene.mvs", "--dense-config-file", "Densify.ini", "--fusion-mode", "-2", "-w", "\"%mvs_dir%\""]]
             ]
 
     def __getitem__(self, indice):
@@ -355,11 +341,11 @@ class StepsStore:
 
 
 # Step number -> toolchain whose bin folder must be prompted for if missing.
-# Used by ensure_binaries() so the default NATIVE preset does not have to ask
+# Used by ensure_binaries() so a run does not have to ask
 # for OpenMVG or COLMAP folders when only OpenMVS steps will run.
 OPENMVG_STEPS = set(range(0, 12))   # 0..11
 COLMAP_STEPS = set(range(12, 17))   # 12..16
-OPENMVS_STEPS = set(range(17, 26))  # 17..25
+OPENMVS_STEPS = set(range(17, 24))  # 17..23
 
 
 def _peek_steps_list():
@@ -484,24 +470,6 @@ if not NATIVE_ONLY:
 # Update directories in steps commandlines
 STEPS.apply_conf(CONF)
 
-
-# Video container extensions auto-routed through ExtractKeyframes (step 25)
-# when the input is a single file rather than a folder of images.
-VIDEO_EXTS = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.mpg', '.mpeg', '.wmv', '.3gp', '.ts'}
-
-
-def is_video_input(path):
-    return os.path.isfile(path) and os.path.splitext(path)[1].lower() in VIDEO_EXTS
-
-
-# Auto-promote a video input to ExtractKeyframes → CreateStructure (only the
-# native SfM step understands a .sfm produced by ExtractKeyframes; for OpenMVG
-# / COLMAP frontends we leave the steps untouched and let them fail clearly).
-if is_video_input(CONF.input_dir) and 24 in CONF.steps and 25 not in CONF.steps:
-    print("# Video input detected — auto-inserting ExtractKeyframes (step 25) before CreateStructure")
-    CONF.steps = list(CONF.steps)
-    CONF.steps.insert(CONF.steps.index(24), 25)
-    STEPS.replace_opt(24, CONF.input_dir, "scene_keyframes.sfm")
 
 # WALK
 print("# Using input dir:  %s" % CONF.input_dir)

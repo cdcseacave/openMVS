@@ -1,99 +1,20 @@
-Next a usage example of the available modules is presented. The walkthrough uses the [Sceaux Castle](https://github.com/openMVG/ImageDataset_SceauxCastle) images, reconstructed end-to-end with the **native OpenMVS pipeline** — sparse Structure-from-Motion (`CreateStructure`), dense reconstruction, meshing, refinement and texturing — without any external SfM dependency. If you prefer another SfM solver (OpenMVG, COLMAP, Metashape, Polycam, …), the corresponding importers are documented in the *Convert SfM scene* sections further down. All output presented here is the original output obtained automatically by the `OpenMVS` pipeline, with no manual manipulation of the results. Pre-built binaries for Windows x64 (with and without CUDA), Ubuntu x64 and macOS arm64 are attached to every tagged release on the [OpenMVS releases page](https://github.com/cdcseacave/openMVS/releases/latest).
+Next a usage example of the available modules is presented. The walkthrough uses the [Sceaux Castle](https://github.com/openMVG/ImageDataset_SceauxCastle) images. The camera poses and the sparse point-cloud come from an SfM solver (OpenMVG, COLMAP, Metashape, Polycam, …); the corresponding importers are documented in the *Convert SfM scene* sections further down. All output presented here is the original output obtained automatically by the `OpenMVS` pipeline, with no manual manipulation of the results. Pre-built binaries for Windows x64 (with and without CUDA), Ubuntu x64 and macOS arm64 are attached to every tagged release on the [OpenMVS releases page](https://github.com/cdcseacave/openMVS/releases/latest).
 
 All `OpenMVS` binaries support some command line parameters, which are explained in detail if executed with no parameters or with `-h`.
 
 <details>
-<summary><strong>Extract Keyframes from a Video</strong></summary>
-
-When starting from video (for example a 360° tour, a drone flyover, or any hand-held capture), the `ExtractKeyframes` module selects a stable, well-spaced subset of frames and writes them out together with a native `.sfm` project containing the initial calibration, per-frame features and the pairwise matches discovered during keyframe selection — so the next step does not have to redo any of that work:
-
-```
-ExtractKeyframes -i input.mp4 -o scene_keyframes.sfm -d keyframes
-```
-
-Notable options:
-
-- `--overlap-threshold` (default `0.85`) — minimum feature-overlap kept between two consecutive keyframes.
-- `--detector-type` (`SIFT` | `AKAZE` | `ORB` | `SIFTGPU`, default `SIFT`) — feature detector used for the overlap estimation.
-- `--focal-length` (default `0`, auto-calibrate) — known focal length in pixels; the module will auto-calibrate from the fundamental matrices when left at `0`.
-- `--camera-type` (`0` pinhole, `1` spherical, default `0`) — set to `1` for equirectangular 360° video.
-- `--cubemap-faces` (`4`, `6`, `8`, `12` or `20`, default `6`) — number of tangent-pinhole faces used internally for feature extraction on spherical frames.
-- `--blur-size` (default `0`, disabled) — Gaussian kernel applied to the optical-flow image to reject motion-blurred frames.
-- `--refine-calibration` (`0` disabled, `1` two-view, `2` three-view, `3` view-graph; default `3`) — level of intrinsic refinement performed during matching.
-
-Running the native SfM step (see next section) on the resulting `.sfm` produces the sparse reconstruction shown below — the keyframe camera frustums and the triangulated sparse cloud are visualized together:
-
-```
-CreateStructure -s scene_keyframes.sfm -o scene.sfm --export-mvs scene.mvs --extract-colors 1
-```
-
-![keyframe-driven sparse reconstruction](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_keyframes.jpg)
-
-</details>
-
-<details>
-<summary><strong>Sparse Reconstruction with Native SfM</strong></summary>
-
-From either the keyframes produced above or any folder / semicolon-separated list of still images, the `CreateStructure` module performs a full incremental SfM and writes a sparse reconstruction. The `--export-mvs` option additionally writes a ready-to-consume `.mvs` project for the downstream dense-reconstruction step, and `--extract-colors` samples the input images to attach a per-point color to the sparse cloud (needed for any sparse-cloud visualization):
-
-```
-CreateStructure -s images_folder -o scene.sfm --export-mvs scene.mvs --extract-colors 1
-```
-
-![native sparse reconstruction](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_sparse.jpg)
-
-When the input is a `.sfm` produced by `ExtractKeyframes` or `CreateStructure` with feature extraction and matching only, point `--source` at that file directly: `CreateStructure` loads the saved features and pair matches and skips re-detection.
-
-Notable options:
-
-- `--detector-type` (default `SIFTGPU`) — feature detector; same choices as above.
-- `--match-mode` (`-1` skip, `0` exhaustive, `1` vocabulary, `2` sequential; default `1`) — pairwise-matching strategy.
-- `--match-sequence-overlap` (default `3`) — sequence overlap when using sequential matching.
-- `--vocab-max-pairs` (default `50`) — maximum pairs per image for vocabulary-tree matching.
-- `--import-poses-csv` (default `poses.csv`) with `--import-poses-mode` (`0` none, `1` all, `2` extrinsics only, `3` positions only) — seed the reconstruction from a CSV of known poses.
-- `--export-poses-csv` — write the recovered poses alongside the scene.
-- `--import-openmvg-dir` / `--export-openmvg-dir` — interoperate with OpenMVG feature files.
-- `--focal-length` (default `0`, disabled) and `--default-focal-ratio` (default `1.2`, used as `ratio * max(width,height)` when the focal length is unknown) — intrinsic overrides.
-- `--extract-colors` (default `false`) — attach image colors to the reconstructed sparse points.
-
-</details>
-
-<details>
-<summary><strong>End-to-End Pipeline: Video &rarr; Textured Mesh</strong></summary>
-
-A complete reconstruction starting from a 360° video file:
-
-```
-ExtractKeyframes -i pano.mp4 -o scene_keyframes.sfm -d frames --camera-type 1
-CreateStructure -s scene_keyframes.sfm -o scene.sfm --export-mvs scene.mvs --extract-colors 1
-DensifyPointCloud scene.mvs
-ReconstructMesh scene_dense.mvs -p scene_dense.ply
-TextureMesh scene_dense.mvs -m scene_dense_mesh.ply
-```
-
-![spherical untextured mesh](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_spherical_dense_mesh.jpg)
-![spherical reconstruction result](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_spherical_dense.jpg)
-
-Equirectangular images and video are supported end-to-end: the SfM stage processes them natively, and the downstream MVS modules receive an automatic six-face cube-map projection — no manual flat-panorama unwrapping is needed.
-
-</details>
-
-<details>
 <summary><strong><code>MvgMvsPipeline.py</code> &mdash; end-to-end one-shot helper (optional)</strong></summary>
 
-The bundled [script](https://github.com/cdcseacave/openMVS/blob/master/scripts/python/MvgMvsPipeline.py) chains a sparse SfM frontend with the full `OpenMVS` dense → mesh → refine → texture pipeline in a single command. Three frontends are supported — the **native OpenMVS** `CreateStructure` (default), **OpenMVG** (incremental or global), and **COLMAP** — selectable through `--preset`. The script auto-discovers `CreateStructure` / `ReconstructMesh` in `PATH` (`OpenMVS`), `openMVG_main_SfMInit_ImageListing` (`OpenMVG`) and `colmap` (`COLMAP`), and only prompts for the folders it cannot find **and** that are actually needed by the chosen preset — so the default native run does not require OpenMVG or COLMAP to be installed.
-
-Default run — native OpenMVS SfM followed by the full OpenMVS dense / mesh / refine / texture pipeline. When `<input>` is a single video file (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm`, …) instead of an image folder, the script automatically prepends an `ExtractKeyframes` step and points `CreateStructure` at the resulting `scene_keyframes.sfm` so the keyframe-time features and matches are reused:
+The bundled [script](https://github.com/cdcseacave/openMVS/blob/master/scripts/python/MvgMvsPipeline.py) chains a sparse SfM frontend with the full `OpenMVS` dense → mesh → refine → texture pipeline in a single command. Two frontends are supported — **OpenMVG** (incremental or global, default) and **COLMAP** — selectable through `--preset`. The script auto-discovers `ReconstructMesh` in `PATH` (`OpenMVS`), `openMVG_main_SfMInit_ImageListing` (`OpenMVG`) and `colmap` (`COLMAP`), and only prompts for the folders it cannot find **and** that are actually needed by the chosen preset.
 
 ```
-python MvgMvsPipeline.py <images_folder_or_video> <output_folder>
+python MvgMvsPipeline.py <images_folder> <output_folder>
 ```
 
 Use `--preset` to switch frontend or skip stages. The built-in presets are:
 
 | Preset | Frontend → backend |
 |---|---|
-| `NATIVE` *(default)* | Native OpenMVS `CreateStructure` → OpenMVS dense / mesh / refine / texture |
 | `SEQUENTIAL` | OpenMVG incremental SfM → OpenMVS dense / mesh / refine / texture |
 | `GLOBAL` | OpenMVG global SfM → OpenMVS dense / mesh / refine / texture |
 | `COLMAP_MVS` | COLMAP feature extraction / matching / mapper / undistort → OpenMVS dense / mesh / refine / texture |
@@ -105,10 +26,8 @@ Use `--preset` to switch frontend or skip stages. The built-in presets are:
 Examples:
 
 ```
-# Native SfM + full OpenMVS backend (default)
 python MvgMvsPipeline.py <images_folder> <output_folder>
 
-# Drive the full chain through COLMAP instead of the native SfM
 python MvgMvsPipeline.py <images_folder> <output_folder> --preset COLMAP_MVS
 
 # Drive the full chain through OpenMVG (incremental SfM)
@@ -173,7 +92,7 @@ A typical sparse point-cloud and camera poses obtained by the previous steps wil
 
 ![sparse point-cloud](https://github.com/cdcseacave/openMVS_sample/blob/master/Sparse.jpg)
 
-`Viewer` module can be used to visualize any `OpenMVS` scene file (`MVS` project, `SFM` sparse reconstruction, or individual `DMAP` depth-map) or geometry file (`PLY`, `OBJ`, `OFF`, `GLTF`, `GLB`). The viewer expects the input file either on the command line or to drag & drop it inside the viewer window. `Viewer` is used to create all the screenshots below.
+`Viewer` module can be used to visualize any `OpenMVS` scene file (`MVS` project or individual `DMAP` depth-map) or geometry file (`PLY`, `OBJ`, `OFF`, `GLTF`, `GLB`). The viewer expects the input file either on the command line or to drag & drop it inside the viewer window. `Viewer` is used to create all the screenshots below.
 
 The output of each `OpenMVS` module is displayed by default both on the console and stored in a `LOG` file. Example of the generated `LOG` files can also be found at [OpenMVS_sample](https://github.com/cdcseacave/openMVS_sample).
 
@@ -331,7 +250,7 @@ Viewer [--input-file|-i] scene.mvs
 
 The input file (or any of the supported formats listed below) can be passed on the command line or dragged and dropped onto the viewer window at any time.
 
-**Supported input formats:** `.mvs` (native scene), `.sfm` (native SfM project), `.dmap` (single depth-map), `.ply`, `.obj`, `.gltf`, `.glb`.
+**Supported input formats:** `.mvs` (native scene), `.dmap` (single depth-map), `.ply`, `.obj`, `.gltf`, `.glb`.
 
 **Viewer-specific CLI options:**
 
