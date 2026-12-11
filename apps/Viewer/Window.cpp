@@ -895,7 +895,7 @@ void Window::HandleFileDrop(int count, const char** paths) {
 		String filename(paths[0]);
 		// Check file extension to determine if it's a scene or geometry file
 		String ext = Util::getFileExt(filename).ToLower();
-		if (ext == ".mvs" || ext == ".sfm" || ext == ".dmap") {
+		if (ext == ".mvs" || ext == ".dmap") {
 			// Scene file
 			String geometryFilename;
 			if (count > 1) {

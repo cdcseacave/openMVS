@@ -669,8 +669,8 @@ macro(optimize_default_compiler_settings)
 
 	  # Multi-process compilation: spawns one cl.exe child per core to compile TUs of
 	  # a single vcxproj in parallel. Without this, ClCompile runs TUs serially and
-	  # MSBuild's /m parallelism is wasted on projects with many sources (SFM: 31 .cpp,
-	  # MVS: 19, Viewer: 15). Huge win on full project builds.
+	  # MSBuild's /m parallelism is wasted on projects with many sources
+	  # (MVS: 19 .cpp, Viewer: 15). Huge win on full project builds.
 	  # NOTE: /MP alone is enough; do NOT combine with /cgthreads>1, as /MP * /cgthreads
 	  # oversubscribes the CPU (e.g. 24 cl.exe * 8 threads on a 16-core box -> thrash).
 	  set(BUILD_EXTRA_FLAGS "${BUILD_EXTRA_FLAGS} /MP")
@@ -1017,7 +1017,7 @@ endfunction()
 # extra CMake flags so OpenCV's videoio links against the system FFmpeg
 # (apt's libav*-dev) via pkg-config instead of vcpkg compiling its hermetic
 # `ffmpeg` port (a 30+ minute build otherwise unavoidable just to support
-# cv::VideoCapture in KeyframeExtractor).
+# cv::VideoCapture).
 #
 # Avoids carrying the full upstream opencv4 port (~22 files, 700+ lines,
 # version-tied patches) inside this repo: when the user bumps VCPKG_COMMIT

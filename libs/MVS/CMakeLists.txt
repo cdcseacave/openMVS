@@ -83,21 +83,15 @@ endif()
 TARGET_LINK_LIBRARIES(MVS PUBLIC Common Math IO CGAL::CGAL ${CERES_LIBRARIES})
 
 if(OpenMVS_USE_PYTHON)
-	# SFM-side wrapper lives in libs/SFM/PythonWrapper.cpp; compile it into the
-	# same pyOpenMVS module so a single .pyd exposes both Scene (MVS) and
-	# SfMScene (SFM) without juggling two extension modules.
-	GET_FILENAME_COMPONENT(PATH_SFMPythonWrapper_cpp
-		${CMAKE_CURRENT_SOURCE_DIR}/../SFM/PythonWrapper.cpp ABSOLUTE)
 	# Create the Python wrapper
 	cxx_library_with_type(pyOpenMVS "Libs" "SHARED" "${cxx_default}"
 		${PATH_PythonWrapper_cpp}
-		${PATH_SFMPythonWrapper_cpp}
 	)
 	# Link its dependencies; CUDA_ARCHITECTURES intentionally not set here so
 	# pyOpenMVS inherits the global CMAKE_CUDA_ARCHITECTURES (defaulted to
 	# "native" by the root CMakeLists when undefined) and respects any
 	# -DCMAKE_CUDA_ARCHITECTURES=... the user or toolchain provides.
-	TARGET_LINK_LIBRARIES(pyOpenMVS PRIVATE MVS SFM)
+	TARGET_LINK_LIBRARIES(pyOpenMVS PRIVATE MVS)
 	# Output as a Python extension module: no "lib" prefix, ".pyd" suffix on
 	# Windows so the standard `import pyOpenMVS` machinery loads it directly.
 	SET_TARGET_PROPERTIES(pyOpenMVS PROPERTIES PREFIX "")
