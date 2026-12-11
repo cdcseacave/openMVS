@@ -9,12 +9,6 @@ code with hipcc for AMD GPUs through ROCm. There is no HIP copy of any kernel; e
 the CUDA code reaches AMD GPUs with it. The Apple GPUs keep their own Metal port, which exists only because
 the Metal Shading Language cannot compile the CUDA sources.
 
-Scope: everything `_USE_CUDA` enables (densify, confidence recalibration, mesh refinement), Linux with ROCm 7
-or newer. Out of scope: SiftGPU's CUDA backend and the Ceres CUDA solvers, which are NVIDIA libraries (a HIP
-build does not ask vcpkg for them): SiftGPU then runs its GLSL backend, its CUDA extraction and the GPU
-matching branch being gated on SiftGPU's own `SIFTGPU_CUDA`, and the Ceres CUDA solver selection
-(`GlobalPositioning.cpp`) is compiled out.
-
 ## 2. Design as implemented
 
 ### One source, a typed shim instead of the CUDA headers
@@ -68,7 +62,7 @@ equirectangular views keep normalized coordinates, wrapping the columns and clam
 ### Build
 
 `OpenMVS_USE_HIP` (`CMakeLists.txt`) turns `OpenMVS_USE_CUDA` off before the vcpkg feature list (no CUDA
-toolkit, SiftGPU-CUDA or Ceres-CUDA is requested), enables the `HIP` language, finds `hip` and `hiprand`
+toolkit or Ceres-CUDA is requested), enables the `HIP` language, finds `hip` and `hiprand`
 (linked as `hip::host` and `hip::hiprand`: `hip::device` would put `-x hip` on every host `.cpp`), and sets
 `_USE_HIP` and `_USE_CUDA`. `libs/MVS/CMakeLists.txt` compiles the `.cu` files as `LANGUAGE HIP`. The targets
 are `CMAKE_HIP_ARCHITECTURES` (ex. `gfx1100;gfx1201`), no default is hard-coded (left unset, CMake takes the
@@ -91,7 +85,7 @@ compile fails; ROCm 7.13 compiles `-O0`. With the option off the CUDA configure 
 | HIP build, Linux, ROCm 7.13 (user-space wheels), gfx1100;gfx1201, Release | every library and app compiles and links; the GPU sources warn only on ignored `[[nodiscard]]` `hipError_t` returns |
 | HIP Debug build (host `-g -O0`), ROCm 7.2 (clang 22) and 7.13 (clang 23), gfx1100;gfx1201 | the three `.cu` files compile; without the device `-O1`, ROCm 7.2 rejects `SceneRefineCUDA.cu` |
 | HIP build without an AMD GPU | `DensifyPointCloud` reports no device and densifies on the CPU |
-| Radeon RX 9070 (gfx1201, wave32), ROCm 7.2, Release and Debug | `Tests 0/1/2` exit 0, no `[ASSERT]`; the GPU refinement ends at 1.0001x the CPU's RMS; `apps/Tests/data` bit-identical over two runs; SfM with SiftGPU (GLSL) and CPU matching runs |
+| Radeon RX 9070 (gfx1201, wave32), ROCm 7.2, Release and Debug | `Tests 0/1/2` exit 0, no `[ASSERT]`; the GPU refinement ends at 1.0001x the CPU's RMS; `apps/Tests/data` bit-identical over two runs |
 | ETH3D office, the ETH3D undistorted COLMAP model (level 1, max 3072), RX 9070 vs. CUDA | 5 017 279 vs. 5 015 629 points (+0.03 %), 42 820 392 vs. 42 771 224 depths fused; CUDA scores F@2cm 0.5881, F@5cm 0.6851; the RX 9070 densifies in 100 s, its CPU run in 338 s |
 
 ## 4. Rejected alternatives
