@@ -2,7 +2,7 @@
 
 The Math library provides specialized mathematical algorithms for photogrammetry and 3D computer vision. It includes robust statistics, non-linear optimization, geometric transformations, graph algorithms, and geodetic coordinate conversions.
 
-Unlike the Common library (which provides general-purpose math types like points and matrices), the Math library focuses on **algorithms** -- the computational building blocks that the MVS and SFM pipelines use for estimation, optimization, and inference.
+Unlike the Common library (which provides general-purpose math types like points and matrices), the Math library focuses on **algorithms** -- the computational building blocks that the MVS pipeline uses for estimation, optimization, and inference.
 
 ## What You Need to Know First
 
@@ -70,8 +70,6 @@ auto components = ds.GetComponents();
 ```
 
 **Where it's used**:
-- **Track building** (SFM): Merging feature observations across image pairs into tracks
-- **Track merging** (GlobalAlignment): Combining tracks from different sub-scenes
 - **Mesh connectivity**: Finding connected components in triangle meshes
 
 ## Similarity Transform (`SimilarityTransform.h/cpp`)

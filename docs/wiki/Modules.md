@@ -1,21 +1,3 @@
-## Keyframe Extraction
-
-The pipeline can ingest video directly. The keyframe extraction module, exposed as the `ExtractKeyframes` app, walks a video file and selects a well-spaced, motion-blur-free subset of frames suitable for Structure-from-Motion. Frame selection is driven by feature overlap: for each incoming frame, features are matched against the last accepted keyframe and the pair is geometrically verified; a new keyframe is committed when the matched-feature overlap drops below a configurable threshold (0.85 by default). Optional Gaussian blurring on the optical-flow-tracked features rejects motion-blurred frames. The output is a `.sfm` scene containing the accepted images together with an initial intrinsic calibration, ready to be passed to `CreateStructure`.
-
-Equirectangular (360°) video is supported natively: setting `--camera-type 1` switches the internal feature extractor to a tangent-pinhole cube-map of the spherical frame (4, 6, 8, 12 or 20 faces, see `--cubemap-faces`), and the resulting scene is tagged with a `SphericalCamera` model so downstream stages treat the images as equirectangular panoramas.
-
-## Structure-from-Motion
-
-The SfM module, implemented in [libs/SFM](https://github.com/cdcseacave/openMVS/blob/master/libs/SFM) and exposed as the `CreateStructure` app, performs a full incremental reconstruction from an unordered set of images. It includes feature detection (SIFT / AKAZE / ORB / SIFTGPU), pairwise matching (exhaustive, vocabulary-tree or sequential), geometric verification, incremental pose estimation and triangulation, followed by Ceres-based bundle adjustment. The reconstruction can be seeded from a CSV file of known camera poses (full poses, extrinsics only or positions only) and its result can be exported either as a native `.sfm` file or directly as a `.mvs` project for the downstream dense-reconstruction step.
-
-Both pinhole and spherical (equirectangular) cameras are first-class camera models. For spherical images, matching skips the fundamental-matrix epipolar check (the epipolar geometry degenerates for 360° rays) and bundle adjustment uses an angular reprojection cost scaled to pixel-equivalent residuals.
-
-## Spherical Cameras
-
-OpenMVS models a spherical camera as an equirectangular image whose width is exactly twice its height, covering 360° horizontally and 180° vertically. The `SphericalCamera` class in [libs/SFM/Camera.h](https://github.com/cdcseacave/openMVS/blob/master/libs/SFM/Camera.h) handles projection (longitude/latitude → pixel) and back-projection (pixel → unit bearing vector) without a calibration matrix; `K` is the identity. Panoramic images tagged with EXIF `ProjectionType=equirectangular` are auto-detected on load.
-
-Because the downstream MVS modules (`DensifyPointCloud`, `ReconstructMesh`, `RefineMesh`, `TextureMesh`) operate natively on pinhole views, spherical images are internally converted to a six-face cube-map of virtual pinhole views via [libs/SFM/SphereCubeMap.h](https://github.com/cdcseacave/openMVS/blob/master/libs/SFM/SphereCubeMap.h). This bridge is transparent to the user — the cube-map faces carry the correct relative poses and intrinsics and are stitched back into a single reconstruction.
-
 ## Dense Point-Cloud Reconstruction
 
 The goal of this module is to provide the functionality of obtaining a complete and accurate as possible point-cloud at reasonable speeds. Since the final goal is to obtain a mesh representation, and since there is a module to refine the mesh, the completeness and speed of estimating the dense point-cloud is more important than the accuracy. Therefore, the current implementation is based on the Patch-Match algorithm: *PatchMatch: A Randomized Correspondence Algorithm for Structural Image Editing* C. Barnes et al. 2009.

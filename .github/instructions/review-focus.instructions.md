@@ -1,5 +1,5 @@
 ---
-description: "Use when reviewing OpenMVS pull requests or code changes. Prioritize behavioral regressions, numerical robustness, performance risks, and missing test coverage for MVS/SFM pipelines."
+description: "Use when reviewing OpenMVS pull requests or code changes. Prioritize behavioral regressions, numerical robustness, performance risks, and missing test coverage for MVS pipelines."
 name: "OpenMVS Review Focus"
 ---
 # OpenMVS Review Focus
@@ -16,7 +16,7 @@ name: "OpenMVS Review Focus"
 - Verify logging and assertions follow project conventions (`ASSERT`, `DEBUG*`, `VERBOSE`) and are not noisy in hot paths.
 - Flag repeated `O(n)` container lookups inside hot loops (for example repeated linear scans, `find`+`insert` double lookups, or nested search patterns) and suggest single-pass or indexed alternatives.
 - Require test coverage guidance with each review:
-  - suggest or run `CommonUnitTests`, `SFMPipelineTest`, `MVSPipelineTest` based on touched areas
+  - suggest or run `CommonUnitTests`, `CameraModelTests`, `MVSPipelineTest` based on touched areas
   - call out missing targeted tests when behavior changes are not validated
 - Flag performance regressions in dense pipeline hotspots and recommend timing checks for expensive paths.
 - Keep summaries brief and separate from findings.

@@ -34,7 +34,6 @@ OPTION(OpenMVS_USE_BREAKPAD "Enable BreakPad library" ON)
 OPTION(OpenMVS_USE_PYTHON "Enable Python library bindings" ON)
 OPTION(OpenMVS_USE_CERES "Enable CERES optimization library" OFF)
 OPTION(OpenMVS_USE_CUDA "Enable CUDA library" ON)
-OPTION(OpenMVS_USE_SIFTGPU "Enable SIFTGPU library" ON)
 OPTION(OpenMVS_USE_FAST_FLOAT2INT "Use an optimized code to convert real numbers to int" OFF)
 OPTION(OpenMVS_USE_FAST_INVSQRT "Use an optimized code to compute the inverse square root (slower in fact on modern compilers)" OFF)
 OPTION(OpenMVS_USE_FAST_CBRT "Use an optimized code to compute the cubic root" OFF)
@@ -59,8 +58,7 @@ IF(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND DEFINED ENV{VCPKG_ROOT})
 ENDIF()
 
 # Add local ports to overlay
-SET(VCPKG_OVERLAY_PORTS "${CMAKE_SOURCE_DIR}/ports")
-LIST(APPEND VCPKG_OVERLAY_PORTS "${CMAKE_SOURCE_DIR}/vcpkg-overlay-ports")
+SET(VCPKG_OVERLAY_PORTS "${CMAKE_SOURCE_DIR}/vcpkg-overlay-ports")
 
 # Define helper functions and macros (must come before the project() call
 # below: the opencv4 overlay generator declared in Utils.cmake mutates
@@ -77,9 +75,6 @@ IF(OpenMVS_BUILD_TOOLS AND OpenMVS_BUILD_VIEWER)
 ENDIF()
 IF(OpenMVS_USE_CUDA)
 	LIST(APPEND VCPKG_MANIFEST_FEATURES "cuda")
-ENDIF()
-IF(OpenMVS_USE_SIFTGPU)
-	LIST(APPEND VCPKG_MANIFEST_FEATURES "siftgpu")
 ENDIF()
 IF(OpenMVS_USE_PYTHON)
 	LIST(APPEND VCPKG_MANIFEST_FEATURES "python")
@@ -365,7 +360,7 @@ if (OpenMVS_ENABLE_TESTS)
 	ENABLE_TESTING()
 	# define tests
 	ADD_TEST(NAME CommonUnitTests COMMAND $<TARGET_FILE:Tests> "0")
-	ADD_TEST(NAME SFMPipelineTest COMMAND $<TARGET_FILE:Tests> "1")
+	ADD_TEST(NAME CameraModelTests COMMAND $<TARGET_FILE:Tests> "1")
 	ADD_TEST(NAME MVSPipelineTest COMMAND $<TARGET_FILE:Tests> "2")
 endif()
 
