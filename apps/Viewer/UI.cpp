@@ -1236,7 +1236,7 @@ void UI::ShowHelpDialog() {
 
 		// File Formats
 		ImGui::TextColored(ImVec4(1.f, 0.9f, 0.6f, 1.f), "Supported Formats:");
-		ImGui::Text("  Scene files:        .mvs, .sfm, .dmap");
+		ImGui::Text("  Scene files:        .mvs, .dmap");
 		ImGui::Text("  Geometry files:     .ply, .obj, .gltf, .glb");
 		ImGui::Text("  Export formats:     .ply, .obj, .gltf, .glb");
 		ImGui::Separator();

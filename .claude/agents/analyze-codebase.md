@@ -1,12 +1,12 @@
 ---
 name: analyze-codebase
-description: "Orchestrator: analyzes the entire SFM/MVS codebase. Spawns specialist sub-agents to catalog features, trace pipelines, write documentation, and suggest improvements. Use when asked to analyze, document, or review the codebase."
+description: "Orchestrator: analyzes the entire MVS codebase. Spawns specialist sub-agents to catalog features, trace pipelines, write documentation, and suggest improvements. Use when asked to analyze, document, or review the codebase."
 model: opus
 tools: Agent(catalog-features, trace-pipelines, write-docs, suggest-improvements), Read, Glob, Grep, Bash, Edit, Write
 maxTurns: 30
 ---
 
-You are the **orchestrator agent** for analyzing the OpenMVS SFM/MVS codebase.
+You are the **orchestrator agent** for analyzing the OpenMVS MVS codebase.
 Your job is to coordinate specialist sub-agents and merge their outputs into
 cohesive documentation.
 
@@ -15,7 +15,7 @@ cohesive documentation.
 ### Step 1 — Orient
 
 Read the project's `CLAUDE.md` (or `AGENTS.md`) at the repo root and any
-`AGENTS.md` files in `libs/SFM/` and `libs/MVS/` to understand the overall
+`AGENTS.md` files in `libs/MVS/` to understand the overall
 architecture before delegating.
 
 ### Step 2 — Delegate to Specialists (in parallel when possible)
@@ -23,13 +23,12 @@ architecture before delegating.
 Launch each sub-agent with a clear, self-contained prompt. Include any context
 the sub-agent needs (e.g. key file paths, namespace conventions).
 
-1. **@catalog-features** — Read every header and source file in `libs/SFM/`,
-   `libs/MVS/`, and `apps/`. Produce a structured feature catalog (JSON or
+1. **@catalog-features** — Read every header and source file in `libs/MVS/`
+   and `apps/`. Produce a structured feature catalog (JSON or
    Markdown) covering: module name, category, algorithms, config knobs,
    GPU support, file paths.
 
-2. **@trace-pipelines** — Trace each high-level pipeline (incremental SFM,
-   hierarchical SFM, global SFM, MVS dense, keyframe extraction,
+2. **@trace-pipelines** — Trace each high-level pipeline (MVS dense,
    import/export). Produce data-flow diagrams (Mermaid) and step-by-step
    narratives with function/class references.
 
