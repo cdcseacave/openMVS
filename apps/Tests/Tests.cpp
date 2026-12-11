@@ -29,11 +29,9 @@
  *      containing it.
  */
 
-#include "../../libs/SFM.h"
 #include "../../libs/MVS.h"
 #include "../../libs/Math/LeastAbsoluteDeviationSolver.h"
 #include "../../libs/Math/ConfidenceInterval.h"
-#include "TestsSFM.h"
 #include "TestsMVS.h"
 
 
@@ -117,88 +115,7 @@ int main(int argc, LPCTSTR* argv)
 		if (!UnitTests())
 			return EXIT_FAILURE;
 	} else if (std::atoi(argv[1]) == 1) {
-		// Run SFM smoke tests
-		if (!SFM::TestSimilarityTransform())
-			return EXIT_FAILURE;
-		if (!SFM::PairsWeightingTest())
-			return EXIT_FAILURE;
-		if (!SFM::ViewGraphCalibratorTest())
-			return EXIT_FAILURE;
-		if (!SFM::BAPinholeReprojectionJacobianTest())
-			return EXIT_FAILURE;
-		if (!SFM::RotationEstimatorTest())
-			return EXIT_FAILURE;
-		if (!SFM::ScaleEstimatorTest())
-			return EXIT_FAILURE;
-		if (!SFM::TranslationEstimatorTest())
-			return EXIT_FAILURE;
-		if (!SFM::TripletStarInitTest())
-			return EXIT_FAILURE;
-		if (!SFM::PreMatchTest())
-			return EXIT_FAILURE;
-		if (!SFM::PairMatcherTest())
-			return EXIT_FAILURE;
-		if (!SFM::TwoViewTest())
-			return EXIT_FAILURE;
-		if (!SFM::VocabularyTreeTest())
-			return EXIT_FAILURE;
-		if (!SFM::PipelineTest())
-			return EXIT_FAILURE;
-		if (!SFM::ReconstructSphericalSyntheticTest())
-			return EXIT_FAILURE;
-		if (!SFM::PairsMatcherSphericalTest())
-			return EXIT_FAILURE;
-		if (!SFM::MatchGeometricSphericalTest())
-			return EXIT_FAILURE;
-		if (!SFM::CubeMapFaceRenderTest())
-			return EXIT_FAILURE;
-		if (!SFM::CubeMapBridgeGeometryTest())
-			return EXIT_FAILURE;
-		if (!SFM::CubeMapBridgeEndToEndTest())
-			return EXIT_FAILURE;
-		if (!SFM::CubeMapBridgeMVSLoadTest())
-			return EXIT_FAILURE;
-		if (!SFM::CubeMapBridgeMixedSceneTest())
-			return EXIT_FAILURE;
-		if (!SFM::CubeMapBridgeDropTopBottomTest())
-			return EXIT_FAILURE;
-		if (!SFM::ReconstructTest(verbose))
-			return EXIT_FAILURE;
-		// Hierarchical SFM tests - Phase 1: Scene Clustering
-		if (!SFM::SceneClusterSingleClusterTest())
-			return EXIT_FAILURE;
-		if (!SFM::SceneClusterSizeConstraintsTest())
-			return EXIT_FAILURE;
-		if (!SFM::SceneClusterDisconnectedComponentsTest())
-			return EXIT_FAILURE;
-		if (!SFM::SceneClusterMemoryProtocolTest())
-			return EXIT_FAILURE;
-		if (!SFM::SceneClusterIDRemappingTest())
-			return EXIT_FAILURE;
-		if (!SFM::SceneClusterSmallClusterRescueTest())
-			return EXIT_FAILURE;
-		// Hierarchical SFM tests - Phase 3: Global Alignment
-		if (!SFM::GlobalAlignmentBuildGlobalToLocalMapTest())
-			return EXIT_FAILURE;
-		if (!SFM::GlobalAlignmentRotationAveragingExtendedTest())
-			return EXIT_FAILURE;
-		if (!SFM::GlobalAlignmentScaleAveragingExtendedTest())
-			return EXIT_FAILURE;
-		if (!SFM::GlobalAlignmentScaleAveragingFallbackTest())
-			return EXIT_FAILURE;
-		if (!SFM::GlobalAlignmentTranslationAveragingExtendedTest())
-			return EXIT_FAILURE;
-		if (!SFM::GlobalAlignmentMergeSingleSceneTest())
-			return EXIT_FAILURE;
-		if (!SFM::GlobalAlignmentTrackMergeDuplicateImageGuardTest())
-			return EXIT_FAILURE;
-		if (!SFM::GlobalAlignmentTrackMerge3DProximityGuardTest())
-			return EXIT_FAILURE;
-		// Hierarchical SFM tests - End-to-End
-		if (!SFM::HierarchicalSFMSplitMergeRoundtripTest())
-			return EXIT_FAILURE;
-		if (!SFM::HierarchicalSFMWithRandomTransformTest())
-			return EXIT_FAILURE;
+		// Run camera-model and geometry tests
 	} else {
 		// Run MVS pipeline test
 		if (!MVS::PipelineTest(forceCPU, verbose))

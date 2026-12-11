@@ -1,11 +1,10 @@
 # OpenMVS General Instructions
 
-OpenMVS is a comprehensive photogrammetry library implementing a complete pipeline from image sequences to textured 3D models. It includes Structure-from-Motion (SFM) for camera pose estimation and sparse reconstruction, plus Multi-View Stereo (MVS) for dense reconstruction and mesh generation. The codebase is mature C++ with custom framework patterns.
+OpenMVS is a comprehensive photogrammetry library implementing a complete pipeline from camera poses and a sparse point-cloud to textured 3D models. It implements Multi-View Stereo (MVS) for dense reconstruction and mesh generation. The codebase is mature C++ with custom framework patterns.
 
 ## Project Architecture
 
 ### Core Namespaces & Structure
-- **SFM namespace**: Structure-from-Motion reconstruction algorithms (`libs/SFM/`)
 - **MVS namespace**: Multi-view Stereo reconstruction algorithms (`libs/MVS/`)
 - **VIEWER namespace**: 3D visualization application (`apps/Viewer/`)
 - **SEACAVE namespace**: Low-level utilities (`libs/Common/`)
@@ -14,25 +13,20 @@ OpenMVS is a comprehensive photogrammetry library implementing a complete pipeli
 - `Common/`: Custom framework (types, logging, containers, math utilities)
 - `IO/`: File format support (PLY, OBJ, MVS formats)
 - `Math/`: Mathematical primitives and operations
-- `SFM/`: Core SFM algorithms (Scene, Image, Camera, FeaturesExtractor, PairsMatcher, BundleAdjustment, etc.)
 - `MVS/`: Core MVS algorithms (Scene, Image, Camera, Mesh, PointCloud, etc.)
 
 ### Applications (apps/)
 Each app is a standalone executable for specific pipeline stages:
 
-**SFM Stage:**
-- `CreateStructure`: Initialize SFM scene from image metadata and camera parameters
-
 **MVS Stage:**
-- `DensifyPointCloud`: Dense reconstruction from sparse SFM points
+- `DensifyPointCloud`: Dense reconstruction from sparse points
 - `ReconstructMesh`: Surface reconstruction from dense point clouds
 - `RefineMesh`: Mesh quality improvement and optimization
 - `TextureMesh`: Texture mapping onto reconstructed meshes
 
 **Utilities:**
-- `ExtractKeyframes`: Extract representative frames from video sequences
 - `TransformScene`: Apply transformations to scene geometry
-- `Tests`: Test suite for SFM and MVS algorithms
+- `Tests`: Test suite for MVS algorithms
 - `Viewer`: Interactive 3D visualization with OpenGL
 
 **Interface/Import-Export:**
@@ -194,7 +188,6 @@ window.Run(scene) →
 - **GLFW/OpenGL**: Viewer rendering
 
 ### Cross-Component Communication
-- `SFM::Scene` is used for sparse reconstruction and camera pose management
 - `MVS::Scene` is the central data exchange format for dense reconstruction
 - Applications typically: load scene → process → save scene
 - Viewer loads and visualizes any stage of the pipeline
@@ -202,7 +195,6 @@ window.Run(scene) →
 ## Pipeline Overview
 
 The typical photogrammetry workflow:
-1. **SFM Stage**: Feature extraction → Pair matching → Bundle adjustment → Global alignment/scale averaging
 2. **MVS Stage**: Dense point cloud generation → Mesh reconstruction → Mesh refinement → Texturing → Viewer visualization
 
 ## Testing & Debugging

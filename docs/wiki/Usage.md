@@ -24,64 +24,6 @@ For more information, invoke -h option as follows:
 python3 MvgMvsPipeline.py -h
 ```
 
-## Extract Keyframes from a Video
-
-When starting from video (for example a 360° tour, a drone flyover, or any hand-held capture), the `ExtractKeyframes` module selects a stable, well-spaced subset of frames and writes them out together with an initial calibration as a native `.sfm` project:
-
-```
-ExtractKeyframes -i input.mp4 -o scene.sfm -d keyframes
-```
-
-![extracted keyframes](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_keyframes.jpg)
-
-Notable options:
-
-- `--overlap-threshold` (default `0.85`) — minimum feature-overlap kept between two consecutive keyframes.
-- `--detector-type` (`SIFT` | `AKAZE` | `ORB` | `SIFTGPU`, default `SIFT`) — feature detector used for the overlap estimation.
-- `--focal-length` (default `0`, auto-calibrate) — known focal length in pixels; the module will auto-calibrate from the fundamental matrices when left at `0`.
-- `--camera-type` (`0` pinhole, `1` spherical, default `0`) — set to `1` for equirectangular 360° video.
-- `--cubemap-faces` (`4`, `6`, `8`, `12` or `20`, default `6`) — number of tangent-pinhole faces used internally for feature extraction on spherical frames.
-- `--blur-size` (default `0`, disabled) — Gaussian kernel applied to the optical-flow image to reject motion-blurred frames.
-- `--refine-calibration` (`0` disabled, `1` two-view, `2` three-view, `3` view-graph; default `3`) — level of intrinsic refinement performed during matching.
-
-## Sparse Reconstruction with Native SfM
-
-From either the keyframes produced above or any folder / semicolon-separated list of still images, the `CreateStructure` module performs a full incremental SfM and writes a sparse reconstruction. The `--export-mvs` option additionally writes a ready-to-consume `.mvs` project for the downstream dense-reconstruction step:
-
-```
-CreateStructure -s images_folder -o scene.sfm --export-mvs scene.mvs
-```
-
-![native sparse reconstruction](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_sparse.jpg)
-
-Notable options:
-
-- `--detector-type` (default `SIFTGPU`) — feature detector; same choices as above.
-- `--match-mode` (`-1` skip, `0` exhaustive, `1` vocabulary, `2` sequential; default `1`) — pairwise-matching strategy.
-- `--match-sequence-overlap` (default `3`) — sequence overlap when using sequential matching.
-- `--vocab-max-pairs` (default `50`) — maximum pairs per image for vocabulary-tree matching.
-- `--import-poses-csv` (default `poses.csv`) with `--import-poses-mode` (`0` none, `1` all, `2` extrinsics only, `3` positions only) — seed the reconstruction from a CSV of known poses.
-- `--export-poses-csv` — write the recovered poses alongside the scene.
-- `--import-openmvg-dir` / `--export-openmvg-dir` — interoperate with OpenMVG feature files.
-- `--focal-length` (default `0`, disabled) and `--default-focal-ratio` (default `1.2`, used as `ratio * max(width,height)` when the focal length is unknown) — intrinsic overrides.
-- `--extract-colors` (default `false`) — attach image colors to the reconstructed sparse points.
-
-## End-to-End Pipeline: Video → Textured Mesh
-
-A complete reconstruction starting from a 360° video file:
-
-```
-ExtractKeyframes -i pano.mp4 -o scene.sfm -d frames --camera-type 1
-CreateStructure -s frames -o scene.sfm --export-mvs scene.mvs
-DensifyPointCloud scene.mvs
-ReconstructMesh scene_dense.mvs -p scene_dense.ply
-TextureMesh scene_dense.mvs -m scene_dense_mesh.ply
-```
-
-![spherical reconstruction result](https://github.com/cdcseacave/openMVS_sample/blob/master/scene_spherical_dense.jpg)
-
-Equirectangular images and video are supported end-to-end: the SfM stage processes them natively, and the downstream MVS modules receive an automatic six-face cube-map projection — no manual flat-panorama unwrapping is needed.
-
 ## Convert SfM scene from `OpenMVG`
 
 After all camera views are calibrated and stitched, `OpenMVG` will generate by default the `sfm_data.bin` file containing camera poses and the sparse point-cloud. Using the exporter tool provided by `OpenMVG`, we convert it to the `OpenMVS` project `scene.mvs`:
@@ -214,7 +156,7 @@ Viewer [--input-file|-i] scene.mvs
 
 The input file (or any of the supported formats listed below) can be passed on the command line or dragged and dropped onto the viewer window at any time.
 
-**Supported input formats:** `.mvs` (native scene), `.sfm` (native SfM project), `.dmap` (single depth-map), `.ply`, `.obj`, `.gltf`, `.glb`.
+**Supported input formats:** `.mvs` (native scene), `.dmap` (single depth-map), `.ply`, `.obj`, `.gltf`, `.glb`.
 
 **Viewer-specific CLI options:**
 
@@ -268,6 +210,4 @@ Tools
 - **Depth-map inspection.** Load a `.dmap` file directly (command-line, `Ctrl+O` or drag-and-drop) to render the depth map as a coloured 3D surface; the viewer also exports depth maps to `.ply` for use in external tools.
 - **In-GUI pipeline.** The *Workflow* menu launches `DensifyPointCloud`, `ReconstructMesh`, `RefineMesh` and `TextureMesh` on the loaded scene without leaving the viewer, with the result live-reloaded once each step completes.
 - **Export.** `File ▸ Export...` opens a dialog that writes the current point-cloud and/or mesh to `.ply`, `.obj` or `.glb`; the format can also be forced with the `--export-type` CLI override. Screenshots can be captured to `.png`, `.jpg` or `.jxl` with `Ctrl+X`.
-
-
 
