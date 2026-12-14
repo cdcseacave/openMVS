@@ -1154,6 +1154,52 @@ bool MVS::SyntheticSphericalTest()
 	return true;
 }
 
+#ifdef _USE_CUDA
+bool MVS::SyntheticFlatPatchGPUTest(bool forceCPU)
+{
+	if (forceCPU || !SynthGPUAvailable()) {
+		VERBOSE("SyntheticFlatPatchGPUTest skipped: no GPU");
+		return true;
+	}
+	// Four adjacent gray levels on the left of each cube face, the original texture on the right.
+	// The old float moments can give a positive variance even for a constant patch at some levels.
+	constexpr int stripeWidth = 16, numStripes = 4, radius = 4;
+	SynthViewArr views;
+	SynthGenerate(SynthMiddleConfig(512, 3, true), views);
+	IIndexArr panoIDs, faceIDs;
+	SynthSplitViews(views, panoIDs, faceIDs);
+	for (const IIndex id: faceIDs) {
+		Image8U3& image = views[id].image;
+		ASSERT(image.cols > numStripes*stripeWidth + radius);
+		for (int y = 0; y < image.rows; ++y)
+			for (int x = 0; x < numStripes*stripeWidth; ++x) {
+				const uint8_t level = uint8_t(86 + x/stripeWidth);
+				image(y,x) = Pixel8U(level, level, level);
+			}
+	}
+	SynthDenseOptions options;
+	options.gpu = true;
+	double seconds;
+	return SynthDense(views, faceIDs, options, 1, seconds, [&](const Scene& scene) {
+		int flat = 0, textured = 0;
+		for (const Image& image: scene.images) {
+			DMapFile dmap;
+			if (!dmap.Load(ComposeDepthFilePath(image.ID, "dmap"), false))
+				return false;
+			const DepthMap& depth = dmap.depthMap;
+			ASSERT(depth.cols == image.width && depth.rows == image.height);
+			// Count only patches entirely inside a stripe, excluding the image borders.
+			const auto interior = depth.rowRange(radius, depth.rows - radius);
+			for (int i = 0; i < numStripes; ++i)
+				flat += cv::countNonZero(interior.colRange(i*stripeWidth + radius, (i+1)*stripeWidth - radius));
+			textured += cv::countNonZero(interior.colRange(numStripes*stripeWidth + radius, depth.cols - radius));
+		}
+		VERBOSE("SyntheticFlatPatchGPUTest: %d depths in constant patches, %d in the textured region", flat, textured);
+		return flat == 0 && textured > 0;
+	});
+}
+#endif
+
 bool MVS::SyntheticSphericalGPUTest(bool forceCPU)
 {
 	if (forceCPU || !SynthGPUAvailable()) {
