@@ -254,6 +254,10 @@ int main(int argc, LPCTSTR* argv)
 			if (!MVS::MetalModelMathTest(forceCPU))
 				return false;
 			#endif
+			#ifdef _USE_CUDA
+			if (!MVS::SyntheticFlatPatchGPUTest(forceCPU))
+				return false;
+			#endif
 			if (!MVS::SyntheticSphericalGPUTest(forceCPU))
 				return false;
 			if (!MVS::SyntheticMixedGPUTest(forceCPU))
