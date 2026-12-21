@@ -55,6 +55,11 @@ namespace METAL {
 class PatchMatch;
 } // namespace METAL
 #endif // _USE_METAL
+#ifdef _USE_OPENCL
+namespace CL {
+class PatchMatch;
+} // namespace CL
+#endif // _USE_OPENCL
 
 // structure used to compute all depth-maps
 class MVS_API DepthMapsData
@@ -94,6 +99,20 @@ public:
 	// Re-init each instance for the geometric-consistency phase (bump epoch).
 	void ReinitMetalPoolForGeom();
 	#endif // _USE_METAL
+
+	#ifdef _USE_OPENCL
+	// Construct poolSize OpenCL PatchMatch instances sharing the device, each with its device
+	// buffers reserved for depth-maps of at most maxViews views of at most maxLayer (references of
+	// at most maxRef); returns false if no OpenCL GPU device can build the kernels (caller falls
+	// back to CPU).
+	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef);
+	// Re-init each instance for the geometric-consistency phase.
+	void ReinitCLPoolForGeom();
+	// take a free slot of the pool, waiting until one is free, and hand it back after the
+	// estimation it was taken for
+	unsigned AcquireCLWorker();
+	void ReleaseCLWorker(unsigned slot);
+	#endif // _USE_OPENCL
 
 	bool RemoveSmallSegments(DepthData& depthData);
 	bool GapInterpolation(DepthData& depthData);
@@ -174,6 +193,18 @@ public:
 	mutable volatile Thread::safe_t pmMetalNextIdx;
 	mutable volatile Thread::safe_t pmMetalEpoch;
 	#endif // _USE_METAL
+
+	#ifdef _USE_OPENCL
+	// One OpenCL PatchMatch instance per GPU slot; each owns its queue and buffers, so
+	// no global serialization is needed. A worker thread takes a free slot for each
+	// estimation instead of owning one, so the pool can run one
+	// host thread more than it has slots: that thread loads the next views or saves a
+	// depth-map while all the slots compute (ComputeDepthMaps).
+	std::vector<std::unique_ptr<MVS::CL::PatchMatch>> pmCLPool;
+	std::vector<unsigned> pmCLFree; // the slots not in use
+	std::mutex pmCLFreeMutex;
+	std::condition_variable pmCLFreeCond;
+	#endif // _USE_OPENCL
 };
 /*----------------------------------------------------------------*/
 

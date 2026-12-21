@@ -127,6 +127,11 @@ bool ConfidenceSeamTest();
 
 // Image::ComputeFOV spans 2pi x pi for a full equirectangular image, the pinhole angles otherwise
 bool ComputeFOVTest();
+
+#ifdef _USE_OPENCL
+// the OpenCL PatchMatch backend finds the requested GPU and builds its kernels; skipped without a device
+bool OpenCLBackendTest();
+#endif
 /*----------------------------------------------------------------*/
 
 } // namespace MVS

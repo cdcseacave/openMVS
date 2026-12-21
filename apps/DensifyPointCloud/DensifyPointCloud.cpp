@@ -117,7 +117,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 			#endif
 			), "verbosity level")
 		#endif
-		#if defined(_USE_CUDA) || defined(_USE_METAL)
+		#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 		("gpu-device", boost::program_options::value<std::string>(&SEACAVE::CUDA::desiredDeviceIDs)->default_value("-1"), "GPU device(s) for depth-map estimation (-1 best GPU, -2/cpu/empty CPU, >=0 comma-separated IDs)")
 		#endif
 		;
@@ -126,7 +126,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 	// the GPU estimators afford more views and iterations; a CPU run (also --gpu-device cpu in a GPU
 	// build, see below) keeps the CPU defaults
 	const unsigned nNumViewsCPU(5), numItersCPU(3);
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	const unsigned nNumViewsDefault(8);
 	const unsigned numIters(4);
 	#else
@@ -237,7 +237,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 		return false;
 	}
 
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	// CPU estimation requested in a GPU build: the defaults not set explicitly fall back to the CPU ones
 	if (SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs)) {
 		if (OPT::vm["number-views"].defaulted())
