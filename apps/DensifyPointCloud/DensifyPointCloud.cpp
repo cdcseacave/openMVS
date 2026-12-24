@@ -117,7 +117,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 			#endif
 			), "verbosity level")
 		#endif
-		#if defined(_USE_CUDA) || defined(_USE_METAL)
+		#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 		("gpu-device", boost::program_options::value<std::string>(&SEACAVE::CUDA::desiredDeviceIDs)->default_value("-1"), "GPU device(s) for depth-map estimation (-1 best GPU, -2/cpu/empty CPU, >=0 comma-separated IDs)")
 		#endif
 		;
@@ -126,7 +126,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 	// the GPU estimators afford more views and iterations; a CPU run (also --gpu-device cpu in a GPU
 	// build, see below) keeps the CPU defaults
 	const unsigned nNumViewsCPU(5), numItersCPU(3);
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	const unsigned nNumViewsDefault(8);
 	const unsigned numIters(4);
 	#else
@@ -183,7 +183,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 		("fusion-reprojection-threshold,d", boost::program_options::value(&fDepthReprojectionErrorThreshold)->default_value(0.6f), "dense-fuse maximum distance, in pixels, between measured and depth projected pixel")
 		("fusion-prior-weight", boost::program_options::value(&fFusePriorWeight)->default_value(4.f), "dense-fuse weight of the intra-map geometric prior used as virtual support to keep few-view inliers, granted only to points no view contradicts (0 - disabled)")
 		("fusion-recycle-dropped", boost::program_options::value(&bFuseRecycleDropped)->default_value(false), "dense-fuse hand the pixels of a cluster the keep-rule dropped back to the pool, so that a later cluster can still use them (0 - disabled/default); trades precision for completeness (+17..42% points)")
-		("postprocess-dmaps", boost::program_options::value(&nOptimize)->default_value(4), "flags used to filter the depth-maps after estimation (0 - disabled, 1 - remove-speckles, 2 - fill-gaps, 4 - adjust-confidence only when the depth-maps are estimated on CUDA, where it runs fused into the last estimation iteration and costs almost nothing, 8 - adjust-confidence; the default 4 therefore enables it on GPU and skips it on CPU, where it would cost a separate full-resolution pass -- pass 8 to force it on regardless)")
+		("postprocess-dmaps", boost::program_options::value(&nOptimize)->default_value(4), "flags used to filter the depth-maps after estimation (0 - disabled, 1 - remove-speckles, 2 - fill-gaps, 4 - adjust-confidence only when the depth-maps are estimated on a GPU (CUDA, Metal or OpenCL), where it runs in the last estimation iteration and costs almost nothing, 8 - adjust-confidence; the default 4 therefore enables it on GPU and skips it on CPU, where it would cost a separate full-resolution pass -- pass 8 to force it on regardless)")
 		("filter-point-cloud", boost::program_options::value(&OPT::thFilterPointCloud)->default_value(0), "filter dense point-cloud based on visibility (0 - disabled)")
 		("export-number-views", boost::program_options::value(&OPT::nExportNumViews)->default_value(0), "export points with >= number of views (0 - disabled, <0 - save MVS project too)")
 		("roi-border", boost::program_options::value(&OPT::fBorderROI)->default_value(0), "add a border to the region-of-interest when cropping the scene (0 - disabled, >0 - percentage, <0 - absolute)")
@@ -237,7 +237,7 @@ bool Application::Initialize(size_t argc, LPCTSTR* argv)
 		return false;
 	}
 
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	// CPU estimation requested in a GPU build: the defaults not set explicitly fall back to the CPU ones
 	if (SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs)) {
 		if (OPT::vm["number-views"].defaulted())

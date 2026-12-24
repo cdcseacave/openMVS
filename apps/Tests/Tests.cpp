@@ -136,6 +136,12 @@ bool UnitTests()
 		VERBOSE("ERROR: ImageResizeCameraTest failed!");
 		return false;
 	}
+	#ifdef _USE_OPENCL
+	if (!MVS::OpenCLBackendTest()) {
+		VERBOSE("ERROR: OpenCLBackendTest failed!");
+		return false;
+	}
+	#endif
 	#ifdef _IMAGE_HEIF
 	// the reader's own semantics are tested next to the reader, in libs/IO/ImageHEIF.cpp
 	if (!CImageHEIF::Test(MAKE_PATH("images"))) {
@@ -250,6 +256,8 @@ int main(int argc, LPCTSTR* argv)
 				return false;
 			if (!MVS::SyntheticSphericalTest())
 				return false;
+			if (!MVS::SyntheticDepthBaselineGPUTest(forceCPU))
+				return false;
 			#ifdef _USE_METAL
 			if (!MVS::MetalModelMathTest(forceCPU))
 				return false;
@@ -264,6 +272,12 @@ int main(int argc, LPCTSTR* argv)
 				return false;
 			if (!MVS::SyntheticMixedGPUTest(forceCPU))
 				return false;
+			#ifdef _USE_OPENCL
+			if (!MVS::OpenCLModelMathTest(forceCPU))
+				return false;
+			if (!MVS::SyntheticSphericalCLFallbackTest(forceCPU))
+				return false;
+			#endif
 			if (!MVS::GPUConfidenceTest(forceCPU))
 				return false;
 			if (!MVS::SyntheticSphericalFusionTest())

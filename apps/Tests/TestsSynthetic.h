@@ -191,6 +191,10 @@ bool SyntheticFlatPatchTest();
 bool SyntheticFlatPatchGPUTest(bool forceCPU);
 #endif
 
+// OpenCL PatchMatch on the cube faces of SyntheticDepthBaselineTest, held to that test's accuracy bounds;
+// skipped without OpenCL or a GPU
+bool SyntheticDepthBaselineGPUTest(bool forceCPU);
+
 // GPU PatchMatch (CUDA, or Metal on Apple) on the panoramas of SyntheticSphericalTest, held to that
 // test's CPU accuracy; skipped without a GPU
 bool SyntheticSphericalGPUTest(bool forceCPU);
@@ -199,6 +203,17 @@ bool SyntheticSphericalGPUTest(bool forceCPU);
 // other rigs as their neighbors (pinhole references, spherical neighbors: the MODEL_PINHOLE_REF kernels),
 // held to the CPU accuracy on the same views; skipped without a GPU
 bool SyntheticMixedGPUTest(bool forceCPU);
+
+#ifdef _USE_OPENCL
+// OpenCL pool set up, spherical scenes (the panoramas of SyntheticSphericalTest, the mixed scene of
+// SyntheticMixedGPUTest): the CPU fallback reaches the CPU accuracy and no map is estimated on the device;
+// skipped without a GPU
+bool SyntheticSphericalCLFallbackTest(bool forceCPU);
+
+// the OpenCL kernels' hand mirror of CameraModels.h and DepthGeometry.h (CameraModelsCL.cl) against the
+// C++ pinhole model on random inputs, evaluated on the device; skipped without a GPU
+bool OpenCLModelMathTest(bool forceCPU);
+#endif
 
 // the confidence recalibration on the GPU (CUDA, or Metal on Apple) against the CPU sweep on the same
 // inputs; skipped without a GPU

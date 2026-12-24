@@ -32,6 +32,7 @@
 #include "../../libs/MVS.h"
 #include "../../libs/MVS/SceneRefineCommon.h"
 #include "../../libs/MVS/DMapCache.h"
+#include "../../libs/MVS/PatchMatchCL.h"
 #include "../../libs/Math/Camera/CameraUndistort.h"
 #include "Tests.h"
 #include "TestsMVS.h"
@@ -2978,7 +2979,7 @@ static bool MeshVertexColorsArchiveRoundTripTest(const Scene& scene)
 bool PipelineTest(bool forceCPU, bool verbose)
 {
 	TD_TIMER_START();
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	// force CPU for testing even if a GPU backend is available
 	if (forceCPU)
 		SEACAVE::CUDA::desiredDeviceIDs.clear();
@@ -4226,5 +4227,23 @@ bool InterfaceV8Test()
 	return true;
 }
 /*----------------------------------------------------------------*/
+
+#ifdef _USE_OPENCL
+bool OpenCLBackendTest()
+{
+	if (!CL::IsDeviceAvailable()) {
+		VERBOSE("OpenCLBackendTest skipped: no OpenCL GPU device");
+		return true;
+	}
+	const CL::PatchMatch pm;
+	if (!pm.IsValid()) {
+		VERBOSE("ERROR: OpenCLBackendTest: OpenCL device found, but kernels failed to build!");
+		return false;
+	}
+	VERBOSE("OpenCLBackendTest passed");
+	return true;
+}
+/*----------------------------------------------------------------*/
+#endif // _USE_OPENCL
 
 } // namespace MVS

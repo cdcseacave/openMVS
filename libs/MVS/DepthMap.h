@@ -87,8 +87,8 @@ namespace OPTDENSE {
 enum DepthFlags {
 	REMOVE_SPECKLES        = (1 << 0),
 	FILL_GAPS              = (1 << 1),
-	// default: enable ADJUST_CONFIDENCE only when the recalibration is nearly free, i.e. when CUDA
-	// estimates the depth-maps and the confidence runs fused into the last geometric-consistency
+	// default: enable ADJUST_CONFIDENCE only when the recalibration is nearly free, i.e. when a GPU
+	// (CUDA, Metal or OpenCL) estimates the depth-maps and the confidence runs in the last geometric-consistency
 	// iteration off the already-resident buffers. On the CPU the recalibration is a separate
 	// full-resolution sweep costing roughly as much as a fusion pass, so it stays off unless the
 	// user asks for it explicitly (--postprocess-dmaps 8). Scene::ComputeDepthMaps resolves this to
@@ -167,7 +167,7 @@ extern MVS_API int nFuseViolationMax;
 // off by default: worth enabling when the dense point-cloud itself is the final output, not when a
 // mesh reconstruction follows (which interpolates the extra points anyway).
 extern MVS_API bool bFuseRecycleDropped;
-extern MVS_API bool bEstimateConfidenceGPU; // when GPU (CUDA or Metal) estimation is used, run ADJUST_CONFIDENCE on the GPU integrated into the last geometric-consistency iteration (default); 0 forces the CPU version
+extern MVS_API bool bEstimateConfidenceGPU; // when GPU (CUDA, Metal or OpenCL) estimation is used, run ADJUST_CONFIDENCE on the GPU in the last geometric-consistency iteration (default); 0 forces the CPU version
 extern MVS_API unsigned nEstimationIters;
 extern MVS_API unsigned nEstimationGeometricIters;
 extern MVS_API unsigned nPatchMatchCUDAInstances;

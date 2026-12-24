@@ -59,6 +59,11 @@ namespace METAL {
 class PatchMatch;
 } // namespace METAL
 #endif // _USE_METAL
+#ifdef _USE_OPENCL
+namespace CL {
+class PatchMatch;
+} // namespace CL
+#endif // _USE_OPENCL
 
 #if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 // Slot-leased pool of GPU PatchMatch instances shared across host workers.
@@ -189,6 +194,15 @@ public:
 	void ReinitMetalPoolForGeom();
 	#endif // _USE_METAL
 
+	#ifdef _USE_OPENCL
+	// Construct poolSize OpenCL PatchMatch instances sharing the device, each with its device
+	// buffers reserved for depth-maps of at most maxViews views of at most maxLayer (references
+	// of at most maxRef), and confidence buffers when bConfidence is true.
+	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef, bool bConfidence);
+	// Re-init each instance for the geometric-consistency phase.
+	void ReinitCLPoolForGeom();
+	#endif // _USE_OPENCL
+
 	bool RemoveSmallSegments(DepthData& depthData);
 	bool GapInterpolation(DepthData& depthData);
 
@@ -212,11 +226,11 @@ public:
 	// above indexes into. Writes depthDataRef.confMap directly (no confMapAdjusted deferred swap: see
 	// the .cpp comment for why the standalone phase's race does not apply here).
 	bool AdjustConfidence(DepthData& depthDataRef);
-	// whether the GPU estimating the depth-maps (CUDA or Metal) also recalibrates their confidence:
+	// whether the GPU estimating the depth-maps (CUDA, Metal or OpenCL) also recalibrates their confidence:
 	// a GPU PatchMatch pool exists and bEstimateConfidenceGPU is set
 	bool HasGPUConfidence() const;
 	// GPU counterpart of AdjustConfidence(DepthData&) -- same neighbor build, the prior +
-	// confirmation sweep run on the estimating GPU (ConfidenceCUDA.cu or ConfidenceMetal.metal);
+	// confirmation sweep run on the estimating GPU (ConfidenceCUDA.cu, ConfidenceMetal.metal or ConfidenceCL.cl);
 	// requires HasGPUConfidence(). Returns false on any GPU error (CPU fallback).
 	bool AdjustConfidenceGPU(DepthData& depthDataRef);
 	void MergeDepthMaps(PointCloud& pointcloud, bool bEstimateColor, bool bEstimateNormal);
@@ -260,6 +274,11 @@ public:
 	// Slot-leased Metal PatchMatch pool; no global serialization needed.
 	GPUWorkerPool<MVS::METAL::PatchMatch> pmMetalPool;
 	#endif // _USE_METAL
+
+	#ifdef _USE_OPENCL
+	// Slot-leased OpenCL PatchMatch pool; each instance owns its queue, programs and buffers.
+	GPUWorkerPool<MVS::CL::PatchMatch> pmCLPool;
+	#endif // _USE_OPENCL
 
 	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
 	// Serializes per-image CPU fallbacks across concurrent GPU workers and counts them per pass.

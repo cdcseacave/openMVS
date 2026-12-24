@@ -32,6 +32,7 @@ Located in `data/` (path compiled as `_DATA_PATH`):
 | `TestLeastAbsoluteDeviationSolver()` | Robust L1 solver |
 | `TestConfidenceInterval()` | Statistical confidence interval |
 | `MVS::MeshVertexColorsPLYTest()` | Vertex-colored PLY round-trip, ASCII and binary |
+| `MVS::OpenCLBackendTest()` | OpenCL PatchMatch backend (`_USE_OPENCL` builds): finds the requested GPU and builds its kernels; skipped without a device |
 
 Tests needing scratch files use `ScopedTempDir` (`Tests.h`), which creates a uniquely
 named temporary directory, reports the failure itself, and removes the tree on scope exit:
@@ -87,11 +88,16 @@ Tests (MVS suite 2), each bound being the measured accuracy less a margin:
 | `EstimatePointCloudNormalsSphericalTest()` | `Scene::EstimatePointCloudNormals` on 3 panoramas at half resolution: the scene images keep their resolution, camera and pixels; the points whose target view projects within 4 columns of the seam are refined (points next to a pole left out): at most twice the share of the others left at their coarse normal (texture-less or failed optimization, about 5 %) plus one point, their mean normal error within 1.5x that of the others |
 | `TowerSphericalTest()` | `Scene::InitTowerScene` on 24 panoramas in three rings around the pillar, on their seam: every tower point has a horizontal normal and two panoramas seeing it from the side it faces |
 | `SyntheticDepthBaselineTest()` | GT consistency across the models, then CPU PatchMatch on the 18 128x128 faces of 3 panoramas |
+| `SyntheticDepthBaselineGPUTest()` | OpenCL builds only: the same 18 faces on OpenCL held to the CPU baseline bounds; skipped without a GPU or with `forceCPU` |
 | `SyntheticSphericalTest()` | CPU PatchMatch on 3 512x256 panoramas, overall and per band (seam held to its antipodal band) |
 | `MetalModelMathTest()` | Apple only: the Metal mirror of `CameraModels.h` / `DepthGeometry.h` against the C++ models |
+| `SyntheticFlatPatchTest()` | CPU PatchMatch on constant gray stripes vs textured region (0 depths in constant interiors) |
+| `SyntheticFlatPatchGPUTest()` | GPU PatchMatch (CUDA, Metal, or OpenCL) on constant gray stripes vs textured region (0 depths in constant interiors); skipped without a GPU or with `forceCPU` |
 | `SyntheticSphericalGPUTest()` | the same panoramas on CUDA or Metal, moved 1e6 m from the origin (as accurate as there: the estimator only relates the views); skipped without a GPU or with `forceCPU` |
 | `SyntheticMixedGPUTest()` | CUDA or Metal on the 6 96x96 faces of the middle of 3 rigs with the 384x192 panoramas of the 2 others as their only neighbors (pinhole reference, spherical neighbors: the `MODEL_PINHOLE_REF` kernels), held to the CPU accuracy on the same views; skipped without a GPU or with `forceCPU` |
-| `GPUConfidenceTest()` | the confidence recalibration on CUDA or Metal against the CPU sweep, on noisy GT depth-maps, for a cube face then a panorama against the faces and panoramas of two others (every pair of camera models); both separate the outliers; skipped without a GPU or with `forceCPU` |
+| `OpenCLModelMathTest()` | OpenCL builds only: the OpenCL mirror of `CameraModels.h` / `DepthGeometry.h` (`CameraModelsCL.cl`, pinhole) against the C++ model; skipped without a GPU or with `forceCPU` |
+| `SyntheticSphericalCLFallbackTest()` | OpenCL builds only: spherical and mixed scenes with an OpenCL pool set up fall back to CPU with CPU accuracy and 0 device-estimated depth/confidence maps; skipped without a GPU or with `forceCPU` |
+| `GPUConfidenceTest()` | the confidence recalibration on CUDA, Metal or OpenCL against the CPU sweep, on noisy GT depth-maps (OpenCL: pinhole face cases incl. missing neighbor conf/normals and missing ref normals; declines spherical views); skipped without a GPU or with `forceCPU` |
 | `SyntheticSphericalFusionTest()` | CPU PatchMatch + dense fusion of the panoramas, cloud precision/recall per band |
 
 ## Spherical seam and model consistency (`TestsMVS.cpp`)
