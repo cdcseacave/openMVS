@@ -583,6 +583,9 @@ struct DepthEstimatorT : DepthEstimatorBase {
 		#if DENSE_NCC != DENSE_NCC_DEFAULT
 		float sumSq, num;
 		#endif
+		#if DENSE_NCC == DENSE_NCC_WEIGHTED
+		float v0; // first target sample: shifting eliminates variance cancellation on flat patches
+		#endif
 		FORCEINLINE void operator()(float v) {
 			ASSERT(n < nTexels);
 			#if DENSE_NCC == DENSE_NCC_FAST
@@ -590,11 +593,14 @@ struct DepthEstimatorT : DepthEstimatorBase {
 			sumSq += SQUARE(v);
 			num += (*texels0)(n++)*v;
 			#elif DENSE_NCC == DENSE_NCC_WEIGHTED
+			if (n == 0)
+				v0 = v;
+			const float dv(v - v0);
 			const typename Weight::Pixel& pw = weights[n++];
-			const float vw(v*pw.weight);
+			const float vw(dv*pw.weight);
 			sum += vw;
-			sumSq += v*vw;
-			num += v*pw.tempWeight;
+			sumSq += dv*vw;
+			num += dv*pw.tempWeight;
 			#else
 			sum += (*texels1)(n++) = v;
 			#endif
@@ -602,7 +608,7 @@ struct DepthEstimatorT : DepthEstimatorBase {
 	};
 	inline PatchSums InitPatchSums() {
 		#if DENSE_NCC == DENSE_NCC_WEIGHTED
-		return PatchSums{weightMap0[x0.y*image0.image.width()+x0.x].weights, 0, 0.f, 0.f, 0.f};
+		return PatchSums{weightMap0[x0.y*image0.image.width()+x0.x].weights, 0, 0.f, 0.f, 0.f, 0.f};
 		#elif DENSE_NCC == DENSE_NCC_FAST
 		return PatchSums{&texels0, 0, 0.f, 0.f, 0.f};
 		#else

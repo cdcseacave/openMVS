@@ -290,10 +290,10 @@ __device__ inline float ComputeBilateralWeight(int xDist, int yDist, float pix, 
 // 25*13*nNumViews bilateral-weight evaluations per pixel).
 struct RefPatchCache {
 	float weight[N_PATCH_SAMPLES];        // bilateral weight per patch sample
-	float weightRefPix[N_PATCH_SAMPLES];  // weight * refPix per sample
-	float sumRef;                         // Σ weight * refPix
+	float weightRefPix[N_PATCH_SAMPLES];  // weight * (refPix - refCenterPix) per sample
+	float sumRef;                         // Σ weight * (refPix - refCenterPix)
 	float bilateralWeightSum;             // Σ weight
-	float varRef;                         // sumRefRef*Σw - sumRef^2
+	float varRef;                         // shifted variance: sumRefRef*Σw - sumRef^2
 };
 
 // reference image texel at pixel x: an equirectangular reference texture takes normalized
@@ -323,11 +323,14 @@ __device__ inline void ComputeRefPatchCache(const ImagePixels refImage, const Po
 			#else
 			const float w = ComputeBilateralWeight(j, i, refPix, refCenterPix);
 			#endif
-			const float wRef = w * refPix;
+			// Shift intensities by refCenterPix: variance is shift-invariant, so constant patches
+			// yield exact 0.f and low-contrast patches avoid single-precision cancellation.
+			const float diff = refPix - refCenterPix;
+			const float wRef = w * diff;
 			cache.weight[idx] = w;
 			cache.weightRefPix[idx] = wRef;
 			sumRef += wRef;
-			sumRefRef += wRef * refPix;
+			sumRefRef += wRef * diff;
 			bws += w;
 			++idx;
 		}
@@ -342,6 +345,20 @@ __device__ inline void ComputeRefPatchCache(const ImagePixels refImage, const Po
 // column (dy); offset moves the dehomogenized coordinates onto the texel centers
 struct PatchSums {
 	float sumTrg = 0.f, sumTrgTrg = 0.f, sumRefTrg = 0.f;
+	float firstTrg = 0.f;
+
+	// Shift target intensities by the first sample so constant target patches yield exact 0.f
+	// variance and low-contrast patches avoid catastrophic cancellation, with zero extra fetches.
+	__device__ inline void Add(const RefPatchCache& cache, int idx, float trgPix) {
+		ASSERT(idx >= 0 && idx < N_PATCH_SAMPLES);
+		if (idx == 0)
+			firstTrg = trgPix;
+		const float diff = trgPix - firstTrg;
+		const float wTrg = cache.weight[idx] * diff;
+		sumTrg += wTrg;
+		sumTrgTrg += wTrg * diff;
+		sumRefTrg += cache.weightRefPix[idx] * diff;
+	}
 };
 __device__ inline void SampleWarpedPatch(const RefPatchCache& cache, const ImagePixels trgImage, Point3 X, const Point3& dx, const Point3& dy, const float offsetX, const float offsetY, PatchSums& sums)
 {
@@ -357,11 +374,7 @@ __device__ inline void SampleWarpedPatch(const RefPatchCache& cache, const Image
 			const float trgPx = X.x() * invZ + offsetX;
 			const float trgPy = X.y() * invZ + offsetY;
 			const float trgPix = tex2D<float>(trgImage, trgPx, trgPy);
-			const float w = cache.weight[idx];
-			const float wTrg = w * trgPix;
-			sums.sumTrg += wTrg;
-			sums.sumTrgTrg += wTrg * trgPix;
-			sums.sumRefTrg += cache.weightRefPix[idx] * trgPix;
+			sums.Add(cache, idx, trgPix);
 			++idx;
 			X += dx;
 		}
@@ -373,12 +386,12 @@ __device__ inline void SampleWarpedPatch(const RefPatchCache& cache, const Image
 // weighted ZNCC cost of the sampled patch, blended with the depth prior in texture-less patches
 __device__ inline float ScoreNCC(const RefPatchCache& cache, const PatchSums& sums, const float depth, const float lowDepth)
 {
-	if (lowDepth <= 0 && cache.varRef < 1e-8f)
+	if (cache.varRef <= 0.f || (lowDepth <= 0 && cache.varRef < 1e-8f))
 		return fBadCost;
 	const float sumTrg = sums.sumTrg, sumTrgTrg = sums.sumTrgTrg, sumRefTrg = sums.sumRefTrg;
 	const float varTrg = sumTrgTrg * cache.bilateralWeightSum - sumTrg * sumTrg;
 	const float varRefTrg = cache.varRef * varTrg;
-	if (varRefTrg < 1e-16f)
+	if (varTrg <= 0.f || varRefTrg < 1e-16f)
 		return fBadCost;
 	const float covarTrgRef = sumRefTrg * cache.bilateralWeightSum - cache.sumRef * sumTrg;
 	float ncc = 1.f - covarTrgRef * rsqrtf(varRefTrg);
@@ -440,11 +453,7 @@ __device__ __forceinline__ bool SampleExactPatch(const RefPatchCache& cache, con
 			Point2 x;
 			trg.ProjectFast(view.R * ray * (nX / den) + view.t, x);
 			const float trgPix = tex2D<float>(trgImage, (x.x() + 0.5f) * view.texScale.x(), (x.y() + 0.5f) * view.texScale.y());
-			const float w = cache.weight[idx];
-			const float wTrg = w * trgPix;
-			sums.sumTrg += wTrg;
-			sums.sumTrgTrg += wTrg * trgPix;
-			sums.sumRefTrg += cache.weightRefPix[idx] * trgPix;
+			sums.Add(cache, idx, trgPix);
 		}
 	}
 	return true;

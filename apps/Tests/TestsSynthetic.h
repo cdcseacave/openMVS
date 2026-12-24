@@ -183,6 +183,14 @@ bool SyntheticDepthBaselineTest();
 // overall and per band (the seam and the poles against the equator)
 bool SyntheticSphericalTest();
 
+// Constant patches have no photometric support on the CPU estimator, irrespective of their gray level.
+bool SyntheticFlatPatchTest();
+
+#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
+// Constant patches have no photometric support on the GPU estimator, irrespective of their gray level.
+bool SyntheticFlatPatchGPUTest(bool forceCPU);
+#endif
+
 // GPU PatchMatch (CUDA, or Metal on Apple) on the panoramas of SyntheticSphericalTest, held to that
 // test's CPU accuracy; skipped without a GPU
 bool SyntheticSphericalGPUTest(bool forceCPU);

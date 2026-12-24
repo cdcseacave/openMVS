@@ -577,8 +577,9 @@ bool DepthEstimatorT<MODEL>::FillPixelPatch()
 		for (int i=-nSizeHalfWindow; i<=nSizeHalfWindow; i+=nSizeStep) {
 			for (int j=-nSizeHalfWindow; j<=nSizeHalfWindow; j+=nSizeStep) {
 				Weight::Pixel& pw = w.weights[n++];
+				const float diff(image0.image(x0.y+i, Col0(x0.x+j)) - colCenter);
 				w.normSq0 +=
-					(pw.tempWeight = image0.image(x0.y+i, Col0(x0.x+j))) *
+					(pw.tempWeight = diff) *
 					(pw.weight = GetWeight(ImageRef(j,i), colCenter));
 				w.sumWeights += pw.weight;
 			}
@@ -1018,7 +1019,7 @@ FORCEINLINE float DepthEstimatorT<MODEL>::ScorePatch(const DepthData::ViewData& 
 	const float normSq1(normSqDelta<float,float,nTexels>(texels1.data(), sum/(float)nTexels));
 	#endif
 	const float nrmSq(normSq0*normSq1);
-	if (nrmSq <=1e-16f)
+	if (normSq0 <= 0.f || normSq1 <= 0.f || nrmSq <= 1e-16f)
 		return thRobust;
 	#if DENSE_NCC == DENSE_NCC_DEFAULT
 	const float num(texels0.dot(texels1));
