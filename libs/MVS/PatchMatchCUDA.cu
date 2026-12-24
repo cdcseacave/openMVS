@@ -1026,11 +1026,13 @@ __global__ void FilterPlanes(Point4* planes, float* costs, unsigned* selectedVie
 
 
 // upload host cameras / params into their __constant__ symbols on cudaStream
-__host__ void PatchMatch::UploadCameras()
+__host__ bool PatchMatch::UploadCameras()
 {
 	const size_t n = cameras.size();
 	ASSERT(n <= MAX_VIEWS + 1);
-	CUDA_CHECK(cudaMemcpyToSymbolAsync(g_cameraStorage, cameras.data(), sizeof(Camera) * n, 0, cudaMemcpyHostToDevice, cudaStream));
+	if (!ReportError(cudaMemcpyToSymbolAsync(g_cameraStorage, cameras.data(), sizeof(Camera) * n, 0, cudaMemcpyHostToDevice, cudaStream),
+			"cudaMemcpyToSymbolAsync(g_cameraStorage)", __FILE__, __LINE__))
+		return false;
 	// the views relative to the reference
 	ModelView views[MAX_VIEWS + 1];
 	const Pose& ref = cameras[0].pose;
@@ -1043,14 +1045,16 @@ __host__ void PatchMatch::UploadCameras()
 		view.texScale = (params.sphericalViews >> i) & 1u ?
 			Point2(1.f / camera.size.x(), 1.f / camera.size.y()) : Point2(1.f, 1.f);
 	}
-	CUDA_CHECK(cudaMemcpyToSymbolAsync(g_viewStorage, views, sizeof(ModelView) * n, 0, cudaMemcpyHostToDevice, cudaStream));
+	return ReportError(cudaMemcpyToSymbolAsync(g_viewStorage, views, sizeof(ModelView) * n, 0, cudaMemcpyHostToDevice, cudaStream),
+		"cudaMemcpyToSymbolAsync(g_viewStorage)", __FILE__, __LINE__);
 }
-__host__ void PatchMatch::UploadParams()
+__host__ bool PatchMatch::UploadParams()
 {
-	CUDA_CHECK(cudaMemcpyToSymbolAsync(g_params, &params, sizeof(Params), 0, cudaMemcpyHostToDevice, cudaStream));
+	return ReportError(cudaMemcpyToSymbolAsync(g_params, &params, sizeof(Params), 0, cudaMemcpyHostToDevice, cudaStream),
+		"cudaMemcpyToSymbolAsync(g_params)", __FILE__, __LINE__);
 }
 
-__host__ void PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
+__host__ bool PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
 {
 	const unsigned width = cameras[0].size.x();
 	const unsigned height = cameras[0].size.y();
@@ -1064,7 +1068,8 @@ __host__ void PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
 	const dim3 gridSizeCheckerboard((width + BLOCK_W - 1) / BLOCK_W, ((height / 2) + BLOCK_H - 1) / BLOCK_H, 1);
 
 	// refresh constant-memory params for this pyramid level
-	UploadParams();
+	if (!UploadParams())
+		return false;
 
 	// dispatch templated kernels by bGeomConsistency and the camera models
 	#define LAUNCH_MODEL(KERNEL, MODEL, GRID, ...) { \
@@ -1100,11 +1105,18 @@ __host__ void PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
 	if (params.fThresholdKeepCost > 0)
 		FilterPlanes<<<gridSizeFull, blockSize, 0, cudaStream>>>(cudaDepthNormalEstimates, cudaDepthNormalCosts, cudaSelectedViews, width, height);
 
-	cudaMemcpyAsync(depthNormalEstimates, cudaDepthNormalEstimates, sizeof(Point4) * width * height, cudaMemcpyDeviceToHost, cudaStream);
-	if (ptrCostMap)
-		cudaMemcpyAsync(ptrCostMap, cudaDepthNormalCosts, sizeof(float) * width * height, cudaMemcpyDeviceToHost, cudaStream);
-	if (ptrViewsMap)
-		cudaMemcpyAsync(ptrViewsMap, cudaSelectedViews, sizeof(uint32_t) * width * height, cudaMemcpyDeviceToHost, cudaStream);
+	if (!ReportError(cudaGetLastError(), "PatchMatch kernel launch", __FILE__, __LINE__))
+		return false;
+	if (!ReportError(cudaMemcpyAsync(depthNormalEstimates, cudaDepthNormalEstimates, sizeof(Point4) * width * height, cudaMemcpyDeviceToHost, cudaStream),
+			"cudaMemcpyAsync(depthNormalEstimates)", __FILE__, __LINE__))
+		return false;
+	if (ptrCostMap && !ReportError(cudaMemcpyAsync(ptrCostMap, cudaDepthNormalCosts, sizeof(float) * width * height, cudaMemcpyDeviceToHost, cudaStream),
+			"cudaMemcpyAsync(ptrCostMap)", __FILE__, __LINE__))
+		return false;
+	if (ptrViewsMap && !ReportError(cudaMemcpyAsync(ptrViewsMap, cudaSelectedViews, sizeof(uint32_t) * width * height, cudaMemcpyDeviceToHost, cudaStream),
+			"cudaMemcpyAsync(ptrViewsMap)", __FILE__, __LINE__))
+		return false;
+	return true;
 }
 /*----------------------------------------------------------------*/
 

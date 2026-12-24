@@ -528,6 +528,7 @@ struct DepthEstimatorT : DepthEstimatorBase {
 	WeightMap& weightMap0;
 	#endif
 	DepthMap lowResDepthMap;
+	float fNCCThresholdKeep;
 
 	const unsigned nIteration; // current PatchMatch iteration
 	const DepthData::ViewDataArr images; // neighbor images used
