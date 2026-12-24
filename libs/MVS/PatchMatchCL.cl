@@ -72,6 +72,13 @@
 #define maxDist 4.f // the largest geometric weight (reprojection error in pixels, saturated)
 #define NO_LAYER 0xffffffffu // a view without depth-map
 
+// Mirrored from libs/MVS/PatchMatchConstants.h
+#define fMinRefVariance 1e-8f
+#define fMinVarianceProduct 1e-16f
+#define fDepthPriorMaxVar 0.0025f
+#define fDepthPriorSigma (-1.f / (1.f * 0.02f))
+#define fEstimationGeometricWeight 0.1f
+
 #define sigmaColor (-1.f / (2.f * 25.f/255.f * 25.f/255.f))
 
 // texel (i, j) of layer l; i and j are already clamped to the view (sampler-less read, like texelFetch)
@@ -181,19 +188,18 @@ void ComputeRefPatchCache(__read_only image2d_array_t images, const uint layer, 
 float ScoreNCC(const RefPatchCache* cache, const float sumTrg, const float sumTrgTrg, const float sumRefTrg,
 	const float depth, const float lowDepth)
 {
-	if (cache->varRef <= 0.f || (lowDepth <= 0 && cache->varRef < 1e-8f))
+	if (cache->varRef <= 0.f || (lowDepth <= 0 && cache->varRef < fMinRefVariance))
 		return fBadCost;
 	const float varTrg = sumTrgTrg * cache->bilateralWeightSum - sumTrg * sumTrg;
 	const float varRefTrg = cache->varRef * varTrg;
-	if (varTrg <= 0.f || varRefTrg < 1e-16f)
+	if (varTrg <= 0.f || varRefTrg < fMinVarianceProduct)
 		return fBadCost;
 	const float covarTrgRef = sumRefTrg * cache->bilateralWeightSum - cache->sumRef * sumTrg;
 	float ncc = 1.f - covarTrgRef * rsqrt(varRefTrg);
-	if (lowDepth > 0 && cache->varRef < 0.0025f) {
+	if (lowDepth > 0 && cache->varRef < fDepthPriorMaxVar) {
 		const float dd = fabs(lowDepth - depth) / lowDepth;
 		const float deltaDepth = dd < 0.5f ? dd : 0.5f;
-		const float smoothSigmaDepth = -1.f / (1.f * 0.02f);
-		const float factorDeltaDepth = exp(cache->varRef * smoothSigmaDepth);
+		const float factorDeltaDepth = exp(cache->varRef * fDepthPriorSigma);
 		ncc = (1.f - factorDeltaDepth) * ncc + factorDeltaDepth * deltaDepth;
 	}
 	// min/max as a < b ? a : b, so a NaN stays NaN (and shows up) as in CUDA
@@ -380,7 +386,7 @@ void MultiViewScorePlane(const RefPatchCache* cache, const float ifx, const floa
 		costVector[i] = ScorePlane(cache, ifx, ify, u, v, views + 1 + i, images, plane, lowDepth);
 	#if GEOM
 	for (int i = 0; i < NUM_VIEWS; ++i)
-		costVector[i] += 0.1f * GeometricConsistencyWeight(views->fx, views->fy, u, v, views + 1 + i, depths, plane.w);
+		costVector[i] += fEstimationGeometricWeight * GeometricConsistencyWeight(views->fx, views->fy, u, v, views + 1 + i, depths, plane.w);
 	#endif
 }
 
@@ -486,7 +492,7 @@ __kernel void UpscalePlanes(__global const float4* src, const int srcWidth, __gl
 #define smoothSigmaDepth (-1.f / (2.f * 0.02f * 0.02f)) // distance to the smoothed plane relative to the depth
 #define smoothAngleNormal (13.f * M_PI_F / 180.f) // normal sigma 13 deg
 #define smoothSigmaNormal (2.f * (-1.f / (2.f * smoothAngleNormal * smoothAngleNormal))) // applied to 1-cos
-#define smoothSigmaTexture (-1.f / 0.0025f) // weight of the normal agreement by the texture of the reference patch
+#define smoothSigmaTexture (-1.f / fDepthPriorMaxVar) // weight of the normal agreement by the texture of the reference patch
 #define smoothSigmaConf (-1.f / (2.f * 0.3f * 0.3f)) // neighbor weight: confidence from its cost
 
 inline float Dot3(const float3 a, const float3 b)
@@ -524,7 +530,7 @@ float AggregatedPlaneCost(const RefPatchCache* cache, const float ifx, const flo
 		if (viewWeights[i]) {
 			float c = ScorePlane(cache, ifx, ify, u, v, views + 1 + i, images, plane, lowDepth);
 			#if GEOM
-			c += 0.1f * GeometricConsistencyWeight(views->fx, views->fy, u, v, views + 1 + i, depths, plane.w);
+			c += fEstimationGeometricWeight * GeometricConsistencyWeight(views->fx, views->fy, u, v, views + 1 + i, depths, plane.w);
 			#endif
 			cost += (float)viewWeights[i] * c;
 		}

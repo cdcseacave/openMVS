@@ -53,6 +53,13 @@ constant int MODEL [[function_constant(1)]];
 #define STEP 2               // nSizeStep
 #define NSAMP 25             // (2*HALF/STEP+1)^2
 
+// Mirrored from libs/MVS/PatchMatchConstants.h
+constant float fMinRefVariance = 1e-8f;
+constant float fMinVarianceProduct = 1e-16f;
+constant float fDepthPriorMaxVar = 0.0025f;
+constant float fDepthPriorSigma = -1.0f / (1.0f * 0.02f);
+constant float fEstimationGeometricWeight = 0.1f;
+
 // a view: its intrinsics in the fields of the CameraModels.h models (a pinhole K in pixels, or the
 // angular K of an equirectangular camera) and its image size; the model is the kernel's to know
 // (AsPinhole, AsSpherical), the pose is the view's ModelView
@@ -466,16 +473,15 @@ static inline void SampleWarpedPatch(thread const RefCache& cache, texture2d<flo
 // weighted ZNCC cost of the sampled patch, blended with the depth prior in texture-less patches (the
 // tail of ScorePlane)
 static inline float ScoreNCC(thread const RefCache& cache, thread const PatchSums& sums, float depth, float lowDepth) {
-    if (cache.varRef <= 0.f || (lowDepth <= 0 && cache.varRef < 1e-8f)) return fBadCost;
+    if (cache.varRef <= 0.f || (lowDepth <= 0 && cache.varRef < fMinRefVariance)) return fBadCost;
     const float varTrg = sums.sumTrgTrg*cache.bws - sums.sumTrg*sums.sumTrg;
     const float varRefTrg = cache.varRef*varTrg;
-    if (varTrg <= 0.f || varRefTrg < 1e-16f) return fBadCost;
+    if (varTrg <= 0.f || varRefTrg < fMinVarianceProduct) return fBadCost;
     const float covar = sums.sumRefTrg*cache.bws - cache.sumRef*sums.sumTrg;
     float ncc = 1.0f - covar*rsqrt(varRefTrg);
-    if (lowDepth > 0 && cache.varRef < 0.0025f) {
+    if (lowDepth > 0 && cache.varRef < fDepthPriorMaxVar) {
         const float deltaDepth = min(fabs(lowDepth-depth)/lowDepth, 0.5f);
-        const float smoothSigmaDepth = -1.0f/(1.0f*0.02f);
-        const float factor = exp(cache.varRef*smoothSigmaDepth);
+        const float factor = exp(cache.varRef*fDepthPriorSigma);
         ncc = (1.0f-factor)*ncc + factor*deltaDepth;
     }
     return max(0.0f, min(2.0f, ncc));
@@ -631,7 +637,7 @@ static inline void MultiViewScorePlane(thread const RefCache& cache, thread cons
             ScorePlane(cache, ref, images[imgId], cams, views, refTrig, imgId, p, plane, lowDepth, prm);
     if (GEOM)
         for (int imgId = 0; imgId < nNumViews; ++imgId)
-            costVector[imgId] += 0.1f * GeometricConsistencyWeight(depthImages[imgId], ref, cams, views, imgId+1, plane, p, prm);
+            costVector[imgId] += fEstimationGeometricWeight * GeometricConsistencyWeight(depthImages[imgId], ref, cams, views, imgId+1, plane, p, prm);
 }
 // the depth at p of the neighbor plane at np: DepthGeometry.h InterpolatePlaneDepth of the reference model
 static inline float InterpolateNeighborDepth(constant Camera* cams, device const float2* refTrig,
@@ -685,7 +691,7 @@ constant float smoothSigmaDepth = -1.0f/(2.0f*0.02f*0.02f); // distance to the s
 #define SMOOTH_ANGLE_NORMAL (13.0f*M_PI_F/180.0f) // normal sigma 13 deg
 constant float smoothSigmaNormal = 2.0f*(-1.0f/(2.0f*SMOOTH_ANGLE_NORMAL*SMOOTH_ANGLE_NORMAL)); // applied to 1-cos: acos(c)^2 ~ 2*(1-c)
 #undef SMOOTH_ANGLE_NORMAL
-constant float smoothSigmaTexture = -1.0f/0.0025f; // weight of the normal agreement by the texture of the reference patch (RefCache::varRef): exp(-varRef/0.0025), 0.0025 the texture-less bound of ScoreNCC
+constant float smoothSigmaTexture = -1.0f/fDepthPriorMaxVar; // weight of the normal agreement by the texture of the reference patch (RefCache::varRef)
 constant float smoothSigmaColor = -1.0f/(2.0f*25.0f/255.0f*25.0f/255.0f); // neighbor weight: gray similarity, as the patch bilateral weight
 constant float smoothSigmaConf = -1.0f/(2.0f*0.3f*0.3f); // neighbor weight: confidence from its cost, as the view-selection weight
 

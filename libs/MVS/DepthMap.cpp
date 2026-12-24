@@ -100,7 +100,6 @@ MDEFVAR_OPTDENSE_float(fMinAngle, "Min Angle", "Min angle for accepting the dept
 MDEFVAR_OPTDENSE_float(fOptimAngle, "Optim Angle", "Optimal angle for computing the depth triangulation", "12.0")
 MDEFVAR_OPTDENSE_float(fMaxAngle, "Max Angle", "Max angle for accepting the depth triangulation", "65.0")
 MDEFVAR_OPTDENSE_float(fWeightPointInsideROI, "Weight Point Inside ROI", "weight a point inside ROI when estimating the neighbor views (0 - ignore ROI, <1 - weight more ROI points, 1 - consider only ROI points)", "0.7")
-MDEFVAR_OPTDENSE_float(fDescriptorMinMagnitudeThreshold, "Descriptor Min Magnitude Threshold", "minimum patch texture variance accepted when matching two patches (0 - disabled)", "0.02") // 0.02: pixels with patch texture variance below 0.0004 (0.02^2) will be removed from depthmap; 0.12: patch texture variance below 0.02 (0.12^2) is considered texture-less
 MDEFVAR_OPTDENSE_float(fDepthReprojectionErrorThreshold, "Depth Reprojection Error Threshold", "fusion: maximum distance, in pixels, between a joining pixel and the fused point's projection", "0.6")
 MDEFVAR_OPTDENSE_float(fDepthDiffThreshold, "Depth Diff Threshold", "fusion: maximum relative depth difference between a joining pixel and the fused point (also the depth-map speckle and gap filters' agreement tolerance)", "0.01")
 MDEFVAR_OPTDENSE_float(fNormalDiffThreshold, "Normal Diff Threshold", "maximum variance allowed for the normal during fusion (degrees)", "25")
@@ -122,7 +121,6 @@ DEFVAR_OPTDENSE_bool(bEstimateConfidenceGPU, "Estimate Confidence GPU", "when a 
 DEFVAR_OPTDENSE_uint32(nEstimationIters, "Estimation Iters", "Number of patch-match iterations", "3")
 DEFVAR_OPTDENSE_uint32(nEstimationGeometricIters, "Estimation Geometric Iters", "Number of geometric consistent patch-match iterations (0 - disabled)", "2")
 DEFVAR_OPTDENSE_uint32(nPatchMatchCUDAInstances, "PatchMatch CUDA Instances", "Number of parallel CUDA PatchMatch worker instances (clamped to nMaxThreads)", "4")
-MDEFVAR_OPTDENSE_float(fEstimationGeometricWeight, "Estimation Geometric Weight", "pairwise geometric consistency cost weight", "0.1")
 MDEFVAR_OPTDENSE_uint32(nRandomIters, "Random Iters", "Number of iterations for random assignment per pixel", "6")
 MDEFVAR_OPTDENSE_uint32(nRandomMaxScale, "Random Max Scale", "Maximum number of iterations to skip during random assignment", "2")
 MDEFVAR_OPTDENSE_float(fRandomDepthRatio, "Random Depth Ratio", "Depth range ratio of the current estimate for random plane assignment", "0.003", "0.004")
@@ -495,7 +493,6 @@ DepthEstimatorT<MODEL>::DepthEstimatorT(
 	smoothBonusDepth(1.f-OPTDENSE::fRandomSmoothBonus), smoothBonusNormal((1.f-OPTDENSE::fRandomSmoothBonus)*0.96f),
 	smoothSigmaDepth(-1.f/(2.f*SQUARE(OPTDENSE::fRandomSmoothDepth))), // used in exp(-x^2 / (2*(0.02^2)))
 	smoothSigmaNormal(-1.f/(2.f*SQUARE(D2R(OPTDENSE::fRandomSmoothNormal)))), // used in exp(-x^2 / (2*(0.22^2)))
-	thMagnitudeSq(OPTDENSE::fDescriptorMinMagnitudeThreshold>0?SQUARE(OPTDENSE::fDescriptorMinMagnitudeThreshold):-1.f),
 	angle1Range(D2R(OPTDENSE::fRandomAngle1Range)), //default 0.279252678=D2R(20.f)
 	angle2Range(D2R(OPTDENSE::fRandomAngle2Range)), //default 0.174532920=D2R(16.f)
 	thConfSmall(OPTDENSE::fNCCThresholdKeep * 0.66f), // default 0.6
@@ -595,9 +592,10 @@ bool DepthEstimatorT<MODEL>::FillPixelPatch()
 			w.normSq0 += (pw.tempWeight = pw.weight * t) * t;
 		} while (++n < nTexels);
 	}
-	normSq0 = w.normSq0;
+	// Match GPU varRef = sumRefRef * bws - sumRef^2 (= bws * weighted variance).
+	normSq0 = w.normSq0 * w.sumWeights;
 	#endif
-	if (normSq0 < thMagnitudeSq && (lowResDepthMap.empty() || lowResDepthMap(x0) <= 0))
+	if (normSq0 <= 0.f || (normSq0 < PatchMatchConstants::fMinRefVariance && (lowResDepthMap.empty() || lowResDepthMap(x0) <= 0)))
 		return false;
 	if (bModelWarp)
 		bViewTexelRays0.Memset(0);
@@ -1015,17 +1013,22 @@ FORCEINLINE float DepthEstimatorT<MODEL>::ScorePatch(const DepthData::ViewData& 
 	#if DENSE_NCC == DENSE_NCC_FAST
 	const float normSq1(sumSq-SQUARE(sum/nSizeWindow));
 	#elif DENSE_NCC == DENSE_NCC_WEIGHTED
-	const float normSq1(sumSq-SQUARE(sum)/w.sumWeights);
+	// Match GPU varTrg = sumTrgTrg * bws - sumTrg^2.
+	const float normSq1(sumSq*w.sumWeights-SQUARE(sum));
 	#else
 	const float normSq1(normSqDelta<float,float,nTexels>(texels1.data(), sum/(float)nTexels));
 	#endif
 	const float nrmSq(normSq0*normSq1);
-	if (normSq0 <= 0.f || normSq1 <= 0.f || nrmSq <= 1e-16f)
+	if (normSq0 <= 0.f || normSq1 <= 0.f || nrmSq <= PatchMatchConstants::fMinVarianceProduct)
 		return thRobust;
 	#if DENSE_NCC == DENSE_NCC_DEFAULT
 	const float num(texels0.dot(texels1));
 	#endif
+	#if DENSE_NCC == DENSE_NCC_WEIGHTED
+	const float ncc(CLAMP((num*w.sumWeights)/SQRT(nrmSq), -1.f, 1.f));
+	#else
 	const float ncc(CLAMP(num/SQRT(nrmSq), -1.f, 1.f));
+	#endif
 	float score(1.f-ncc);
 	#if DENSE_SMOOTHNESS != DENSE_SMOOTHNESS_NA
 	// encourage smoothness
@@ -1041,18 +1044,14 @@ FORCEINLINE float DepthEstimatorT<MODEL>::ScorePatch(const DepthData::ViewData& 
 	}
 	#endif
 	if (!image1.depthMap.empty()) {
-		ASSERT(OPTDENSE::fEstimationGeometricWeight > 0);
-		score += OPTDENSE::fEstimationGeometricWeight * ComputeGeometricConsistency(image1, depth);
+		score += PatchMatchConstants::fEstimationGeometricWeight * ComputeGeometricConsistency(image1, depth);
 	}
-	// apply depth prior weight based on patch textureless;
-	// hard-cap the prior on medium to well-textured patches:
-	// 0.0025 is the optimum tested on several GT datasets
-	if (!lowResDepthMap.empty() && normSq0 < 0.0025f) {
+	// apply depth prior weight based on patch textureless (varRef scale, see PatchMatchConstants.h)
+	if (!lowResDepthMap.empty() && normSq0 < PatchMatchConstants::fDepthPriorMaxVar) {
 		const Depth d0 = lowResDepthMap(x0);
 		if (d0 > 0) {
 			const float deltaDepth(MINF(DepthSimilarity(d0, depth), 0.5f));
-			const float smoothSigmaDepth(-1.f / (1.f * 0.02f)); // 0.12: patch texture variance below 0.02 (0.12^2) is considered texture-less
-			const float factorDeltaDepth(DENSE_EXP(normSq0 * smoothSigmaDepth));
+			const float factorDeltaDepth(DENSE_EXP(normSq0 * PatchMatchConstants::fDepthPriorSigma));
 			score = (1.f-factorDeltaDepth)*score + factorDeltaDepth*deltaDepth;
 		}
 	}

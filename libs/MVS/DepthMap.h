@@ -36,6 +36,7 @@
 // I N C L U D E S /////////////////////////////////////////////////
 
 #include "PointCloud.h"
+#include "PatchMatchConstants.h"
 
 
 // D E F I N E S ///////////////////////////////////////////////////
@@ -131,7 +132,6 @@ extern MVS_API float fMinAngle;
 extern MVS_API float fOptimAngle;
 extern MVS_API float fMaxAngle;
 extern MVS_API float fWeightPointInsideROI;
-extern MVS_API float fDescriptorMinMagnitudeThreshold;
 extern MVS_API float fDepthReprojectionErrorThreshold;
 extern MVS_API float fDepthDiffThreshold;
 extern MVS_API float fNormalDiffThreshold;
@@ -171,7 +171,6 @@ extern MVS_API bool bEstimateConfidenceGPU; // when GPU (CUDA, Metal or OpenCL) 
 extern MVS_API unsigned nEstimationIters;
 extern MVS_API unsigned nEstimationGeometricIters;
 extern MVS_API unsigned nPatchMatchCUDAInstances;
-extern MVS_API float fEstimationGeometricWeight;
 extern MVS_API unsigned nRandomIters;
 extern MVS_API unsigned nRandomMaxScale;
 extern MVS_API float fRandomDepthRatio;
@@ -725,7 +724,6 @@ struct DepthEstimatorT : DepthEstimatorBase {
 
 	const float smoothBonusDepth, smoothBonusNormal;
 	const float smoothSigmaDepth, smoothSigmaNormal;
-	const float thMagnitudeSq;
 	const float angle1Range, angle2Range;
 	const float thConfSmall, thConfBig, thConfRand;
 	const float thRobust;

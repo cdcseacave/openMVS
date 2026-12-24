@@ -30,6 +30,7 @@
 */
 
 #include "PatchMatchCUDA.inl"
+#include "PatchMatchConstants.h"
 #include "Common/DepthGeometry.h"
 
 // static max supported views
@@ -386,23 +387,20 @@ __device__ inline void SampleWarpedPatch(const RefPatchCache& cache, const Image
 // weighted ZNCC cost of the sampled patch, blended with the depth prior in texture-less patches
 __device__ inline float ScoreNCC(const RefPatchCache& cache, const PatchSums& sums, const float depth, const float lowDepth)
 {
-	if (cache.varRef <= 0.f || (lowDepth <= 0 && cache.varRef < 1e-8f))
+	if (cache.varRef <= 0.f || (lowDepth <= 0 && cache.varRef < PatchMatchConstants::fMinRefVariance))
 		return fBadCost;
 	const float sumTrg = sums.sumTrg, sumTrgTrg = sums.sumTrgTrg, sumRefTrg = sums.sumRefTrg;
 	const float varTrg = sumTrgTrg * cache.bilateralWeightSum - sumTrg * sumTrg;
 	const float varRefTrg = cache.varRef * varTrg;
-	if (varTrg <= 0.f || varRefTrg < 1e-16f)
+	if (varTrg <= 0.f || varRefTrg < PatchMatchConstants::fMinVarianceProduct)
 		return fBadCost;
 	const float covarTrgRef = sumRefTrg * cache.bilateralWeightSum - cache.sumRef * sumTrg;
 	float ncc = 1.f - covarTrgRef * rsqrtf(varRefTrg);
 
-	// apply depth prior weight based on patch textureless;
-	// hard-cap the prior on medium to well-textured patches:
-	// 0.0025 is the optimum tested on several GT datasets
-	if (lowDepth > 0 && cache.varRef < 0.0025f) {
+	// apply depth prior weight based on patch textureless (varRef scale, see PatchMatchConstants.h)
+	if (lowDepth > 0 && cache.varRef < PatchMatchConstants::fDepthPriorMaxVar) {
 		const float deltaDepth(min((fabsf(lowDepth-depth) / lowDepth), 0.5f));
-		constexpr float smoothSigmaDepth(-1.f / (1.f * 0.02f)); // 0.12: patch texture variance below 0.02 (0.12^2) is considered texture-less
-		const float factorDeltaDepth(__expf(cache.varRef * smoothSigmaDepth));
+		const float factorDeltaDepth(__expf(cache.varRef * PatchMatchConstants::fDepthPriorSigma));
 		ncc = (1.f-factorDeltaDepth)*ncc + factorDeltaDepth*deltaDepth;
 	}
 	return max(0.f, min(2.f, ncc));
@@ -582,7 +580,7 @@ __device__ __forceinline__ void MultiViewScorePlane(const RefPatchCache& cache, 
 	}
 	if (GEOM) {
 		for (int imgId = 0; imgId < nNumViews; ++imgId)
-			costVector[imgId] += 0.1f * GeometricConsistencyWeight(depthImages[imgId], ref, imgId+1, plane, p);
+			costVector[imgId] += PatchMatchConstants::fEstimationGeometricWeight * GeometricConsistencyWeight(depthImages[imgId], ref, imgId+1, plane, p);
 	}
 }
 // same as above, but interpolate the plane to current pixel position
@@ -626,7 +624,7 @@ constexpr float smoothBonus = 0.2f; // the cost reduction of a hypothesis on the
 constexpr float smoothSigmaDepth = -1.f / (2.f * 0.02f * 0.02f); // distance to the smoothed plane relative to the depth, sigma 0.02
 constexpr float smoothAngleNormal = 13.f * (float)M_PI / 180.f; // normal sigma 13 deg
 constexpr float smoothSigmaNormal = 2.f * (-1.f / (2.f * smoothAngleNormal * smoothAngleNormal)); // applied to 1-cos: acos(c)^2 ~ 2*(1-c)
-constexpr float smoothSigmaTexture = -1.f / 0.0025f; // weight of the normal agreement by the texture of the reference patch (RefPatchCache::varRef): exp(-varRef/0.0025), 0.0025 the texture-less bound of ScoreNCC
+constexpr float smoothSigmaTexture = -1.f / PatchMatchConstants::fDepthPriorMaxVar; // weight of the normal agreement by the texture of the reference patch (RefPatchCache::varRef)
 constexpr float smoothSigmaColor = -1.f / (2.f * 25.f/255.f*25.f/255.f); // neighbor weight: gray similarity, as the patch bilateral weight
 constexpr float smoothSigmaConf = -1.f / (2.f * 0.3f * 0.3f); // neighbor weight: confidence from its cost, as the view-selection weight
 
