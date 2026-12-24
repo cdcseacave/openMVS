@@ -30,6 +30,7 @@
 */
 
 #include "PatchMatchCUDA.inl"
+#include "PatchMatchConstants.h"
 #include "Common/DepthGeometry.h"
 
 // static max supported views
@@ -290,10 +291,10 @@ __device__ inline float ComputeBilateralWeight(int xDist, int yDist, float pix, 
 // 25*13*nNumViews bilateral-weight evaluations per pixel).
 struct RefPatchCache {
 	float weight[N_PATCH_SAMPLES];        // bilateral weight per patch sample
-	float weightRefPix[N_PATCH_SAMPLES];  // weight * refPix per sample
-	float sumRef;                         // Σ weight * refPix
+	float weightRefPix[N_PATCH_SAMPLES];  // weight * (refPix - refCenterPix) per sample
+	float sumRef;                         // Σ weight * (refPix - refCenterPix)
 	float bilateralWeightSum;             // Σ weight
-	float varRef;                         // sumRefRef*Σw - sumRef^2
+	float varRef;                         // shifted variance: sumRefRef*Σw - sumRef^2
 };
 
 // reference image texel at pixel x: an equirectangular reference texture takes normalized
@@ -323,11 +324,14 @@ __device__ inline void ComputeRefPatchCache(const ImagePixels refImage, const Po
 			#else
 			const float w = ComputeBilateralWeight(j, i, refPix, refCenterPix);
 			#endif
-			const float wRef = w * refPix;
+			// Shift intensities by refCenterPix: variance is shift-invariant, so constant patches
+			// yield exact 0.f and low-contrast patches avoid single-precision cancellation.
+			const float diff = refPix - refCenterPix;
+			const float wRef = w * diff;
 			cache.weight[idx] = w;
 			cache.weightRefPix[idx] = wRef;
 			sumRef += wRef;
-			sumRefRef += wRef * refPix;
+			sumRefRef += wRef * diff;
 			bws += w;
 			++idx;
 		}
@@ -342,6 +346,20 @@ __device__ inline void ComputeRefPatchCache(const ImagePixels refImage, const Po
 // column (dy); offset moves the dehomogenized coordinates onto the texel centers
 struct PatchSums {
 	float sumTrg = 0.f, sumTrgTrg = 0.f, sumRefTrg = 0.f;
+	float firstTrg = 0.f;
+
+	// Shift target intensities by the first sample so constant target patches yield exact 0.f
+	// variance and low-contrast patches avoid catastrophic cancellation, with zero extra fetches.
+	__device__ inline void Add(const RefPatchCache& cache, int idx, float trgPix) {
+		ASSERT(idx >= 0 && idx < N_PATCH_SAMPLES);
+		if (idx == 0)
+			firstTrg = trgPix;
+		const float diff = trgPix - firstTrg;
+		const float wTrg = cache.weight[idx] * diff;
+		sumTrg += wTrg;
+		sumTrgTrg += wTrg * diff;
+		sumRefTrg += cache.weightRefPix[idx] * diff;
+	}
 };
 __device__ inline void SampleWarpedPatch(const RefPatchCache& cache, const ImagePixels trgImage, Point3 X, const Point3& dx, const Point3& dy, const float offsetX, const float offsetY, PatchSums& sums)
 {
@@ -357,11 +375,7 @@ __device__ inline void SampleWarpedPatch(const RefPatchCache& cache, const Image
 			const float trgPx = X.x() * invZ + offsetX;
 			const float trgPy = X.y() * invZ + offsetY;
 			const float trgPix = tex2D<float>(trgImage, trgPx, trgPy);
-			const float w = cache.weight[idx];
-			const float wTrg = w * trgPix;
-			sums.sumTrg += wTrg;
-			sums.sumTrgTrg += wTrg * trgPix;
-			sums.sumRefTrg += cache.weightRefPix[idx] * trgPix;
+			sums.Add(cache, idx, trgPix);
 			++idx;
 			X += dx;
 		}
@@ -373,23 +387,20 @@ __device__ inline void SampleWarpedPatch(const RefPatchCache& cache, const Image
 // weighted ZNCC cost of the sampled patch, blended with the depth prior in texture-less patches
 __device__ inline float ScoreNCC(const RefPatchCache& cache, const PatchSums& sums, const float depth, const float lowDepth)
 {
-	if (lowDepth <= 0 && cache.varRef < 1e-8f)
+	if (cache.varRef <= 0.f || (lowDepth <= 0 && cache.varRef < PatchMatchConstants::fMinRefVariance))
 		return fBadCost;
 	const float sumTrg = sums.sumTrg, sumTrgTrg = sums.sumTrgTrg, sumRefTrg = sums.sumRefTrg;
 	const float varTrg = sumTrgTrg * cache.bilateralWeightSum - sumTrg * sumTrg;
 	const float varRefTrg = cache.varRef * varTrg;
-	if (varRefTrg < 1e-16f)
+	if (varTrg <= 0.f || varRefTrg < PatchMatchConstants::fMinVarianceProduct)
 		return fBadCost;
 	const float covarTrgRef = sumRefTrg * cache.bilateralWeightSum - cache.sumRef * sumTrg;
 	float ncc = 1.f - covarTrgRef * rsqrtf(varRefTrg);
 
-	// apply depth prior weight based on patch textureless;
-	// hard-cap the prior on medium to well-textured patches:
-	// 0.0025 is the optimum tested on several GT datasets
-	if (lowDepth > 0 && cache.varRef < 0.0025f) {
+	// apply depth prior weight based on patch textureless (varRef scale, see PatchMatchConstants.h)
+	if (lowDepth > 0 && cache.varRef < PatchMatchConstants::fDepthPriorMaxVar) {
 		const float deltaDepth(min((fabsf(lowDepth-depth) / lowDepth), 0.5f));
-		constexpr float smoothSigmaDepth(-1.f / (1.f * 0.02f)); // 0.12: patch texture variance below 0.02 (0.12^2) is considered texture-less
-		const float factorDeltaDepth(__expf(cache.varRef * smoothSigmaDepth));
+		const float factorDeltaDepth(__expf(cache.varRef * PatchMatchConstants::fDepthPriorSigma));
 		ncc = (1.f-factorDeltaDepth)*ncc + factorDeltaDepth*deltaDepth;
 	}
 	return max(0.f, min(2.f, ncc));
@@ -440,11 +451,7 @@ __device__ __forceinline__ bool SampleExactPatch(const RefPatchCache& cache, con
 			Point2 x;
 			trg.ProjectFast(view.R * ray * (nX / den) + view.t, x);
 			const float trgPix = tex2D<float>(trgImage, (x.x() + 0.5f) * view.texScale.x(), (x.y() + 0.5f) * view.texScale.y());
-			const float w = cache.weight[idx];
-			const float wTrg = w * trgPix;
-			sums.sumTrg += wTrg;
-			sums.sumTrgTrg += wTrg * trgPix;
-			sums.sumRefTrg += cache.weightRefPix[idx] * trgPix;
+			sums.Add(cache, idx, trgPix);
 		}
 	}
 	return true;
@@ -573,7 +580,7 @@ __device__ __forceinline__ void MultiViewScorePlane(const RefPatchCache& cache, 
 	}
 	if (GEOM) {
 		for (int imgId = 0; imgId < nNumViews; ++imgId)
-			costVector[imgId] += 0.1f * GeometricConsistencyWeight(depthImages[imgId], ref, imgId+1, plane, p);
+			costVector[imgId] += PatchMatchConstants::fEstimationGeometricWeight * GeometricConsistencyWeight(depthImages[imgId], ref, imgId+1, plane, p);
 	}
 }
 // same as above, but interpolate the plane to current pixel position
@@ -617,7 +624,7 @@ constexpr float smoothBonus = 0.2f; // the cost reduction of a hypothesis on the
 constexpr float smoothSigmaDepth = -1.f / (2.f * 0.02f * 0.02f); // distance to the smoothed plane relative to the depth, sigma 0.02
 constexpr float smoothAngleNormal = 13.f * (float)M_PI / 180.f; // normal sigma 13 deg
 constexpr float smoothSigmaNormal = 2.f * (-1.f / (2.f * smoothAngleNormal * smoothAngleNormal)); // applied to 1-cos: acos(c)^2 ~ 2*(1-c)
-constexpr float smoothSigmaTexture = -1.f / 0.0025f; // weight of the normal agreement by the texture of the reference patch (RefPatchCache::varRef): exp(-varRef/0.0025), 0.0025 the texture-less bound of ScoreNCC
+constexpr float smoothSigmaTexture = -1.f / PatchMatchConstants::fDepthPriorMaxVar; // weight of the normal agreement by the texture of the reference patch (RefPatchCache::varRef)
 constexpr float smoothSigmaColor = -1.f / (2.f * 25.f/255.f*25.f/255.f); // neighbor weight: gray similarity, as the patch bilateral weight
 constexpr float smoothSigmaConf = -1.f / (2.f * 0.3f * 0.3f); // neighbor weight: confidence from its cost, as the view-selection weight
 
@@ -1017,11 +1024,13 @@ __global__ void FilterPlanes(Point4* planes, float* costs, unsigned* selectedVie
 
 
 // upload host cameras / params into their __constant__ symbols on cudaStream
-__host__ void PatchMatch::UploadCameras()
+__host__ bool PatchMatch::UploadCameras()
 {
 	const size_t n = cameras.size();
 	ASSERT(n <= MAX_VIEWS + 1);
-	CUDA_CHECK(cudaMemcpyToSymbolAsync(g_cameraStorage, cameras.data(), sizeof(Camera) * n, 0, cudaMemcpyHostToDevice, cudaStream));
+	if (!ReportError(cudaMemcpyToSymbolAsync(g_cameraStorage, cameras.data(), sizeof(Camera) * n, 0, cudaMemcpyHostToDevice, cudaStream),
+			"cudaMemcpyToSymbolAsync(g_cameraStorage)", __FILE__, __LINE__))
+		return false;
 	// the views relative to the reference
 	ModelView views[MAX_VIEWS + 1];
 	const Pose& ref = cameras[0].pose;
@@ -1034,14 +1043,16 @@ __host__ void PatchMatch::UploadCameras()
 		view.texScale = (params.sphericalViews >> i) & 1u ?
 			Point2(1.f / camera.size.x(), 1.f / camera.size.y()) : Point2(1.f, 1.f);
 	}
-	CUDA_CHECK(cudaMemcpyToSymbolAsync(g_viewStorage, views, sizeof(ModelView) * n, 0, cudaMemcpyHostToDevice, cudaStream));
+	return ReportError(cudaMemcpyToSymbolAsync(g_viewStorage, views, sizeof(ModelView) * n, 0, cudaMemcpyHostToDevice, cudaStream),
+		"cudaMemcpyToSymbolAsync(g_viewStorage)", __FILE__, __LINE__);
 }
-__host__ void PatchMatch::UploadParams()
+__host__ bool PatchMatch::UploadParams()
 {
-	CUDA_CHECK(cudaMemcpyToSymbolAsync(g_params, &params, sizeof(Params), 0, cudaMemcpyHostToDevice, cudaStream));
+	return ReportError(cudaMemcpyToSymbolAsync(g_params, &params, sizeof(Params), 0, cudaMemcpyHostToDevice, cudaStream),
+		"cudaMemcpyToSymbolAsync(g_params)", __FILE__, __LINE__);
 }
 
-__host__ void PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
+__host__ bool PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
 {
 	const unsigned width = cameras[0].size.x();
 	const unsigned height = cameras[0].size.y();
@@ -1055,7 +1066,8 @@ __host__ void PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
 	const dim3 gridSizeCheckerboard((width + BLOCK_W - 1) / BLOCK_W, ((height / 2) + BLOCK_H - 1) / BLOCK_H, 1);
 
 	// refresh constant-memory params for this pyramid level
-	UploadParams();
+	if (!UploadParams())
+		return false;
 
 	// dispatch templated kernels by bGeomConsistency and the camera models
 	#define LAUNCH_MODEL(KERNEL, MODEL, GRID, ...) { \
@@ -1091,11 +1103,18 @@ __host__ void PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
 	if (params.fThresholdKeepCost > 0)
 		FilterPlanes<<<gridSizeFull, blockSize, 0, cudaStream>>>(cudaDepthNormalEstimates, cudaDepthNormalCosts, cudaSelectedViews, width, height);
 
-	cudaMemcpyAsync(depthNormalEstimates, cudaDepthNormalEstimates, sizeof(Point4) * width * height, cudaMemcpyDeviceToHost, cudaStream);
-	if (ptrCostMap)
-		cudaMemcpyAsync(ptrCostMap, cudaDepthNormalCosts, sizeof(float) * width * height, cudaMemcpyDeviceToHost, cudaStream);
-	if (ptrViewsMap)
-		cudaMemcpyAsync(ptrViewsMap, cudaSelectedViews, sizeof(uint32_t) * width * height, cudaMemcpyDeviceToHost, cudaStream);
+	if (!ReportError(cudaGetLastError(), "PatchMatch kernel launch", __FILE__, __LINE__))
+		return false;
+	if (!ReportError(cudaMemcpyAsync(depthNormalEstimates, cudaDepthNormalEstimates, sizeof(Point4) * width * height, cudaMemcpyDeviceToHost, cudaStream),
+			"cudaMemcpyAsync(depthNormalEstimates)", __FILE__, __LINE__))
+		return false;
+	if (ptrCostMap && !ReportError(cudaMemcpyAsync(ptrCostMap, cudaDepthNormalCosts, sizeof(float) * width * height, cudaMemcpyDeviceToHost, cudaStream),
+			"cudaMemcpyAsync(ptrCostMap)", __FILE__, __LINE__))
+		return false;
+	if (ptrViewsMap && !ReportError(cudaMemcpyAsync(ptrViewsMap, cudaSelectedViews, sizeof(uint32_t) * width * height, cudaMemcpyDeviceToHost, cudaStream),
+			"cudaMemcpyAsync(ptrViewsMap)", __FILE__, __LINE__))
+		return false;
+	return true;
 }
 /*----------------------------------------------------------------*/
 

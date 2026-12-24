@@ -18,10 +18,13 @@ prior with continuous multi-view confirmation and a free-space-violation penalty
 (the backend-neutral neighbour descriptors and fused-launch request), `libs/MVS/ConfidenceCUDA.{h,cu}`
 (CUDA kernels + launchers), `libs/MVS/ConfidenceMetal.metal` (Metal kernels, a hand mirror of the CUDA
 ones) and `libs/MVS/PatchMatchMetal.mm` (their launcher, `PatchMatch::Impl::RunConfidence`),
+`libs/MVS/ConfidenceCL.cl` (OpenCL C 1.2 kernels, embedded at configure time) and
+`libs/MVS/PatchMatchCL.cpp` (their launcher, `PatchMatch::Impl::EnqueueConfidence`/`RunConfidence`,
+`PatchMatch::AdjustConfidence`),
 `libs/MVS/SceneDensify.cpp` (`DepthMapsData::ComputeIntraMapPrior`, `GetIntraMapPrior`,
 `AdjustConfidence` (two overloads), `HasGPUConfidence`, `AdjustConfidenceGPU`,
-`AdjustConfidenceSweep`), `libs/MVS/PatchMatchCUDA.cpp` and `PatchMatchMetal.mm` (fused launch inside
-`PatchMatch::EstimateDepthMap`), `libs/MVS/DMapCache.{h,cpp}` (phase-lifetime depth-map cache used
+`AdjustConfidenceSweep`), `libs/MVS/PatchMatchCUDA.cpp`, `PatchMatchMetal.mm` and `PatchMatchCL.cpp`
+(fused launch inside `PatchMatch::EstimateDepthMap`), `libs/MVS/DMapCache.{h,cpp}` (phase-lifetime depth-map cache used
 by the standalone sweep), `libs/MVS/DepthMap.h` (`OPTDENSE::DepthFlags`, `DepthData::bConfAdjusted`),
 `libs/IO/Interface.h` (`HeaderDepthDataRaw::CONF_ADJUSTED`).
 
@@ -132,7 +135,7 @@ is a function of raw neighbour confidences only. This is enforced structurally:
 `OPTDENSE::nOptimize` (`--postprocess-dmaps`) bits: `1` `REMOVE_SPECKLES`, `2` `FILL_GAPS`, `4`
 `ADJUST_CONFIDENCE_AUTO` (default), `8` `ADJUST_CONFIDENCE` (force on). `Scene::ComputeDepthMaps`
 resolves `AUTO` once per call, once the estimation backend is known
-(`SceneDensify.cpp`), to `ADJUST_CONFIDENCE` only when **all** of: a GPU (CUDA or Metal)
+(`SceneDensify.cpp`), to `ADJUST_CONFIDENCE` only when **all** of: a GPU (CUDA, Metal or OpenCL)
 PatchMatch pool exists and `OPTDENSE::bEstimateConfidenceGPU` is true (`HasGPUConfidence`),
 `nFusionMode >= 0`, and `nEstimationGeometricIters > 0` — otherwise it resolves to off. The
 resolution is scoped to that call (restored on return), so a later `DenseReconstruction` in the same
@@ -140,8 +143,8 @@ process re-resolves `AUTO` for its own backend. CPU estimation therefore always 
 
 When `ADJUST_CONFIDENCE` is set (auto-resolved or forced), three paths exist, tried in this order:
 
-1. **Fused in-estimation** (`PatchMatch::EstimateDepthMap`, `PatchMatchCUDA.cpp` or
-   `PatchMatchMetal.mm`, the request built by `MakeConfAdjustRequest`): fires
+1. **Fused in-estimation** (`PatchMatch::EstimateDepthMap`, `PatchMatchCUDA.cpp`,
+   `PatchMatchMetal.mm` or `PatchMatchCL.cpp`, the request built by `MakeConfAdjustRequest`): fires
    only when `scaleNumber == 0`, `params.bGeomConsistency`, this is the last geometric-consistency
    iteration, and `nOptimize & OPTIMIZE` (speckle/gap filters) is **not** set — those filters run
    after estimation and would change the depth the confidence was computed from, so the fused path
@@ -155,11 +158,14 @@ When `ADJUST_CONFIDENCE` is set (auto-resolved or forced), three paths exist, tr
    its shared estimates buffer — so the fused result equals the epilogue's and the CPU's, whose
    estimation never produces those depths. On success `confMap` is written
    directly, skipping the cost→confidence conversion the caller would otherwise apply.
+   On OpenCL (pinhole references and neighbours only), `ConfidenceCL.cl` runs after full-resolution
+   read-back, streaming one neighbour per `ConfidenceSweep` launch into a reserved slot (~36 B/px).
 2. **Epilogue GPU re-upload** (`DepthMapsData::AdjustConfidenceGPU`, called from the
    `EVT_SAVEDEPTHMAP` handler): runs when the fused launch did not run or failed (`bConfAdjusted`
    still false) — e.g. speckle/gap filters on, non-contiguous maps, or a GPU error. Re-uploads the
-   reference and neighbour maps and runs `MVS::CUDA::RunConfidenceCUDA` or
-   `MVS::METAL::PatchMatch::AdjustConfidence` (on the first instance of the pool).
+   reference and neighbour maps and runs `MVS::CUDA::RunConfidenceCUDA`,
+   `MVS::METAL::PatchMatch::AdjustConfidence`, or `MVS::CL::PatchMatch::AdjustConfidence` (through
+   a leased instance of `GPUWorkerPool`).
 3. **Standalone CPU sweep** (`DepthMapsData::AdjustConfidence(DepthData&, const IIndexArr&)`,
    `--postprocess-dmaps 8`, CPU estimation, `--geometric-iters 0`, or re-adjusting already-saved
    dmaps): its own phase (`EVT_FILTERDEPTHMAP` / `EVT_ADJUSTDEPTHMAP`), using up to 8 neighbours per
@@ -183,8 +189,8 @@ checks it before trusting a neighbour's confidence (see above).
 
 | CLI option | struct field | default | meaning |
 |---|---|---|---|
-| `--postprocess-dmaps` | `OPTDENSE::nOptimize` | `4` (`ADJUST_CONFIDENCE_AUTO`) | `0` disabled, `1` remove-speckles, `2` fill-gaps, `4` auto (on for GPU estimation, CUDA or Metal, off otherwise), `8` force on |
-| *(dense config file only)* | `OPTDENSE::bEstimateConfidenceGPU` | `true` | when a GPU (CUDA or Metal) estimates, run the recalibration on it; `0` forces the CPU sweep |
+| `--postprocess-dmaps` | `OPTDENSE::nOptimize` | `4` (`ADJUST_CONFIDENCE_AUTO`) | `0` disabled, `1` remove-speckles, `2` fill-gaps, `4` auto (on for GPU estimation, CUDA, Metal or OpenCL, off otherwise), `8` force on |
+| *(dense config file only)* | `OPTDENSE::bEstimateConfidenceGPU` | `true` | when a GPU (CUDA, Metal or OpenCL) estimates, run the recalibration on it; `0` forces the CPU sweep |
 | *(dense config file only)* | `OPTDENSE::fNCCThresholdKeep` | `0.9` | `minConfidence = 1 − this` is gate 4's centre (the estimation's photometric floor) |
 | — (compile-time) | `ConfRefine::CONFIRM_DEPTH` | `0.005` | gate 1 relative-depth width; unit of the free-space margin and the prior's plane-fit band |
 | — (compile-time) | `ConfRefine::CONFIRM_SIN_ANGLE` | `sin 20°` | gate 2: triangulation angle of a full vote |
@@ -206,7 +212,7 @@ floor.
 
 - **Single Jacobi pass**: adjusted confidence is a pure function of raw neighbour data; never cache
   or read adjusted confidence as a neighbour's evidence (see §2).
-- **AUTO requires all of**: a non-empty GPU (CUDA or Metal) PatchMatch pool, `bEstimateConfidenceGPU`,
+- **AUTO requires all of**: a non-empty GPU (CUDA, Metal or OpenCL) PatchMatch pool, `bEstimateConfidenceGPU`,
   `nFusionMode >= 0`, `nEstimationGeometricIters > 0`. CPU estimation always resolves `AUTO` to off.
 - **The fused path only fires on the last geometric-consistency iteration, at full resolution, with
   the speckle/gap filters off.** Any post-estimation filter forces the epilogue path instead, since

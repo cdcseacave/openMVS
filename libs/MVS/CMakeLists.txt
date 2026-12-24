@@ -63,6 +63,19 @@ if(_USE_METAL)
 	LIST(APPEND LIBRARY_FILES_C "${CMAKE_CURRENT_SOURCE_DIR}/PatchMatchMetal.mm")
 endif()
 
+# OpenCL backend: embed the kernels (CameraModelsCL.cl, PatchMatchCL.cl, ConfidenceCL.cl)
+# as byte arrays in <name>_cl.h at configure time, compiled at runtime by the OpenCL driver.
+if(_USE_OPENCL)
+	foreach(_CL_NAME CameraModelsCL PatchMatchCL ConfidenceCL)
+		set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_CL_NAME}.cl")
+		file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${_CL_NAME}.cl" _CL_HEX HEX)
+		string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _CL_BYTES "${_CL_HEX}")
+		# Written only when changed so a reconfigure does not rebuild PatchMatchCL.cpp.
+		file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${_CL_NAME}_cl.h" @ONLY CONTENT
+			"// AUTO-GENERATED at configure time from @_CL_NAME@.cl -- do not edit.\n#pragma once\nstatic const char k@_CL_NAME@[] = {@_CL_BYTES@0x00};\n")
+	endforeach()
+endif()
+
 cxx_library_with_type(MVS "Libs" "" "${cxx_default}"
 	${LIBRARY_FILES_C} ${LIBRARY_FILES_H}
 	${CUDA_LIBRARY_FILES_C} ${CUDA_LIBRARY_FILES_H}
@@ -96,6 +109,14 @@ if(_USE_METAL)
 	else()
 		MESSAGE(STATUS "No offline Metal compiler: the Metal kernels are compiled at runtime only")
 	endif()
+endif()
+
+if(_USE_OPENCL)
+	TARGET_INCLUDE_DIRECTORIES(MVS PRIVATE "${CMAKE_CURRENT_BINARY_DIR}") # generated *_cl.h
+endif()
+
+if(_USE_OPENCL)
+	TARGET_INCLUDE_DIRECTORIES(MVS PRIVATE "${CMAKE_CURRENT_BINARY_DIR}") # generated *_cl.h
 endif()
 
 # Manually set Common.h as the precompiled header

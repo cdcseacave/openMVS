@@ -37,6 +37,10 @@
 
 #include "SemiGlobalMatcher.h"
 #include "ImageCache.h"
+#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
+#include <condition_variable>
+#include <mutex>
+#endif
 
 
 // S T R U C T S ///////////////////////////////////////////////////
@@ -55,6 +59,98 @@ namespace METAL {
 class PatchMatch;
 } // namespace METAL
 #endif // _USE_METAL
+#ifdef _USE_OPENCL
+namespace CL {
+class PatchMatch;
+} // namespace CL
+#endif // _USE_OPENCL
+
+#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
+// Slot-leased pool of GPU PatchMatch instances shared across host workers.
+// Releasing a lease before a CPU fallback lets sibling workers keep the GPU busy,
+// and running poolSize + 1 host threads overlaps view I/O with kernel execution.
+template <typename T>
+class GPUWorkerPool
+{
+public:
+	class Lease {
+	public:
+		Lease(GPUWorkerPool& pool, unsigned slot) : pPool(&pool), nSlot(slot) {}
+		~Lease() { Release(); }
+		Lease(const Lease&) = delete;
+		Lease& operator=(const Lease&) = delete;
+		Lease(Lease&& other) noexcept : pPool(other.pPool), nSlot(other.nSlot) { other.pPool = nullptr; }
+		Lease& operator=(Lease&& other) noexcept {
+			if (this != &other) {
+				Release();
+				pPool = other.pPool;
+				nSlot = other.nSlot;
+				other.pPool = nullptr;
+			}
+			return *this;
+		}
+		T* operator->() const { ASSERT(pPool); return pPool->instances[nSlot].get(); }
+		T& operator*() const { ASSERT(pPool); return *pPool->instances[nSlot]; }
+		void Release() {
+			if (pPool) {
+				pPool->ReleaseSlot(nSlot);
+				pPool = nullptr;
+			}
+		}
+	private:
+		GPUWorkerPool* pPool;
+		unsigned nSlot;
+	};
+
+	GPUWorkerPool() = default;
+	GPUWorkerPool(const GPUWorkerPool&) = delete;
+	GPUWorkerPool& operator=(const GPUWorkerPool&) = delete;
+
+	bool Empty() const { return instances.empty(); }
+	size_t Size() const { return instances.size(); }
+	void Reserve(size_t n) { instances.reserve(n); }
+	void Add(std::unique_ptr<T> pInstance) {
+		ASSERT(pInstance);
+		const unsigned slot((unsigned)instances.size());
+		instances.emplace_back(std::move(pInstance));
+		freeSlots.push_back(slot);
+	}
+	void Clear() {
+		ASSERT(freeSlots.size() == instances.size());
+		instances.clear();
+		freeSlots.clear();
+	}
+	Lease Acquire() {
+		ASSERT(!instances.empty());
+		std::unique_lock<std::mutex> lock(mutex);
+		cv.wait(lock, [this]() { return !freeSlots.empty(); });
+		const unsigned slot(freeSlots.back());
+		freeSlots.pop_back();
+		return Lease(*this, slot);
+	}
+	template <typename Fn>
+	void ForEach(Fn&& fn) {
+		ASSERT(freeSlots.size() == instances.size());
+		for (auto& pInstance : instances)
+			fn(*pInstance);
+	}
+
+private:
+	void ReleaseSlot(unsigned slot) {
+		{
+			const std::lock_guard<std::mutex> lock(mutex);
+			ASSERT(slot < instances.size() && freeSlots.size() < instances.size());
+			freeSlots.push_back(slot);
+		}
+		cv.notify_one();
+	}
+
+	std::vector<std::unique_ptr<T>> instances;
+	std::vector<unsigned> freeSlots;
+	std::mutex mutex;
+	std::condition_variable cv;
+};
+#endif // _USE_CUDA || _USE_METAL || _USE_OPENCL
 
 // structure used to compute all depth-maps
 class MVS_API DepthMapsData
@@ -76,14 +172,17 @@ public:
 	// the CPU PatchMatch estimation, for a reference of camera model MODEL
 	template<template<typename> class MODEL>
 	bool EstimateDepthMapCPU(IIndex idxImage, int nGeometricIter);
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
+	// Per-image CPU fallback after a GPU failure or unsupported view; serialized because
+	// EstimateDepthMapCPU shares coords and prevDepthMapSize, and counted per pass.
+	bool EstimateDepthMapCPUFallback(IIndex idxImage, int nGeometricIter);
+	#endif
 
 	#ifdef _USE_CUDA
 	// Construct poolSize PatchMatch instances ready for the depth-map phase;
 	// returns false if no CUDA device can be used (caller falls back to CPU).
 	bool AllocateCudaPool(unsigned poolSize);
-	// Tear down per-instance state and re-init for the geometric-consistency
-	// phase, resetting the slot counter and bumping the epoch so worker threads
-	// re-claim slots cleanly even if the OS reuses them across the boundary.
+	// Tear down per-instance state and re-init for the geometric-consistency phase.
 	void ReinitCudaPoolForGeom();
 	#endif // _USE_CUDA
 
@@ -91,9 +190,18 @@ public:
 	// Construct poolSize Metal PatchMatch instances; returns false if no Metal
 	// device is available (caller falls back to CPU).
 	bool AllocateMetalPool(unsigned poolSize);
-	// Re-init each instance for the geometric-consistency phase (bump epoch).
+	// Re-init each instance for the geometric-consistency phase.
 	void ReinitMetalPoolForGeom();
 	#endif // _USE_METAL
+
+	#ifdef _USE_OPENCL
+	// Construct poolSize OpenCL PatchMatch instances sharing the device, each with its device
+	// buffers reserved for depth-maps of at most maxViews views of at most maxLayer (references
+	// of at most maxRef), and confidence buffers when bConfidence is true.
+	bool AllocateCLPool(unsigned poolSize, const cv::Size& maxLayer, IIndex maxViews, const cv::Size& maxRef, bool bConfidence);
+	// Re-init each instance for the geometric-consistency phase.
+	void ReinitCLPoolForGeom();
+	#endif // _USE_OPENCL
 
 	bool RemoveSmallSegments(DepthData& depthData);
 	bool GapInterpolation(DepthData& depthData);
@@ -118,11 +226,11 @@ public:
 	// above indexes into. Writes depthDataRef.confMap directly (no confMapAdjusted deferred swap: see
 	// the .cpp comment for why the standalone phase's race does not apply here).
 	bool AdjustConfidence(DepthData& depthDataRef);
-	// whether the GPU estimating the depth-maps (CUDA or Metal) also recalibrates their confidence:
+	// whether the GPU estimating the depth-maps (CUDA, Metal or OpenCL) also recalibrates their confidence:
 	// a GPU PatchMatch pool exists and bEstimateConfidenceGPU is set
 	bool HasGPUConfidence() const;
 	// GPU counterpart of AdjustConfidence(DepthData&) -- same neighbor build, the prior +
-	// confirmation sweep run on the estimating GPU (ConfidenceCUDA.cu or ConfidenceMetal.metal);
+	// confirmation sweep run on the estimating GPU (ConfidenceCUDA.cu, ConfidenceMetal.metal or ConfidenceCL.cl);
 	// requires HasGPUConfidence(). Returns false on any GPU error (CPU fallback).
 	bool AdjustConfidenceGPU(DepthData& depthDataRef);
 	void MergeDepthMaps(PointCloud& pointcloud, bool bEstimateColor, bool bEstimateNormal);
@@ -157,23 +265,26 @@ public:
 	DepthEstimator::MapRefArr coordsTrg; // ... same for target image
 
 	#ifdef _USE_CUDA
-	// One PatchMatch instance per worker thread; each worker claims a slot via
-	// thread-local index gated by pmCUDAEpoch. Lets the {UploadCameras + kernel
-	// launch} window stay mutex-serialized via the global event chain while the
-	// per-instance host prep (image upload, depth-prior packing, result unpack)
-	// runs lock-free in parallel across the SceneDensify ThreadPool workers.
-	std::vector<std::unique_ptr<MVS::CUDA::PatchMatch>> pmCUDAPool;
-	mutable volatile Thread::safe_t pmCUDANextIdx;
-	mutable volatile Thread::safe_t pmCUDAEpoch;
+	// Slot-leased CUDA/HIP PatchMatch pool; host prep and result unpack run in
+	// parallel while the global event chain orders __constant__ memory accesses.
+	GPUWorkerPool<MVS::CUDA::PatchMatch> pmCUDAPool;
 	#endif // _USE_CUDA
 
 	#ifdef _USE_METAL
-	// One Metal PatchMatch instance per worker thread; claimed via thread-local
-	// slot. No global serialization needed (kernels take all state via buffers).
-	std::vector<std::unique_ptr<MVS::METAL::PatchMatch>> pmMetalPool;
-	mutable volatile Thread::safe_t pmMetalNextIdx;
-	mutable volatile Thread::safe_t pmMetalEpoch;
+	// Slot-leased Metal PatchMatch pool; no global serialization needed.
+	GPUWorkerPool<MVS::METAL::PatchMatch> pmMetalPool;
 	#endif // _USE_METAL
+
+	#ifdef _USE_OPENCL
+	// Slot-leased OpenCL PatchMatch pool; each instance owns its queue, programs and buffers.
+	GPUWorkerPool<MVS::CL::PatchMatch> pmCLPool;
+	#endif // _USE_OPENCL
+
+	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
+	// Serializes per-image CPU fallbacks across concurrent GPU workers and counts them per pass.
+	mutable std::mutex mtxCPUFallback;
+	volatile Thread::safe_t nGPUFallback;
+	#endif
 };
 /*----------------------------------------------------------------*/
 

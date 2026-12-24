@@ -36,6 +36,7 @@
 // I N C L U D E S /////////////////////////////////////////////////
 
 #include "PointCloud.h"
+#include "PatchMatchConstants.h"
 
 
 // D E F I N E S ///////////////////////////////////////////////////
@@ -87,8 +88,8 @@ namespace OPTDENSE {
 enum DepthFlags {
 	REMOVE_SPECKLES        = (1 << 0),
 	FILL_GAPS              = (1 << 1),
-	// default: enable ADJUST_CONFIDENCE only when the recalibration is nearly free, i.e. when CUDA
-	// estimates the depth-maps and the confidence runs fused into the last geometric-consistency
+	// default: enable ADJUST_CONFIDENCE only when the recalibration is nearly free, i.e. when a GPU
+	// (CUDA, Metal or OpenCL) estimates the depth-maps and the confidence runs in the last geometric-consistency
 	// iteration off the already-resident buffers. On the CPU the recalibration is a separate
 	// full-resolution sweep costing roughly as much as a fusion pass, so it stays off unless the
 	// user asks for it explicitly (--postprocess-dmaps 8). Scene::ComputeDepthMaps resolves this to
@@ -131,7 +132,6 @@ extern MVS_API float fMinAngle;
 extern MVS_API float fOptimAngle;
 extern MVS_API float fMaxAngle;
 extern MVS_API float fWeightPointInsideROI;
-extern MVS_API float fDescriptorMinMagnitudeThreshold;
 extern MVS_API float fDepthReprojectionErrorThreshold;
 extern MVS_API float fDepthDiffThreshold;
 extern MVS_API float fNormalDiffThreshold;
@@ -167,11 +167,10 @@ extern MVS_API int nFuseViolationMax;
 // off by default: worth enabling when the dense point-cloud itself is the final output, not when a
 // mesh reconstruction follows (which interpolates the extra points anyway).
 extern MVS_API bool bFuseRecycleDropped;
-extern MVS_API bool bEstimateConfidenceGPU; // when GPU (CUDA or Metal) estimation is used, run ADJUST_CONFIDENCE on the GPU integrated into the last geometric-consistency iteration (default); 0 forces the CPU version
+extern MVS_API bool bEstimateConfidenceGPU; // when GPU (CUDA, Metal or OpenCL) estimation is used, run ADJUST_CONFIDENCE on the GPU in the last geometric-consistency iteration (default); 0 forces the CPU version
 extern MVS_API unsigned nEstimationIters;
 extern MVS_API unsigned nEstimationGeometricIters;
 extern MVS_API unsigned nPatchMatchCUDAInstances;
-extern MVS_API float fEstimationGeometricWeight;
 extern MVS_API unsigned nRandomIters;
 extern MVS_API unsigned nRandomMaxScale;
 extern MVS_API float fRandomDepthRatio;
@@ -528,6 +527,7 @@ struct DepthEstimatorT : DepthEstimatorBase {
 	WeightMap& weightMap0;
 	#endif
 	DepthMap lowResDepthMap;
+	float fNCCThresholdKeep;
 
 	const unsigned nIteration; // current PatchMatch iteration
 	const DepthData::ViewDataArr images; // neighbor images used
@@ -583,6 +583,9 @@ struct DepthEstimatorT : DepthEstimatorBase {
 		#if DENSE_NCC != DENSE_NCC_DEFAULT
 		float sumSq, num;
 		#endif
+		#if DENSE_NCC == DENSE_NCC_WEIGHTED
+		float v0; // first target sample: shifting eliminates variance cancellation on flat patches
+		#endif
 		FORCEINLINE void operator()(float v) {
 			ASSERT(n < nTexels);
 			#if DENSE_NCC == DENSE_NCC_FAST
@@ -590,11 +593,14 @@ struct DepthEstimatorT : DepthEstimatorBase {
 			sumSq += SQUARE(v);
 			num += (*texels0)(n++)*v;
 			#elif DENSE_NCC == DENSE_NCC_WEIGHTED
+			if (n == 0)
+				v0 = v;
+			const float dv(v - v0);
 			const typename Weight::Pixel& pw = weights[n++];
-			const float vw(v*pw.weight);
+			const float vw(dv*pw.weight);
 			sum += vw;
-			sumSq += v*vw;
-			num += v*pw.tempWeight;
+			sumSq += dv*vw;
+			num += dv*pw.tempWeight;
 			#else
 			sum += (*texels1)(n++) = v;
 			#endif
@@ -602,7 +608,7 @@ struct DepthEstimatorT : DepthEstimatorBase {
 	};
 	inline PatchSums InitPatchSums() {
 		#if DENSE_NCC == DENSE_NCC_WEIGHTED
-		return PatchSums{weightMap0[x0.y*image0.image.width()+x0.x].weights, 0, 0.f, 0.f, 0.f};
+		return PatchSums{weightMap0[x0.y*image0.image.width()+x0.x].weights, 0, 0.f, 0.f, 0.f, 0.f};
 		#elif DENSE_NCC == DENSE_NCC_FAST
 		return PatchSums{&texels0, 0, 0.f, 0.f, 0.f};
 		#else
@@ -718,7 +724,6 @@ struct DepthEstimatorT : DepthEstimatorBase {
 
 	const float smoothBonusDepth, smoothBonusNormal;
 	const float smoothSigmaDepth, smoothSigmaNormal;
-	const float thMagnitudeSq;
 	const float angle1Range, angle2Range;
 	const float thConfSmall, thConfBig, thConfRand;
 	const float thRobust;

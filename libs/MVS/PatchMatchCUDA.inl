@@ -85,30 +85,33 @@ public:
 
 	void Init(bool bGeomConsistency);
 	void Release();
+	bool IsValid() const { return cudaStream != 0; }
 
 	// pConfRequest (optional): on the last geometric-consistency iteration, run the fused GPU
 	// confidence recalibration right after the estimation kernels, reusing the device-resident
-	// reference buffers (see ConfidenceCUDA.h ConfAdjustRequest); its done flag reports back
-	void EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = NULL);
+	// reference buffers (see ConfidenceCUDA.h ConfAdjustRequest); its done flag reports back.
+	// Returns false on CUDA/HIP allocation or execution failure, leaving depthData unchanged for CPU fallback.
+	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = NULL);
 
 	float4 GetPlaneHypothesis(const int index);
 	float GetCost(const int index);
 
 private:
+	static bool ReportError(cudaError_t err, const char* call, const char* file, int line);
 	void ReleaseCUDA();
-	void AllocatePatchMatchCUDA(const cv::Mat1f& image);
+	bool AllocatePatchMatchCUDA(const cv::Mat1f& image);
 	// an equirectangular view's textures take normalized coordinates, wrapping the columns
-	void AllocateImageCUDA(size_t i, const cv::Mat1f& image, bool bInitImage, bool bInitDepthMap, bool bSpherical);
-	void RunCUDA(float* ptrCostMap=NULL, uint32_t* ptrViewsMap=NULL);
-	void UploadCameras(); // upload host cameras into __constant__ g_cameras (and g_views if a view is spherical)
-	void UploadParams();  // upload host params into __constant__ g_params
+	bool AllocateImageCUDA(size_t i, const cv::Mat1f& image, bool bInitImage, bool bInitDepthMap, bool bSpherical);
+	bool RunCUDA(float* ptrCostMap=NULL, uint32_t* ptrViewsMap=NULL);
+	bool UploadCameras(); // upload host cameras into __constant__ g_cameras (and g_views if a view is spherical)
+	bool UploadParams();  // upload host params into __constant__ g_params
 	// For images large enough that the per-call driver-staging stall dominates
 	// (default threshold ~1.5 MP), copy a pageable cv::Mat1f into a per-instance
 	// pinned slot then enqueue a truly-async H->D DMA on cudaStream. For smaller
 	// mats falls back to a direct pageable DMA (the driver's internal chunked
 	// staging is cheap enough that the explicit memcpy + cudaHostAlloc overhead
 	// would otherwise be a net loss).
-	void StagedUploadCvMat(cudaArray_t dst, const cv::Mat1f& src,
+	bool StagedUploadCvMat(cudaArray_t dst, const cv::Mat1f& src,
 		std::vector<float*>& slots, std::vector<size_t>& areas, size_t slotIdx);
 
 public:
@@ -118,20 +121,20 @@ public:
 	std::vector<Camera> cameras;
 	std::vector<cudaTextureObject_t> textureImages;
 	std::vector<cudaTextureObject_t> textureDepths;
-	Point4* depthNormalEstimates;
+	Point4* depthNormalEstimates = NULL;
 
 	std::vector<cudaArray_t> cudaImageArrays;
 	std::vector<cudaArray_t> cudaDepthArrays;
-	cudaTextureObject_t* cudaTextureImages;
-	cudaTextureObject_t* cudaTextureDepths;
-	Point4* cudaDepthNormalEstimates;
-	float* cudaLowDepths;
-	float* cudaDepthNormalCosts;
-	curandState* cudaRandStates;
-	uint32_t* cudaSelectedViews;
+	cudaTextureObject_t* cudaTextureImages = NULL;
+	cudaTextureObject_t* cudaTextureDepths = NULL;
+	Point4* cudaDepthNormalEstimates = NULL;
+	float* cudaLowDepths = NULL;
+	float* cudaDepthNormalCosts = NULL;
+	curandState* cudaRandStates = NULL;
+	uint32_t* cudaSelectedViews = NULL;
 	// per-instance stream: scopes kernel launches and syncs to this PatchMatch
 	// instead of fencing the whole device, and enables async H<->D transfers
-	cudaStream_t cudaStream;
+	cudaStream_t cudaStream = 0;
 	// pinned host staging slots, indexed by view (image upload) or by neighbor
 	// (depth-prior upload). Grown on demand by StagedUploadCvMat above the area
 	// threshold; freed in Release(). Empty for workloads with small images.
