@@ -34,8 +34,8 @@
 * constants shared by the CPU (DepthMap.cpp) and CUDA/HIP (PatchMatchCUDA.cu) PatchMatch
 * estimators.
 *
-* Metal (PatchMatchMetal.metal) and OpenCL (PatchMatchCL.cl) mirror these exact values in their
-* embedded shader sources.
+* The OpenCL kernels (PatchMatchCL.cl) receive them as build options; Metal (PatchMatchMetal.metal)
+* mirrors these exact values in its embedded shader source.
 */
 
 #ifndef _MVS_PATCHMATCH_CONSTANTS_H_

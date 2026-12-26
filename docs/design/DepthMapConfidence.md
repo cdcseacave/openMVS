@@ -19,7 +19,7 @@ prior with continuous multi-view confirmation and a free-space-violation penalty
 (CUDA kernels + launchers), `libs/MVS/ConfidenceMetal.metal` (Metal kernels, a hand mirror of the CUDA
 ones) and `libs/MVS/PatchMatchMetal.mm` (their launcher, `PatchMatch::Impl::RunConfidence`),
 `libs/MVS/ConfidenceCL.cl` (OpenCL C 1.2 kernels, embedded at configure time) and
-`libs/MVS/PatchMatchCL.cpp` (their launcher, `PatchMatch::Impl::EnqueueConfidence`/`RunConfidence`,
+`libs/MVS/PatchMatchCL.cpp` (their launcher, `PatchMatch::Impl::StartConfidence`,
 `PatchMatch::AdjustConfidence`),
 `libs/MVS/SceneDensify.cpp` (`DepthMapsData::ComputeIntraMapPrior`, `GetIntraMapPrior`,
 `AdjustConfidence` (two overloads), `HasGPUConfidence`, `AdjustConfidenceGPU`,
@@ -158,14 +158,13 @@ When `ADJUST_CONFIDENCE` is set (auto-resolved or forced), three paths exist, tr
    its shared estimates buffer — so the fused result equals the epilogue's and the CPU's, whose
    estimation never produces those depths. On success `confMap` is written
    directly, skipping the cost→confidence conversion the caller would otherwise apply.
-   On OpenCL (pinhole references and neighbours only), `ConfidenceCL.cl` runs after full-resolution
-   read-back, streaming one neighbour per `ConfidenceSweep` launch into a reserved slot (~36 B/px).
+   On OpenCL (pinhole references and neighbours only), `ConfidenceCL.cl` runs while the
+   estimates are read back, streaming one neighbour per `ConfidenceSweep` launch into a reserved slot (~36 B/px).
 2. **Epilogue GPU re-upload** (`DepthMapsData::AdjustConfidenceGPU`, called from the
    `EVT_SAVEDEPTHMAP` handler): runs when the fused launch did not run or failed (`bConfAdjusted`
    still false) — e.g. speckle/gap filters on, non-contiguous maps, or a GPU error. Re-uploads the
-   reference and neighbour maps and runs `MVS::CUDA::RunConfidenceCUDA`,
-   `MVS::METAL::PatchMatch::AdjustConfidence`, or `MVS::CL::PatchMatch::AdjustConfidence` (through
-   a leased instance of `GPUWorkerPool`).
+   reference and neighbour maps and runs `PatchMatch::AdjustConfidence` of the
+   backend (CUDA, Metal or OpenCL) on an instance leased from the GPU pool (`GPUWorkerPool`).
 3. **Standalone CPU sweep** (`DepthMapsData::AdjustConfidence(DepthData&, const IIndexArr&)`,
    `--postprocess-dmaps 8`, CPU estimation, `--geometric-iters 0`, or re-adjusting already-saved
    dmaps): its own phase (`EVT_FILTERDEPTHMAP` / `EVT_ADJUSTDEPTHMAP`), using up to 8 neighbours per

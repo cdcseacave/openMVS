@@ -175,48 +175,29 @@ protected:
 	Stats bands[DepthEvaluator::NUM_BANDS] = {};
 };
 
-// GT consistency across the camera models, then CPU PatchMatch on the cube faces of three
-// panoramas scored against the GT
-bool SyntheticDepthBaselineTest();
+// GT consistency across the camera models, then PatchMatch, on the CPU and on the GPU (if any, and unless
+// forceCPU), on the cube faces of three panoramas scored against the GT; one face has constant gray stripes,
+// whose patches have no photometric support and must get no depth
+bool SyntheticDepthBaselineTest(bool forceCPU);
 
-// CPU PatchMatch on three equirectangular panoramas of the synthetic scene scored against the GT,
-// overall and per band (the seam and the poles against the equator)
-bool SyntheticSphericalTest();
+// CPU PatchMatch and dense fusion of three equirectangular panoramas of the synthetic scene: the depth-maps
+// scored against the GT and the fused cloud against the analytic surface, overall and per band (the seam and
+// the poles against the equator); on OpenCL, which declines the spherical views, as its CPU fallback
+bool SyntheticSphericalTest(bool forceCPU);
 
-// Constant patches have no photometric support on the CPU estimator, irrespective of their gray level.
-bool SyntheticFlatPatchTest();
-
-#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
-// Constant patches have no photometric support on the GPU estimator, irrespective of their gray level.
-bool SyntheticFlatPatchGPUTest(bool forceCPU);
-#endif
-
-// OpenCL PatchMatch on the cube faces of SyntheticDepthBaselineTest, held to that test's accuracy bounds;
-// skipped without OpenCL or a GPU
-bool SyntheticDepthBaselineGPUTest(bool forceCPU);
-
-// GPU PatchMatch (CUDA, or Metal on Apple) on the panoramas of SyntheticSphericalTest, held to that
-// test's CPU accuracy; skipped without a GPU
+// GPU PatchMatch (CUDA, or Metal on Apple) with spherical views, held to the CPU accuracy: the panoramas of
+// SyntheticSphericalTest, and the cube faces of one panorama rig with the panoramas of two other rigs as
+// their neighbors (the MODEL_PINHOLE_REF kernels); skipped without a GPU
 bool SyntheticSphericalGPUTest(bool forceCPU);
 
-// GPU PatchMatch (CUDA, or Metal on Apple) on the cube faces of one panorama rig with the panoramas of two
-// other rigs as their neighbors (pinhole references, spherical neighbors: the MODEL_PINHOLE_REF kernels),
-// held to the CPU accuracy on the same views; skipped without a GPU
-bool SyntheticMixedGPUTest(bool forceCPU);
-
 #ifdef _USE_OPENCL
-// OpenCL pool set up, spherical scenes (the panoramas of SyntheticSphericalTest, the mixed scene of
-// SyntheticMixedGPUTest): the CPU fallback reaches the CPU accuracy and no map is estimated on the device;
-// skipped without a GPU
-bool SyntheticSphericalCLFallbackTest(bool forceCPU);
-
 // the OpenCL kernels' hand mirror of CameraModels.h and DepthGeometry.h (CameraModelsCL.cl) against the
 // C++ pinhole model on random inputs, evaluated on the device; skipped without a GPU
 bool OpenCLModelMathTest(bool forceCPU);
 #endif
 
-// the confidence recalibration on the GPU (CUDA, or Metal on Apple) against the CPU sweep on the same
-// inputs; skipped without a GPU
+// the confidence recalibration on the GPU against the CPU sweep on the same inputs, and that OpenCL leaves the
+// spherical views to the CPU; skipped without a GPU
 bool GPUConfidenceTest(bool forceCPU);
 
 #ifdef _USE_METAL
@@ -224,11 +205,6 @@ bool GPUConfidenceTest(bool forceCPU);
 // random inputs, evaluated on the device; skipped without a Metal device
 bool MetalModelMathTest(bool forceCPU);
 #endif
-
-// CPU PatchMatch and dense fusion of three equirectangular panoramas of the synthetic scene: the fused
-// cloud scored against the analytic surface, overall and per band (the seam and the poles against the
-// equator)
-bool SyntheticSphericalFusionTest();
 
 // Brown views of the synthetic scene loaded through an Interface v8 Brown camera: MVS::Image reads
 // them undistorted as the pinhole render at K', the pixels without a source are in the ignore mask,

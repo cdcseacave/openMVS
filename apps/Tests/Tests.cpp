@@ -136,12 +136,6 @@ bool UnitTests()
 		VERBOSE("ERROR: ImageResizeCameraTest failed!");
 		return false;
 	}
-	#ifdef _USE_OPENCL
-	if (!MVS::OpenCLBackendTest()) {
-		VERBOSE("ERROR: OpenCLBackendTest failed!");
-		return false;
-	}
-	#endif
 	#ifdef _IMAGE_HEIF
 	// the reader's own semantics are tested next to the reader, in libs/IO/ImageHEIF.cpp
 	if (!CImageHEIF::Test(MAKE_PATH("images"))) {
@@ -252,36 +246,22 @@ int main(int argc, LPCTSTR* argv)
 				return false;
 			if (!MVS::DMapCacheKeepsRequestedImageTest())
 				return false;
-			if (!MVS::SyntheticDepthBaselineTest())
+			if (!MVS::SyntheticDepthBaselineTest(forceCPU))
 				return false;
-			if (!MVS::SyntheticSphericalTest())
+			if (!MVS::SyntheticSphericalTest(forceCPU))
 				return false;
-			if (!MVS::SyntheticDepthBaselineGPUTest(forceCPU))
+			if (!MVS::SyntheticSphericalGPUTest(forceCPU))
+				return false;
+			if (!MVS::GPUConfidenceTest(forceCPU))
 				return false;
 			#ifdef _USE_METAL
 			if (!MVS::MetalModelMathTest(forceCPU))
 				return false;
 			#endif
-			if (!MVS::SyntheticFlatPatchTest())
-				return false;
-			#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
-			if (!MVS::SyntheticFlatPatchGPUTest(forceCPU))
-				return false;
-			#endif
-			if (!MVS::SyntheticSphericalGPUTest(forceCPU))
-				return false;
-			if (!MVS::SyntheticMixedGPUTest(forceCPU))
-				return false;
 			#ifdef _USE_OPENCL
 			if (!MVS::OpenCLModelMathTest(forceCPU))
 				return false;
-			if (!MVS::SyntheticSphericalCLFallbackTest(forceCPU))
-				return false;
 			#endif
-			if (!MVS::GPUConfidenceTest(forceCPU))
-				return false;
-			if (!MVS::SyntheticSphericalFusionTest())
-				return false;
 		}
 		return true;
 	}();

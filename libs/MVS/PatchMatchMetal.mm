@@ -365,15 +365,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 			pSeedNormal = &seedNormalMap;
 		}
 
-		params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep;
-		if (totalScaleNumber) {
-			if (scaleNumber > 0 && scaleNumber != totalScaleNumber)
-				params.fThresholdKeepCost = 0.f;
-			else if (scaleNumber == totalScaleNumber || (!geom && OPTDENSE::nEstimationGeometricIters))
-				params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep * 1.2f;
-		} else if (!geom && OPTDENSE::nEstimationGeometricIters) {
-			params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep * 1.2f;
-		}
+		params.fThresholdKeepCost = DepthEstimatorBase::GetThresholdKeepCost(scaleNumber, totalScaleNumber, geom);
 
 		const int W = size.width, Hh = size.height;
 		const int area = W * Hh;
@@ -618,19 +610,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 						conf = costs[idx];
 						conf = conf >= 1.f ? 0.f : 1.f - conf;
 					}
-					ViewsID& views = dd.viewsMap(r,c);
-					if (depth > 0) {
-						const uint32_t bitviews = sel[idx];
-						int j = 0;
-						for (int i = 0; i < 32; ++i)
-							if (bitviews & (1u << i)) {
-								views[j] = (uint8_t)i;
-								if (++j == maxPixelViews) break;
-							}
-						while (j < 4) views[j++] = 255;
-					} else {
-						views = ViewsID(255,255,255,255);
-					}
+					dd.viewsMap(r,c) = DepthEstimatorBase::UnpackViews(depth > 0 ? sel[idx] : 0u, maxPixelViews);
 				}
 			}
 

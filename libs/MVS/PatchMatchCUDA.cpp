@@ -67,8 +67,6 @@ namespace CUDA {
 namespace {
 std::mutex g_patchMatchCudaMutex;
 cudaEvent_t g_constMemReady = nullptr;
-std::once_flag g_constMemEventInit;
-bool g_constMemReadyValid = false;
 
 // destroy the texture object and free its CUDA array; a slot is left unallocated
 // when its view has no depth-map, and destroying a null texture object is an error
@@ -82,27 +80,20 @@ void FreeTextureArray(cudaArray_t& array, cudaTextureObject_t& texture)
 	array = NULL;
 	texture = 0;
 }
+
+// waits for the stream at the end of the scope, so that the host maps declared before it outlive the
+// copies queued on them, on the failure paths too
+struct StreamFinisher {
+	const cudaStream_t stream;
+	~StreamFinisher() { cudaStreamSynchronize(stream); }
+};
 } // anonymous namespace
 
-#define CUDA_TRY(call) do { if (!ReportError((call), #call, __FILE__, __LINE__)) return false; } while (0)
-
-bool PatchMatch::ReportError(cudaError_t err, const char* call, const char* file, int line)
-{
-	if (err == cudaSuccess)
-		return true;
-	VERBOSE("error: CUDA PatchMatch %s:%d: %s (%s (code %d) - %s)",
-		file, line, call, cudaGetErrorName(err), static_cast<int>(err), cudaGetErrorString(err));
-	cudaGetLastError();
-	return false;
-}
-
 PatchMatch::PatchMatch()
-	: cudaStream(0)
 {
 	ASSERT(SEACAVE::CUDA::isEnabled());
-	cudaStream_t stream = 0;
-	if (ReportError(cudaStreamCreate(&stream), "cudaStreamCreate", __FILE__, __LINE__))
-		cudaStream = stream;
+	if (!SEACAVE::CUDA::reportCudaCall(cudaStreamCreate(&cudaStream), "cudaStreamCreate", __FILE__, __LINE__))
+		cudaStream = 0;
 }
 
 PatchMatch::~PatchMatch()
@@ -134,14 +125,10 @@ void PatchMatch::Release()
 	hostDepthPriorStaging.clear();
 	hostDepthPriorStagingArea.clear();
 
-	if (cudaLowDepths) {
-		cudaFree(cudaLowDepths);
-		cudaLowDepths = NULL;
-	}
-	if (params.refTrig) {
-		cudaFree((void*)params.refTrig);
-		params.refTrig = NULL;
-	}
+	cudaFree(cudaLowDepths);
+	cudaLowDepths = NULL;
+	cudaFree((void*)params.refTrig);
+	params.refTrig = NULL;
 
 	ReleaseCUDA();
 }
@@ -185,29 +172,10 @@ bool PatchMatch::StagedUploadCvMat(cudaArray_t dst, const cv::Mat1f& src,
 
 void PatchMatch::ReleaseCUDA()
 {
-	if (cudaTextureImages) {
-		cudaFree(cudaTextureImages);
-		cudaTextureImages = NULL;
-	}
-	if (cudaDepthNormalEstimates) {
-		cudaFree(cudaDepthNormalEstimates);
-		cudaDepthNormalEstimates = NULL;
-	}
-	if (cudaDepthNormalCosts) {
-		cudaFree(cudaDepthNormalCosts);
-		cudaDepthNormalCosts = NULL;
-	}
-	if (cudaRandStates) {
-		cudaFree(cudaRandStates);
-		cudaRandStates = NULL;
-	}
-	if (cudaSelectedViews) {
-		cudaFree(cudaSelectedViews);
-		cudaSelectedViews = NULL;
-	}
-	if (cudaTextureDepths) {
-		cudaFree(cudaTextureDepths);
-		cudaTextureDepths = NULL;
+	for (void** buffer: {(void**)&cudaTextureImages, (void**)&cudaTextureDepths, (void**)&cudaDepthNormalEstimates,
+			(void**)&cudaDepthNormalCosts, (void**)&cudaRandStates, (void**)&cudaSelectedViews}) {
+		cudaFree(*buffer); // nothing if NULL
+		*buffer = NULL;
 	}
 	if (depthNormalEstimates) {
 		cudaFreeHost(depthNormalEstimates);
@@ -217,13 +185,8 @@ void PatchMatch::ReleaseCUDA()
 
 void PatchMatch::Init(bool bGeomConsistency)
 {
-	if (bGeomConsistency) {
-		params.bGeomConsistency = true;
-		params.nEstimationIters = 1;
-	} else {
-		params.bGeomConsistency = false;
-		params.nEstimationIters = OPTDENSE::nEstimationIters;
-	}
+	params.bGeomConsistency = bGeomConsistency;
+	params.nEstimationIters = bGeomConsistency ? 1 : OPTDENSE::nEstimationIters;
 }
 
 bool PatchMatch::AllocatePatchMatchCUDA(const cv::Mat1f& image)
@@ -300,24 +263,20 @@ bool PatchMatch::AllocateImageCUDA(size_t i, const cv::Mat1f& image, bool bInitI
 
 bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depthData, ConfAdjustRequest* pConfRequest)
 {
-	if (!IsValid()) {
-		if (pConfRequest)
-			pConfRequest->done = false;
-		return false;
-	}
+	ASSERT(IsValid());
+	if (RunEstimation(platforms, depthData, pConfRequest))
+		return true;
+	// start clean at the next depth-map
+	Release();
+	cudaGetLastError();
+	return false;
+}
+
+bool PatchMatch::RunEstimation(const PlatformArr& platforms, DepthData& depthData, ConfAdjustRequest* pConfRequest)
+{
 	TD_TIMER_STARTD();
 
 	ASSERT(depthData.images.size() > 1);
-
-	const auto fail = [&]() {
-		if (cudaStream)
-			cudaStreamSynchronize(cudaStream);
-		cudaGetLastError();
-		Release();
-		if (pConfRequest)
-			pConfRequest->done = false;
-		return false;
-	};
 
 	// multi-resolution
 	DepthData& fullResDepthData(depthData);
@@ -369,6 +328,13 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		// fallback still sees the original seed maps at every scale.
 		DepthMap seedDepthMap;
 		NormalMap seedNormalMap;
+		// Stage scale-0 outputs locally so fullResDepthData stays untouched on failure.
+		ConfidenceMap outConf;
+		ViewsMap outViews;
+		// the sines and cosines of the longitude of every column and of the elevation of every row of an
+		// equirectangular reference, its rays and ray frames being built from them
+		cList<float2, const float2&, 0> refTrig;
+		const StreamFinisher finisher{cudaStream};
 		const DepthMap* pSeedDepth = &depthData.depthMap;
 		const NormalMap* pSeedNormal = &depthData.normalMap;
 		if (scaleNumber != totalScaleNumber) {
@@ -381,24 +347,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 			pSeedNormal = &seedNormalMap;
 		}
 
-		// set keep threshold to:
-		params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep;
-		if (totalScaleNumber) {
-			// multi-resolution enabled
-			if (scaleNumber > 0 && scaleNumber != totalScaleNumber) {
-				// all sub-resolutions, but the smallest and highest
-				params.fThresholdKeepCost = 0.f; // disable filtering
-			} else if (scaleNumber == totalScaleNumber || (!params.bGeomConsistency && OPTDENSE::nEstimationGeometricIters)) {
-				// smallest sub-resolution OR highest resolution and geometric consistency is not running but enabled
-				params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep*1.2f;
-			}
-		} else {
-			// multi-resolution disabled
-			if (!params.bGeomConsistency && OPTDENSE::nEstimationGeometricIters) {
-				// geometric consistency is not running but enabled
-				params.fThresholdKeepCost = OPTDENSE::fNCCThresholdKeep*1.2f;
-			}
-		}
+		params.fThresholdKeepCost = DepthEstimator::GetThresholdKeepCost(scaleNumber, totalScaleNumber, params.bGeomConsistency);
 
 		// the kernels only relate the views to each other: every center is taken from the reference
 		// center in double precision before the conversion to single precision, which would round the
@@ -422,12 +371,12 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 				if (prevNumImages > 0)
 					ReleaseCUDA();
 				if (!AllocatePatchMatchCUDA(image))
-					return fail();
+					return false;
 			}
 			if (i >= prevNumImages) {
 				// allocate image CUDA memory
 				if (!AllocateImageCUDA(i, image, true, !view.depthMap.empty(), bSpherical))
-					return fail();
+					return false;
 			} else
 			if (images[i].size() != image.size() || bSpherical != (((prevSphericalViews >> i) & 1u) != 0)) {
 				// reallocate image CUDA memory
@@ -435,26 +384,26 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 				if (params.bGeomConsistency && i > 0)
 					FreeTextureArray(cudaDepthArrays[i-1], textureDepths[i-1]);
 				if (!AllocateImageCUDA(i, image, true, !view.depthMap.empty(), bSpherical))
-					return fail();
+					return false;
 			} else
 			if (params.bGeomConsistency && i > 0 && (view.depthMap.empty() != (cudaDepthArrays[i-1] == NULL))) {
 				// reallocate depth CUDA memory
 				FreeTextureArray(cudaDepthArrays[i-1], textureDepths[i-1]);
 				if (!AllocateImageCUDA(i, image, false, !view.depthMap.empty(), bSpherical))
-					return fail();
+					return false;
 			}
 			// large images stage through per-instance pinned slot for a truly-async
 			// H->D DMA on cudaStream; small images fall through to direct pageable
 			// DMA inside StagedUploadCvMat (driver-internal staging is cheaper)
 			if (!StagedUploadCvMat(cudaImageArrays[i], image, hostImageStaging, hostImageStagingArea, (size_t)i))
-				return fail();
+				return false;
 			if (params.bGeomConsistency && i > 0 && !view.depthMap.empty()) {
 				// set previously computed depth-map
 				DepthMap depthMap(view.depthMap);
 				if (depthMap.size() != image.size()) // a neighbor image scaled onto its uniform grid
 					MVS::Image::ResizeUniform(depthMap, depthMap, image.size(), cv::INTER_LINEAR);
 				if (!StagedUploadCvMat(cudaDepthArrays[i-1], depthMap, hostDepthPriorStaging, hostDepthPriorStagingArea, (size_t)(i-1)))
-					return fail();
+					return false;
 			}
 			images[i] = std::move(image);
 			cameras[i] = std::move(camera);
@@ -478,14 +427,10 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		prevNumImages = numImages;
 
 		// setup CUDA memory (queued on cudaStream)
-		if (!ReportError(cudaMemcpyAsync(cudaTextureImages, textureImages.data(), sizeof(cudaTextureObject_t) * numImages, cudaMemcpyHostToDevice, cudaStream),
-				"cudaMemcpyAsync(cudaTextureImages)", __FILE__, __LINE__))
-			return fail();
+		CUDA_TRY(cudaMemcpyAsync(cudaTextureImages, textureImages.data(), sizeof(cudaTextureObject_t) * numImages, cudaMemcpyHostToDevice, cudaStream));
 		if (params.bGeomConsistency) {
 			// set previously computed depth-maps
-			if (!ReportError(cudaMemcpyAsync(cudaTextureDepths, textureDepths.data(), sizeof(cudaTextureObject_t) * params.nNumViews, cudaMemcpyHostToDevice, cudaStream),
-					"cudaMemcpyAsync(cudaTextureDepths)", __FILE__, __LINE__))
-				return fail();
+			CUDA_TRY(cudaMemcpyAsync(cudaTextureDepths, textureDepths.data(), sizeof(cudaTextureObject_t) * params.nNumViews, cudaMemcpyHostToDevice, cudaStream));
 		}
 
 		// load depth-map and normal-map into CUDA memory
@@ -496,42 +441,28 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 			for (int c = 0; c < size.width; ++c) {
 				Point4& depthNormal = depthNormalEstimates[baseIndex + c];
 				depthNormal.topLeftCorner<3, 1>() = haveNormal ?
-					static_cast<Normal::CEVecMap>((*pSeedNormal)(r, c)) : Eigen::Vector3f::Zero();
+					Eigen::Vector3f(static_cast<Normal::CEVecMap>((*pSeedNormal)(r, c))) : Eigen::Vector3f(Eigen::Vector3f::Zero());
 				depthNormal.w() = haveDepth ? (*pSeedDepth)(r, c) : 0.f;
 			}
 		}
 		// pinned host buffer => DMA-async on cudaStream
-		if (!ReportError(cudaMemcpyAsync(cudaDepthNormalEstimates, depthNormalEstimates, sizeof(Point4) * size.area(), cudaMemcpyHostToDevice, cudaStream),
-				"cudaMemcpyAsync(cudaDepthNormalEstimates)", __FILE__, __LINE__))
-			return fail();
+		CUDA_TRY(cudaMemcpyAsync(cudaDepthNormalEstimates, depthNormalEstimates, sizeof(Point4) * size.area(), cudaMemcpyHostToDevice, cudaStream));
 
-		// the sines and cosines of the longitude of every column and of the elevation of every row of an
-		// equirectangular reference, its rays and ray frames being built from them
-		cList<float2, const float2&, 0> refTrig;
 		if (params.sphericalViews & 1u) {
 			refTrig.resize(size.width + size.height);
 			ComputeSphericalTrig(depthData.images.front().camera.Model<Spherical<double>>(), size, refTrig.data(), refTrig.data() + size.width);
-			if (!ReportError(cudaMallocAsync((void**)&params.refTrig, sizeof(float2) * refTrig.size(), cudaStream),
-					"cudaMallocAsync(refTrig)", __FILE__, __LINE__) ||
-				!ReportError(cudaMemcpyAsync((void*)params.refTrig, refTrig.data(), sizeof(float2) * refTrig.size(), cudaMemcpyHostToDevice, cudaStream),
-					"cudaMemcpyAsync(refTrig)", __FILE__, __LINE__))
-				return fail();
+			CUDA_TRY(cudaMallocAsync((void**)&params.refTrig, sizeof(float2) * refTrig.size(), cudaStream));
+			CUDA_TRY(cudaMemcpyAsync((void*)params.refTrig, refTrig.data(), sizeof(float2) * refTrig.size(), cudaMemcpyHostToDevice, cudaStream));
 		}
 
 		// load low resolution depth-map into CUDA memory (allocated after the image loop so
 		// ReleaseCUDA() on a scale transition never frees it before the upload)
 		if (params.bLowResProcessed) {
 			ASSERT(haveDepth && pSeedDepth->isContinuous());
-			if (!ReportError(cudaMallocAsync((void**)&cudaLowDepths, sizeof(float) * size.area(), cudaStream),
-					"cudaMallocAsync(cudaLowDepths)", __FILE__, __LINE__) ||
-				!ReportError(cudaMemcpyAsync(cudaLowDepths, pSeedDepth->ptr<float>(), sizeof(float) * size.area(), cudaMemcpyHostToDevice, cudaStream),
-					"cudaMemcpyAsync(cudaLowDepths)", __FILE__, __LINE__))
-				return fail();
+			CUDA_TRY(cudaMallocAsync((void**)&cudaLowDepths, sizeof(float) * size.area(), cudaStream));
+			CUDA_TRY(cudaMemcpyAsync(cudaLowDepths, pSeedDepth->ptr<float>(), sizeof(float) * size.area(), cudaMemcpyHostToDevice, cudaStream));
 		}
 
-		// Stage scale-0 outputs locally so fullResDepthData stays untouched on failure.
-		ConfidenceMap outConf;
-		ViewsMap outViews;
 		if (scaleNumber == 0) {
 			outConf.create(size);
 			outViews.create(size);
@@ -541,18 +472,14 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		// kernel sequences so the next worker's __constant__ writes wait for
 		// the previous worker's kernels to finish reading them. Host mutex
 		// covers only the queueing window, not kernel execution.
-		std::call_once(g_constMemEventInit, []() {
-			g_constMemReadyValid = ReportError(cudaEventCreateWithFlags(&g_constMemReady, cudaEventDisableTiming),
-				"cudaEventCreateWithFlags", __FILE__, __LINE__);
-		});
-		if (!g_constMemReadyValid)
-			return fail();
+		static const bool bConstMemEvent(SEACAVE::CUDA::reportCudaCall(cudaEventCreateWithFlags(&g_constMemReady, cudaEventDisableTiming),
+			"cudaEventCreateWithFlags", __FILE__, __LINE__));
+		if (!bConstMemEvent)
+			return false;
 		bool bLaunched = false;
 		{
 			std::lock_guard<std::mutex> queueLock(g_patchMatchCudaMutex);
-			if (!ReportError(cudaStreamWaitEvent(cudaStream, g_constMemReady, 0),
-					"cudaStreamWaitEvent", __FILE__, __LINE__))
-				return fail();
+			CUDA_TRY(cudaStreamWaitEvent(cudaStream, g_constMemReady, 0));
 			bLaunched = UploadCameras() && RunCUDA(
 				scaleNumber == 0 ? outConf.getData() : NULL,
 				scaleNumber == 0 ? (uint32_t*)outViews.getData() : NULL);
@@ -560,12 +487,11 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 			cudaEventRecord(g_constMemReady, cudaStream);
 		}
 		if (!bLaunched)
-			return fail();
+			return false;
 		// wait for our own kernels + D2H copies to finish before the unpack loop
 		// reads from the pinned host buffer
-		if (!ReportError(cudaStreamSynchronize(cudaStream), "cudaStreamSynchronize", __FILE__, __LINE__) ||
-			!ReportError(cudaGetLastError(), "cudaGetLastError", __FILE__, __LINE__))
-			return fail();
+		CUDA_TRY(cudaStreamSynchronize(cudaStream));
+		CUDA_TRY(cudaGetLastError());
 		if (params.bLowResProcessed) {
 			cudaFreeAsync(cudaLowDepths, cudaStream);
 			cudaLowDepths = NULL;
@@ -641,22 +567,8 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 						float& conf = outConf(r, c);
 						conf = conf >= 1.f ? 0.f : 1.f - conf;
 					}
-					// map pixel views from bit-mask to index
 					ViewsID& views = outViews(r, c);
-					if (depth > 0) {
-						const uint32_t bitviews(*reinterpret_cast<const uint32_t*>(views.val));
-						int j = 0;
-						for (int i = 0; i < 32; ++i) {
-							if (bitviews & (1 << i)) {
-								views[j] = i;
-								if (++j == maxPixelViews)
-									break;
-							}
-						}
-						while (j < 4)
-							views[j++] = 255;
-					} else
-						views = ViewsID(255, 255, 255, 255);
+					views = DepthEstimator::UnpackViews(depth > 0 ? *reinterpret_cast<const uint32_t*>(views.val) : 0u, maxPixelViews);
 				}
 			}
 		}
@@ -681,7 +593,21 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		images.front().cols, images.front().rows, TD_TIMER_GET_FMT().c_str());
 	return true;
 }
-#undef CUDA_TRY
+
+bool PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequest& request) const
+{
+	const DepthMap& depthMap = depthData.depthMap;
+	const NormalMap& normalMap = depthData.normalMap;
+	ConfidenceMap confMap(depthMap.size());
+	if (!RunConfidenceCUDA(depthMap.cols, depthMap.rows,
+			depthMap.ptr<float>(), normalMap.empty() ? NULL : normalMap.ptr<float>(), depthData.confMap.ptr<float>(),
+			request.fx, request.fy, request.cx, request.cy, request.refTrig.empty() ? NULL : request.refTrig.front().data(),
+			request.neighbors.data(), (int)request.neighbors.size(), request.params,
+			confMap.ptr<float>()))
+		return false;
+	depthData.confMap = std::move(confMap);
+	return true;
+}
 /*----------------------------------------------------------------*/
 
 } // namespace CUDA

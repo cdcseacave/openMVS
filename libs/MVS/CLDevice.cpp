@@ -30,14 +30,14 @@
 */
 
 #include "Common.h"
-#include "CLDevice.h"
+#include "PatchMatchCL.h"
 
 #ifdef _USE_OPENCL
 
-#include <fstream>
-#include <mutex>
-
+#include "CLDevice.h"
 #include "CameraModelsCL_cl.h" // kCameraModelsCL: the embedded CameraModelsCL.cl
+
+#include <fstream>
 
 using namespace MVS;
 
@@ -54,29 +54,64 @@ DEFINE_LOG_NAME(lt, _T("CLDevice"));
 
 namespace {
 
-// the GPU devices of all platforms, in platform order; only the devices that can build programs
+// a scalar property of the device, zero if it cannot be read
+template <typename T>
+T DeviceInfo(cl_device_id device, cl_device_info param)
+{
+	T value{};
+	clGetDeviceInfo(device, param, sizeof(T), &value, NULL);
+	return value;
+}
+
+// a string property of the device, empty if it cannot be read
+std::string DeviceInfoString(cl_device_id device, cl_device_info param)
+{
+	size_t len(0);
+	clGetDeviceInfo(device, param, 0, NULL, &len);
+	std::string value(len, '\0');
+	if (len == 0 || clGetDeviceInfo(device, param, len, &value[0], NULL) != CL_SUCCESS)
+		return std::string();
+	return value.c_str(); // without the terminator
+}
+
+// the GPUs of all platforms, in platform order; only the ones that can build programs
 std::vector<cl_device_id> ListGPUDevices()
 {
 	std::vector<cl_device_id> devices;
-	cl_uint numPlatforms = 0;
-	// no platform at all is an error code (CL_PLATFORM_NOT_FOUND_KHR) of the ICD loader, not an empty list
+	// no platform at all is an error code of the ICD loader, not an empty list
+	cl_uint numPlatforms(0);
 	if (clGetPlatformIDs(0, NULL, &numPlatforms) != CL_SUCCESS || numPlatforms == 0)
 		return devices;
 	std::vector<cl_platform_id> platforms(numPlatforms);
-	if (clGetPlatformIDs(numPlatforms, platforms.data(), NULL) != CL_SUCCESS)
-		return devices;
+	clGetPlatformIDs(numPlatforms, platforms.data(), NULL);
 	for (cl_platform_id platform: platforms) {
-		cl_uint numDevices = 0;
+		cl_uint numDevices(0);
 		if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 0, NULL, &numDevices) != CL_SUCCESS || numDevices == 0)
 			continue;
 		std::vector<cl_device_id> platformDevices(numDevices);
-		if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, numDevices, platformDevices.data(), NULL) != CL_SUCCESS)
-			continue;
+		clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, numDevices, platformDevices.data(), NULL);
 		for (cl_device_id device: platformDevices)
-			if (CL::DeviceInfo<cl_bool>(device, CL_DEVICE_AVAILABLE) && CL::DeviceInfo<cl_bool>(device, CL_DEVICE_COMPILER_AVAILABLE))
+			if (DeviceInfo<cl_bool>(device, CL_DEVICE_AVAILABLE) && DeviceInfo<cl_bool>(device, CL_DEVICE_COMPILER_AVAILABLE))
 				devices.push_back(device);
 	}
 	return devices;
+}
+
+// the requested device (AcquireDevice), NULL if there is none
+cl_device_id SelectDevice()
+{
+	const String& deviceIDs(SEACAVE::CUDA::desiredDeviceIDs);
+	if (SEACAVE::CUDA::isCpuRequested(deviceIDs))
+		return NULL;
+	const std::vector<cl_device_id> devices(ListGPUDevices());
+	const int deviceID(std::atoi(deviceIDs.c_str()));
+	if (deviceID >= 0)
+		return deviceID < (int)devices.size() ? devices[deviceID] : NULL;
+	const auto speed([](cl_device_id device) {
+		return (uint64_t)DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS) * DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_CLOCK_FREQUENCY);
+	});
+	const auto best(std::max_element(devices.begin(), devices.end(), [&speed](cl_device_id a, cl_device_id b) { return speed(a) < speed(b); }));
+	return best != devices.end() ? *best : NULL;
 }
 
 } // namespace
@@ -89,161 +124,134 @@ bool CL::ReportError(cl_int err, const char* call, const char* file, int line)
 	return false;
 }
 
-String CL::DeviceInfoString(cl_device_id device, cl_device_info param)
+bool CL::IsDeviceAvailable()
 {
-	size_t len = 0;
-	if (clGetDeviceInfo(device, param, 0, NULL, &len) != CL_SUCCESS || len == 0)
-		return String();
-	std::string value(len, '\0');
-	if (clGetDeviceInfo(device, param, len, &value[0], NULL) != CL_SUCCESS)
-		return String();
-	value.resize(strlen(value.c_str()));
-	value.erase(value.find_last_not_of(' ') + 1); // ex. "OpenCL 3.1 "
-	return String(value);
+	return SelectDevice() != NULL;
 }
 
-cl_device_id CL::SelectDevice()
+bool CL::DeviceMemory(size_t& freeMemory, size_t& totalMemory)
 {
-	const String& deviceIDs = SEACAVE::CUDA::desiredDeviceIDs;
-	if (SEACAVE::CUDA::isCpuRequested(deviceIDs))
-		return NULL;
-	const std::vector<cl_device_id> devices(ListGPUDevices());
-	if (devices.empty())
-		return NULL;
-	const int deviceID = std::atoi(deviceIDs.c_str());
-	if (deviceID >= 0) {
-		if (deviceIDs.find(',') != String::npos)
-			DEBUG("OpenCL: only the first of the GPU devices '%s' is used", deviceIDs.c_str());
-		if ((size_t)deviceID >= devices.size()) {
-			VERBOSE("error: OpenCL GPU device %d requested, but only %u found", deviceID, (unsigned)devices.size());
-			return NULL;
-		}
-		return devices[deviceID];
-	}
-	cl_device_id best = NULL;
-	uint64_t bestScore = 0;
-	for (cl_device_id device: devices) {
-		const uint64_t score = (uint64_t)DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS) *
-			std::max(DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_CLOCK_FREQUENCY), 1u);
-		if (best == NULL || score > bestScore) {
-			best = device;
-			bestScore = score;
-		}
-	}
-	return best;
-}
-
-void CL::LogNoDevice()
-{
-	if (SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs))
-		return;
-	#if defined(__linux__)
-	VERBOSE("OpenCL: no GPU device found; with Mesa rusticl enable the driver, ex. RUSTICL_ENABLE=radeonsi");
-	#else
-	VERBOSE("OpenCL: no GPU device found; verify that an OpenCL 1.2+ GPU driver is installed");
-	#endif
-}
-
-void CL::DeviceMemory(cl_device_id device, size_t& freeMemory, size_t& totalMemory)
-{
-	ASSERT(device != NULL);
-	totalMemory = (size_t)DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE);
-	freeMemory = totalMemory;
+	const cl_device_id device(SelectDevice());
+	if (device == NULL)
+		return false;
+	freeMemory = totalMemory = (size_t)DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE);
 	#if defined(__linux__) && defined(CL_DEVICE_PCI_BUS_INFO_KHR)
-	// On Linux amdgpu drivers, query exact free VRAM from sysfs; OpenCL itself reports only total size.
-	if (DeviceInfoString(device, CL_DEVICE_EXTENSIONS).find("cl_khr_pci_bus_info") == String::npos)
-		return;
+	// OpenCL reports only the total memory; the amdgpu driver counts the used one in sysfs
 	cl_device_pci_bus_info_khr bus;
 	if (clGetDeviceInfo(device, CL_DEVICE_PCI_BUS_INFO_KHR, sizeof(bus), &bus, NULL) != CL_SUCCESS)
-		return;
+		return true;
 	const String dir(String::FormatString("/sys/bus/pci/devices/%04x:%02x:%02x.%x/", bus.pci_domain, bus.pci_bus, bus.pci_device, bus.pci_function));
-	unsigned long long total = 0, used = 0;
-	std::ifstream fTotal(dir + "mem_info_vram_total"), fUsed(dir + "mem_info_vram_used");
-	if (!(fTotal >> total) || !(fUsed >> used) || total == 0 || used > total)
-		return;
-	totalMemory = (size_t)total;
-	freeMemory = (size_t)(total - used);
+	size_t total, used;
+	if ((std::ifstream(dir + "mem_info_vram_total") >> total) && (std::ifstream(dir + "mem_info_vram_used") >> used) && used < total) {
+		totalMemory = total;
+		freeMemory = total - used;
+	}
 	#endif
+	return true;
 }
 
 CL::Device::Device(cl_device_id _device)
 	:
 	device(_device)
 {
-	ASSERT(device != NULL);
 	cl_int err;
-	context = clCreateContext(NULL, 1, &device, NULL, NULL, &err);
-	if (err != CL_SUCCESS) {
-		VERBOSE("error: OpenCL context not created (%d)", err);
+	context.reset(clCreateContext(NULL, 1, &device, NULL, NULL, &err));
+	if (!ReportError(err, "clCreateContext", __FILE__, __LINE__))
+		return;
+	VERBOSE("OpenCL device: %s (%s, %u compute units, %u MiB)",
+		DeviceInfoString(device, CL_DEVICE_NAME).c_str(), DeviceInfoString(device, CL_DEVICE_VERSION).c_str(),
+		DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS), (unsigned)(DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE) >> 20));
+	if (!DeviceInfo<cl_bool>(device, CL_DEVICE_IMAGE_SUPPORT)) {
+		VERBOSE("error: the OpenCL device has no image support");
 		return;
 	}
 	maxAlloc = DeviceInfo<cl_ulong>(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE);
 	maxImageWidth = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE2D_MAX_WIDTH);
 	maxImageHeight = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE2D_MAX_HEIGHT);
 	maxImageLayers = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE_MAX_ARRAY_SIZE);
-	if (!DeviceInfo<cl_bool>(device, CL_DEVICE_IMAGE_SUPPORT)) {
-		VERBOSE("error: the OpenCL device has no image support");
-		return;
-	}
 	valid = true;
 }
 
-CL::Device::~Device()
+CL::Queue CL::Device::CreateQueue(cl_command_queue_properties properties) const
 {
-	if (context)
-		clReleaseContext(context);
+	cl_int err;
+	Queue queue(clCreateCommandQueue(context.get(), device, properties, &err));
+	ReportError(err, "clCreateCommandQueue", __FILE__, __LINE__);
+	return queue;
 }
 
-cl_program CL::Device::BuildProgram(const std::string& options, const char* src, const char* name)
+CL::Mem CL::Device::CreateBuffer(cl_mem_flags flags, size_t size) const
 {
-	TIMER_START();
-	const bool first = !built.exchange(true);
-	// the camera models in front of the kernels, whose lines are then counted from 1 again (build log)
-	const char* sources[3] = {kCameraModelsCL, "\n#line 1\n", src};
 	cl_int err;
-	cl_program prog = clCreateProgramWithSource(context, 3, sources, NULL, &err);
-	if (err != CL_SUCCESS) {
-		VERBOSE("error: OpenCL program not created (%d)", err);
-		return NULL;
-	}
-	err = clBuildProgram(prog, 1, &device, options.c_str(), NULL, NULL);
-	if (err != CL_SUCCESS) {
-		size_t len = 0;
-		clGetProgramBuildInfo(prog, device, CL_PROGRAM_BUILD_LOG, 0, NULL, &len);
+	Mem mem(clCreateBuffer(context.get(), flags, size, NULL, &err));
+	ReportError(err, "clCreateBuffer", __FILE__, __LINE__);
+	return mem;
+}
+
+CL::Mem CL::Device::CreateImageArray(const cv::Size& size, int layers) const
+{
+	const cl_image_format format = {CL_R, CL_FLOAT};
+	cl_image_desc desc = {};
+	desc.image_type = CL_MEM_OBJECT_IMAGE2D_ARRAY;
+	desc.image_width = (size_t)size.width;
+	desc.image_height = (size_t)size.height;
+	desc.image_array_size = (size_t)layers;
+	cl_int err;
+	Mem mem(clCreateImage(context.get(), CL_MEM_READ_ONLY, &format, &desc, NULL, &err));
+	ReportError(err, "clCreateImage", __FILE__, __LINE__);
+	return mem;
+}
+
+CL::Program CL::Device::BuildProgram(const std::string& options, const char* src) const
+{
+	TD_TIMER_STARTD();
+	// the lines of the kernels are counted from 1 again after the camera models (build log)
+	const char* sources[] = {kCameraModelsCL, "\n#line 1\n", src};
+	cl_int err;
+	Program program(clCreateProgramWithSource(context.get(), 3, sources, NULL, &err));
+	if (!ReportError(err, "clCreateProgramWithSource", __FILE__, __LINE__))
+		return Program();
+	if (!ReportError(clBuildProgram(program.get(), 1, &device, ("-cl-std=CL1.2 " + options).c_str(), NULL, NULL), "clBuildProgram", __FILE__, __LINE__)) {
+		size_t len(0);
+		clGetProgramBuildInfo(program.get(), device, CL_PROGRAM_BUILD_LOG, 0, NULL, &len);
 		std::string log(len, '\0');
-		if (len)
-			clGetProgramBuildInfo(prog, device, CL_PROGRAM_BUILD_LOG, len, &log[0], NULL);
-		VERBOSE("error: the OpenCL %s kernels do not build (%d, options '%s'):\n%s", name, err, options.c_str(), log.c_str());
-		clReleaseProgram(prog);
-		return NULL;
+		clGetProgramBuildInfo(program.get(), device, CL_PROGRAM_BUILD_LOG, len, &log[0], NULL);
+		VERBOSE("error: the OpenCL kernels do not build (options '%s'):\n%s", options.c_str(), log.c_str());
+		return Program();
 	}
-	if (first) // the first program: report the device
-		VERBOSE("OpenCL device: %s (%s, %u compute units, %u MiB); kernels built in %.0f ms",
-			DeviceInfoString(device, CL_DEVICE_NAME).c_str(), DeviceInfoString(device, CL_DEVICE_VERSION).c_str(),
-			DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS),
-			(unsigned)(DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE) >> 20),
-			(double)TIMER_GET());
-	return prog;
+	DEBUG_EXTRA("OpenCL kernels built with '%s' (%s)", options.c_str(), TD_TIMER_GET_FMT().c_str());
+	return program;
+}
+
+CL::Kernel CL::Device::CreateKernel(const Program& program, const char* name)
+{
+	cl_int err;
+	Kernel kernel(clCreateKernel(program.get(), name, &err));
+	ReportError(err, name, __FILE__, __LINE__);
+	return kernel;
 }
 
 std::shared_ptr<CL::Device> CL::AcquireDevice()
 {
 	static std::mutex mutex;
 	static std::weak_ptr<Device> current;
-	const cl_device_id device = SelectDevice();
+	const cl_device_id device(SelectDevice());
 	if (device == NULL) {
-		LogNoDevice();
+		if (!SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs))
+			VERBOSE("WARNING: OpenCL GPU device '%s' not found (Mesa rusticl needs its driver enabled, ex. RUSTICL_ENABLE=radeonsi)", SEACAVE::CUDA::desiredDeviceIDs.c_str());
 		return nullptr;
 	}
-	std::lock_guard<std::mutex> l(mutex);
+	const std::lock_guard<std::mutex> lock(mutex);
 	std::shared_ptr<Device> shared(current.lock());
-	if (shared && shared->device == device)
-		return shared;
-	shared = std::make_shared<Device>(device);
-	if (shared->valid)
+	if (!shared || shared->device != device) {
+		shared = std::make_shared<Device>(device);
+		if (!shared->valid)
+			return nullptr;
 		current = shared;
+	}
 	return shared;
 }
+/*----------------------------------------------------------------*/
 
 #pragma pop_macro("VERBOSE")
 

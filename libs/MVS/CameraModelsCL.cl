@@ -63,16 +63,6 @@ inline float sqrt_cr(const float x)
 	return fma(r, 0.5f / s, s);
 }
 
-// the camera model of a program's views (-DMODEL, a part of the program key next to NUM_VIEWS and GEOM in
-// PatchMatchCL.cpp; the programs built without it take the default): only the pinhole model so far
-#define MODEL_PINHOLE 0
-#ifndef MODEL
-#define MODEL MODEL_PINHOLE
-#endif
-#if MODEL != MODEL_PINHOLE
-#error "the OpenCL kernels implement the pinhole camera model only"
-#endif
-
 // a 3x3 matrix by its columns
 typedef struct {
 	float3 col[3];
@@ -174,7 +164,7 @@ inline float PinholeInterpolatePlaneDepth(const PinholeModel m, const int2 x, co
 
 #ifdef MODEL_MATH_TEST
 
-// the inputs and outputs of TestModelMath; CLDevice.h holds the same struct
+// the inputs and outputs of TestModelMath; PatchMatchCL.h holds the same struct
 typedef struct {
 	// inputs
 	float pinhole[4];      // Pinhole fx, fy, cx, cy
@@ -195,12 +185,9 @@ typedef struct {
 	float interpolated;    // InterpolatePlaneDepth(pinhole, ipixel, npixel, nDepth, normal, dMin, dMax)
 } ModelMathSample;
 
-__kernel void TestModelMath(__global ModelMathSample* samples, const int numSamples)
+__kernel void TestModelMath(__global ModelMathSample* samples)
 {
-	const int i = get_global_id(0);
-	if (i >= numSamples)
-		return;
-	__global ModelMathSample* s = samples + i;
+	__global ModelMathSample* s = samples + get_global_id(0);
 	PinholeModel m;
 	m.fx = s->pinhole[0]; m.fy = s->pinhole[1]; m.cx = s->pinhole[2]; m.cy = s->pinhole[3];
 	const float2 pixel = (float2)(s->pixel[0], s->pixel[1]);

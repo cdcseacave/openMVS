@@ -445,16 +445,12 @@ static inline void ComputeRefCache(texture2d<float> refImg, constant ModelView* 
 // texture coordinates of the top-left texel (X) and their steps along a patch row (dx) and down a patch
 // column (dy); offset moves the dehomogenized coordinates onto the texel centers
 struct PatchSums {
-    float sumTrg, sumTrgTrg, sumRefTrg, firstTrg;
+    float sumTrg, sumTrgTrg, sumRefTrg;
 };
-// Shift target intensities by the first sample so constant target patches yield exact 0.f
-// variance and low-contrast patches avoid catastrophic cancellation, with zero extra fetches.
+// not shifted, unlike the reference patch: shifting scores texture-poor surfaces slightly worse on the GPU
 static inline void AddPatchSum(thread const RefCache& cache, int idx, float trgPix, thread PatchSums& sums) {
-    if (idx == 0)
-        sums.firstTrg = trgPix;
-    const float diff = trgPix - sums.firstTrg;
-    const float wTrg = cache.w[idx]*diff;
-    sums.sumTrg += wTrg; sums.sumTrgTrg += wTrg*diff; sums.sumRefTrg += cache.wRef[idx]*diff;
+    const float wTrg = cache.w[idx]*trgPix;
+    sums.sumTrg += wTrg; sums.sumTrgTrg += wTrg*trgPix; sums.sumRefTrg += cache.wRef[idx]*trgPix;
 }
 static inline void SampleWarpedPatch(thread const RefCache& cache, texture2d<float> trgImg, bool bSpherical,
                                      float3 X, float3 dx, float3 dy, float2 offset, thread PatchSums& sums) {
@@ -523,7 +519,7 @@ static inline float ScorePlane(thread const RefCache& cache, thread const RefPix
     const float3x3 HF = view.R * ref.F + outer(view.t, float3(dot(normal, ref.F[0]), dot(normal, ref.F[1]), dot(normal, ref.F[2])) / nX);
     const float3 q0 = HF[2]; // the target ray of the patch center
     constant Camera& trgCam = cams[imgId];
-    PatchSums sums = {0.f, 0.f, 0.f, 0.f};
+    PatchSums sums = {0.f, 0.f, 0.f};
     if (MODEL != MODEL_PINHOLE && IsBitSet(prm.sphericalViews, (uint)imgId)) {
         const SphericalModel trg = AsSpherical(trgCam);
         if (Square(q0.y) > prm.fSinSqWarpMaxElevation * length_squared(q0)) {

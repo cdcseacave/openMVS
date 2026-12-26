@@ -3215,7 +3215,7 @@ void UI::ShowDensifyWorkflowWindow(Window& window) {
 	ImGui::DragFloat("ROI Border (%)", &opts.borderROI, 0.1f, -100.f, 100.f, "%.2f");
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Percentage to expand (positive) or shrink (negative) the ROI border.\nUseful to include context or tighten the bounds.");
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
+	#ifdef _GPU_PATCHMATCH
 	static char gpuDeviceBuf[64] = {};
 	if (gpuDeviceBuf[0] == '\0')
 		strncpy(gpuDeviceBuf, SEACAVE::CUDA::desiredDeviceIDs.c_str(), sizeof(gpuDeviceBuf)-1);

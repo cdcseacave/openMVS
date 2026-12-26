@@ -134,8 +134,8 @@ Over the 8 scenes the precision at 2 cm changes by +0.0006 and the recall by +0.
 
 Metal (Apple Silicon, the same scenes, inputs and scorer): F@2cm pipes 0.7311 / 0.7479, office
 0.5687 / 0.5944; F@5cm pipes 0.8022 / 0.8079, office 0.6980 / 0.7201, within 0.0021 of CUDA in every
-cell. `MetalModelMathTest`, `SyntheticSphericalGPUTest` (held to the CUDA bounds), `SyntheticMixedGPUTest`
-and `GPUConfidenceTest` pass on Metal.
+cell. `MetalModelMathTest`, `SyntheticSphericalGPUTest` (held to the CPU bounds) and `GPUConfidenceTest`
+pass on Metal.
 
 Tanks and Temples Barn at r1 and Ignatius at its 3 mm tolerance (official evaluator, the arms scored in
 one process). Barn is given under the alignment the evaluator refines on the cloud without the coupling:

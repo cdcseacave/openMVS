@@ -30,15 +30,13 @@
 */
 
 /*
-* OpenCL compute backend for PatchMatch dense densification, for GPUs without CUDA
-* (ex. AMD on Linux through Mesa rusticl: RUSTICL_ENABLE=radeonsi).
-* Mirrors the public interface of MVS::CUDA::PatchMatch and MVS::METAL::PatchMatch,
-* so SceneDensify can drive it through the same call shape.
+* OpenCL compute backend of the PatchMatch depth-map estimation, for GPUs without CUDA (ex. AMD on Linux
+* through Mesa rusticl: RUSTICL_ENABLE=radeonsi); the public interface of MVS::CUDA::PatchMatch and
+* MVS::METAL::PatchMatch.
 *
-* Several instances (workers) share the device and its context (CLDevice.h); each has its own
-* command queue, programs, kernel objects and buffers.
-* Pure-C++ PIMPL header: no OpenCL types leak here. The kernels live in PatchMatchCL.cl,
-* embedded into the library at configure time and compiled at runtime by the driver.
+* Several instances (workers) share the device and its context (CLDevice.h).
+* Pure-C++ PIMPL header: no OpenCL types leak here. The kernels live in PatchMatchCL.cl and
+* ConfidenceCL.cl, embedded into the library at configure time and compiled at runtime by the driver.
 */
 
 #ifndef _MVS_PATCHMATCHCL_H_
@@ -46,33 +44,25 @@
 
 #ifdef _USE_OPENCL
 
+
+// I N C L U D E S /////////////////////////////////////////////////
+
 #include "SceneDensify.h"
 #include "ConfidenceGPU.h"
+
+
+// S T R U C T S ///////////////////////////////////////////////////
 
 namespace MVS {
 
 namespace CL {
 
-// returns true if an OpenCL GPU device matches the requested device (SEACAVE::CUDA::desiredDeviceIDs:
-// -1 the best GPU, >=0 its index among the GPUs of all platforms, -2/cpu none)
+// returns true if an OpenCL GPU matches the requested device (SEACAVE::CUDA::desiredDeviceIDs)
 MVS_API bool IsDeviceAvailable();
 
-// the free and the total memory of that device in bytes (free: from the amdgpu counters in sysfs when the
-// device reports its PCI address, else all of it); false if there is no device
+// the free and the total memory of that device in bytes (all of it free if the driver does not tell);
+// false if there is no device
 MVS_API bool DeviceMemory(size_t& freeMemory, size_t& totalMemory);
-
-// the device memory the buffers of one PatchMatch instance take for depth-maps of at most numImages views
-// of at most layerSize, the references at most refSize, with the buffers of the confidence recalibration
-// if bConfidence (Reserve)
-MVS_API size_t WorkerDeviceMemory(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence);
-
-// how many depth-maps and confidence-maps all the instances estimated and recalibrated on the device since
-// the process started (what the callers declined or could not run, and so went to the CPU, is not counted)
-struct Counters {
-	size_t numDepthMaps = 0;
-	size_t numConfidenceMaps = 0;
-};
-MVS_API Counters GetCounters();
 
 // the inputs and outputs of the kernels' hand mirror of CameraModels.h and DepthGeometry.h (CameraModelsCL.cl)
 // evaluated on the device (EvaluateModelMath); CameraModelsCL.cl holds the same struct
@@ -97,9 +87,23 @@ struct ModelMathSample {
 };
 static_assert(sizeof(ModelMathSample) == 47*sizeof(float), "ModelMathSample must match the layout of CameraModelsCL.cl");
 
-// evaluates the camera models of the kernels on the samples' inputs (test kernel TestModelMath of
-// CameraModelsCL.cl) on the requested device; false if there is no device or the kernel does not build or run
+// evaluates the camera models of the kernels on the samples' inputs (kernel TestModelMath), for the unit
+// test against CameraModels.h; false if there is no device or the kernel does not run
 MVS_API bool EvaluateModelMath(std::vector<ModelMathSample>& samples);
+
+// the depth-maps the device buffers of an instance hold
+struct MVS_API Capacity {
+	cv::Size layer; // the largest view
+	cv::Size ref; // the largest reference
+	int numImages = 0; // the reference and its neighbors
+	bool bGeomConsistency = false; // with the depth-maps of the neighbors
+	bool bConfidence = false; // with the buffers of the confidence recalibration
+
+	// extend it to the given depth-maps too; returns false if it holds them already
+	bool Extend(const Capacity&);
+	// the device memory taken, in bytes
+	size_t DeviceMemory() const;
+};
 
 class MVS_API PatchMatch {
 public:
@@ -117,32 +121,26 @@ public:
 	PatchMatch();
 	~PatchMatch();
 
-	// returns true if an OpenCL device was found and the kernels were built
+	// returns true if an OpenCL device was found and the kernels build
 	bool IsValid() const;
 
 	void Init(bool bGeomConsistency);
-	// end of a pass: reports the bands; the device buffers stay until destruction
+	// the end of a pass; the device buffers stay until destruction
 	void Release();
 
-	// allocate the device buffers once for the largest depth-map (numImages views of at most layerSize as
-	// the image arrays hold them, the reference at most refSize, the neighbor depth-maps too if
-	// bGeomConsistency, and those of the confidence recalibration if bConfidence); the driver frees released
-	// buffers lazily, so buffers re-created per pass or grown later would stay resident beside the new ones
-	void Reserve(const cv::Size& layerSize, int numImages, const cv::Size& refSize, bool bGeomConsistency, bool bConfidence);
+	// allocate the device buffers for all the depth-maps to come: the driver may free the released buffers
+	// late, so buffers grown one depth-map at a time would stay resident beside the new ones
+	void Reserve(const Capacity&);
 
-	// estimates the depth-map of the reference (the first view) as the CUDA backend does (pyramid of
-	// nSubResolutionLevels, InitializeScore, nEstimationIters red-black iterations, FilterPlanes);
-	// returns false, before touching depthData, if this backend cannot estimate it (a spherical view,
-	// images beyond the device limits), so the caller estimates it on the CPU; with a request (the last
-	// geometric-consistency iteration) it also recalibrates the confidence from the buffers still on the
-	// device (request->done; else the caller's epilogue does, see AdjustConfidence)
-	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = NULL);
+	// estimate the depth-map; given a confidence request (the last geometric-consistency iteration),
+	// also recalibrate its confidence-map from the estimates still on the device (pConfRequest->done).
+	// returns false on device failure or if it can not be estimated here (a spherical view, images beyond the
+	// device limits), leaving depthData unchanged for CPU fallback
+	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest=NULL);
 
-	// recalibrates the confidence of an estimated depth-map on the device (the epilogue of the last
-	// geometric-consistency iteration, as METAL::PatchMatch::AdjustConfidence) from its depth, normal and
-	// confidence maps and the neighbor maps of the request, with the buffers reserved for it; returns false,
-	// before touching depthData, if this instance cannot (a spherical view, no or too small reserved
-	// buffers, the instance busy with an estimation), so the caller recalibrates it on the CPU
+	// recalibrate the confidence-map of a reference from its host maps and the request's neighbors
+	// (the epilogue when the fused recalibration did not run); false, leaving depthData unchanged, on
+	// device failure or if a view is spherical
 	bool AdjustConfidence(DepthData&, const ConfAdjustRequest&);
 
 	Params params;

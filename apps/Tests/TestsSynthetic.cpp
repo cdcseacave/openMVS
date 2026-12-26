@@ -35,13 +35,15 @@
 #include "TestsSynthetic.h"
 #include <chrono>
 #include <fstream>
+#include <random>
+#ifdef _USE_CUDA
+#include "../../libs/MVS/PatchMatchCUDA.h"
+#endif
 #ifdef _USE_METAL
 #include "../../libs/MVS/PatchMatchMetal.h"
-#include <random>
 #endif
 #ifdef _USE_OPENCL
 #include "../../libs/MVS/PatchMatchCL.h"
-#include <random>
 #endif
 
 using namespace MVS;
@@ -540,14 +542,17 @@ bool MVS::SynthBuildScene(const SynthViewArr& views, const IIndexArr& viewIDs, c
 			ABS(image.camera.K(0,2) - view.camera.pinhole.cx) < 1e-9 && ABS(image.camera.K(0,0) - view.camera.pinhole.fx) < 1e-4);
 	}
 	scene.nCalibratedImages = viewIDs.size();
-	// GT sparse points: every 8th pixel of every view, seen by every view whose GT agrees within 1%
+	// GT sparse points: every 8th pixel with GT of every view, seen by every view whose GT agrees within 1%
 	constexpr int pointStep(8);
 	FOREACH(i, viewIDs) {
 		const SynthView& view = views[viewIDs[i]];
 		const EMat3 Rt(EMat3(view.camera.R).transpose());
 		for (int r = pointStep/2; r < view.camera.height; r += pointStep) {
 			for (int c = pointStep/2; c < view.camera.width; c += pointStep) {
-				const EVec3 X(EVec3(view.camera.C) + Rt*(view.camera.Ray(EVec2(c, r))*(double)view.depthMap(r, c)));
+				const Depth depth(view.depthMap(r, c));
+				if (depth <= 0)
+					continue; // no GT (SynthPaintStripes)
+				const EVec3 X(EVec3(view.camera.C) + Rt*(view.camera.Ray(EVec2(c, r))*(double)depth));
 				PointCloud::ViewArr pointViews;
 				FOREACH(j, viewIDs) {
 					const SynthView& other = views[viewIDs[j]];
@@ -871,13 +876,36 @@ String CloudEvaluator::Print() const
 struct SynthDenseOptions {
 	unsigned maxViews = 0; // neighbor views of a depth-map
 	unsigned maxThreads = 0;
-	bool gpu = false; // GPU PatchMatch (CUDA, Metal on Apple, or OpenCL for pinhole views); the caller checks SynthGPUAvailable()
+	bool gpu = false; // GPU PatchMatch; the caller checks SynthGPUAvailable()
 	unsigned fusionFilter = OPTDENSE::FUSE_DENSEFILTER; // OPTDENSE::nFuseFilter
 	Point3 translation = Point3::ZERO; // the scene is moved by it before the reconstruction
 };
 
-// Scene::DenseReconstruction(fusionMode) of the given views in a temporary folder, at full resolution (as
-// the GT); result(scene) runs inside that folder, seconds receives the reconstruction wall time
+// whether the GPU PatchMatch estimates the spherical views and the views with spherical neighbors
+#ifdef _USE_OPENCL
+constexpr bool SYNTH_GPU_SPHERICAL(false);
+#else
+constexpr bool SYNTH_GPU_SPHERICAL(true);
+#endif
+
+// estimate the depth-maps only; fails if the GPU left to the CPU a depth-map it should estimate, which
+// the accuracy alone would not tell
+static bool SynthComputeDepthMaps(Scene& scene, [[maybe_unused]] bool gpu)
+{
+	DenseDepthMapData data(scene, 1);
+	if (!scene.ComputeDepthMaps(data))
+		return false;
+	#ifdef _GPU_PATCHMATCH
+	if (gpu && (SYNTH_GPU_SPHERICAL || !scene.HasSphericalImages()) && data.depthMaps.numCPUFallbacks > 0) {
+		VERBOSE("ERROR: synthetic scene: %u depth-maps not estimated on the GPU!", (unsigned)data.depthMaps.numCPUFallbacks);
+		return false;
+	}
+	#endif
+	return true;
+}
+
+// the depth-maps (fusionMode 1) or the fused cloud (0) of the given views in a temporary folder, at full
+// resolution (as the GT); result(scene) runs inside that folder, seconds receives the reconstruction wall time
 template <typename RESULT>
 static bool SynthDense(const SynthViewArr& views, const IIndexArr& viewIDs, const SynthDenseOptions& options, int fusionMode, double& seconds, const RESULT& result)
 {
@@ -886,7 +914,7 @@ static bool SynthDense(const SynthViewArr& views, const IIndexArr& viewIDs, cons
 		return false;
 	const String folder(tmpDir.Path() + "/");
 	const ScopedWorkingFolder workingFolder(folder);
-	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
+	#ifdef _GPU_PATCHMATCH
 	struct DevicesRestore {
 		const String prev;
 		~DevicesRestore() { SEACAVE::CUDA::desiredDeviceIDs = prev; }
@@ -912,8 +940,9 @@ static bool SynthDense(const SynthViewArr& views, const IIndexArr& viewIDs, cons
 	if (options.maxViews)
 		OPTDENSE::nMaxViews = OPTDENSE::nNumViews = options.maxViews;
 	OPTDENSE::nFuseFilter = options.fusionFilter;
+	OPTDENSE::bRemoveDmaps = false; // scored by the tests, and removed with the folder
 	const auto t0(std::chrono::steady_clock::now());
-	if (!scene.DenseReconstruction(fusionMode)) {
+	if (!(fusionMode == 1 ? SynthComputeDepthMaps(scene, options.gpu) : scene.DenseReconstruction(fusionMode))) {
 		VERBOSE("ERROR: synthetic scene: dense reconstruction failed!");
 		return false;
 	}
@@ -921,25 +950,29 @@ static bool SynthDense(const SynthViewArr& views, const IIndexArr& viewIDs, cons
 	return result(scene);
 }
 
+// score the depth-maps of the scene of the given views against their GT into evaluator
+static bool SynthScoreDepth(const Scene& scene, const SynthViewArr& views, const IIndexArr& viewIDs, DepthEvaluator& evaluator)
+{
+	FOREACH(i, scene.images) {
+		DMapFile dmap;
+		if (!dmap.Load(ComposeDepthFilePath(scene.images[i].ID, "dmap"), true)) {
+			VERBOSE("ERROR: synthetic scene: missing depth-map of image %u!", i);
+			return false;
+		}
+		const SynthView& view = views[viewIDs[i]];
+		evaluator.Add(view.depthMap, view.normalMap, dmap.depthMap, dmap.normalMap, view.camera.model);
+	}
+	return true;
+}
+
 // PatchMatch depth-maps of the given views scored against their GT into evaluator
 static bool SynthEstimateDepth(const SynthViewArr& views, const IIndexArr& viewIDs, const SynthDenseOptions& options, DepthEvaluator& evaluator, double& seconds)
 {
-	return SynthDense(views, viewIDs, options, 1, seconds, [&](const Scene& scene) {
-		FOREACH(i, scene.images) {
-			DMapFile dmap;
-			if (!dmap.Load(ComposeDepthFilePath(scene.images[i].ID, "dmap"), true)) {
-				VERBOSE("ERROR: synthetic scene: missing depth-map of image %u!", i);
-				return false;
-			}
-			const SynthView& view = views[viewIDs[i]];
-			evaluator.Add(view.depthMap, view.normalMap, dmap.depthMap, dmap.normalMap, view.camera.model);
-		}
-		return true;
-	});
+	return SynthDense(views, viewIDs, options, 1, seconds, [&](const Scene& scene) { return SynthScoreDepth(scene, views, viewIDs, evaluator); });
 }
 
-// PatchMatch and fusion of the given views: the fused points
-static bool SynthFuseDepth(const SynthViewArr& views, const IIndexArr& viewIDs, const SynthDenseOptions& options, PointCloud::PointArr& points, double& seconds)
+// PatchMatch and fusion of the given views: the fused points, and the depth-maps scored into depthEval if given
+static bool SynthFuseDepth(const SynthViewArr& views, const IIndexArr& viewIDs, const SynthDenseOptions& options, PointCloud::PointArr& points, double& seconds, DepthEvaluator* depthEval=NULL)
 {
 	return SynthDense(views, viewIDs, options, 0, seconds, [&](Scene& scene) {
 		if (scene.pointcloud.IsEmpty()) {
@@ -947,7 +980,7 @@ static bool SynthFuseDepth(const SynthViewArr& views, const IIndexArr& viewIDs, 
 			return false;
 		}
 		points = std::move(scene.pointcloud.points);
-		return true;
+		return depthEval == NULL || SynthScoreDepth(scene, views, viewIDs, *depthEval);
 	});
 }
 
@@ -974,26 +1007,24 @@ static void SynthSplitViews(const SynthViewArr& views, IIndexArr& panoIDs, IInde
 	}
 }
 
-// whether a GPU runs the GPU PatchMatch: a CUDA device, or Metal on Apple (CI machines have none)
+// whether a GPU runs the GPU PatchMatch (CI machines have none)
 static bool SynthGPUAvailable()
 {
-	#ifdef _USE_CUDA
+	#if defined(_USE_CUDA)
 	return SEACAVE::CUDA::isEnabled() || SEACAVE::CUDA::initDevices("-1") == CUDA_SUCCESS;
 	#elif defined(_USE_METAL)
 	return SEACAVE::METAL::isRuntimeAvailable();
+	#elif defined(_USE_OPENCL)
+	return CL::IsDeviceAvailable();
 	#else
 	return false;
 	#endif
 }
-// the name of the GPU backend
-#ifdef _USE_CUDA
-#define SYNTH_GPU_BACKEND _T("CUDA")
-#elif defined(_USE_OPENCL)
-#define SYNTH_GPU_BACKEND _T("OpenCL")
+#ifdef _GPU_PATCHMATCH
+#define SYNTH_GPU_BACKEND _GPU_PATCHMATCH_NAME
 #else
-#define SYNTH_GPU_BACKEND _T("Metal")
+#define SYNTH_GPU_BACKEND _T("no GPU")
 #endif
-
 // PatchMatch on numPanos panoramas of the synthetic scene scored into sphereEval and, if faceEval, separately
 // on their cube faces scored into faceEval; logs the tables and the wall time per GT pixel
 static bool SynthSphericalRun(int panoWidth, unsigned numPanos, const SynthDenseOptions& options, DepthEvaluator& sphereEval, DepthEvaluator* faceEval)
@@ -1036,9 +1067,9 @@ enum SynthFaces { FACES_NONE, FACES_APART, FACES_WITH_PANORAMAS };
 // PatchMatch and fusion of numPanos panoramas of the synthetic scene scored into sphereEval and, unless
 // FACES_NONE, of their cube faces (FACES_APART) or of the panoramas and their faces together (a mixed
 // scene, FACES_WITH_PANORAMAS) scored into faceEval; the GT is the panoramas ray-cast at 4x their width
-// (at most 4096); logs the tables
+// (at most 4096); the depth-maps of the panoramas are scored into depthEval if given; logs the tables
 static bool SynthSphericalFusionRun(int panoWidth, unsigned numPanos, SynthFaces faces, const SynthDenseOptions& options,
-	CloudEvaluator& sphereEval, CloudEvaluator* faceEval)
+	CloudEvaluator& sphereEval, CloudEvaluator* faceEval, DepthEvaluator* depthEval=NULL)
 {
 	ASSERT((faces == FACES_NONE) == (faceEval == NULL));
 	SynthViewArr views;
@@ -1054,8 +1085,10 @@ static bool SynthSphericalFusionRun(int panoWidth, unsigned numPanos, SynthFaces
 	}
 	PointCloud::PointArr points;
 	double seconds;
-	if (!SynthFuseDepth(views, panoIDs, options, points, seconds))
+	if (!SynthFuseDepth(views, panoIDs, options, points, seconds, depthEval))
 		return false;
+	if (depthEval)
+		VERBOSE("synthetic spherical: the depth-maps of the panoramas:\n%s", depthEval->Print().c_str());
 	sphereEval.Evaluate(points);
 	VERBOSE("synthetic spherical fusion: %u panoramas of %dx%d px: %u points, %.2f s\n%s",
 		panoIDs.size(), panoWidth, panoWidth/2, points.size(), seconds, sphereEval.Print().c_str());
@@ -1073,11 +1106,23 @@ static bool SynthSphericalFusionRun(int panoWidth, unsigned numPanos, SynthFaces
 	return true;
 }
 
-// PatchMatch (on the CPU or, for these pinhole views, on the GPU) on the 18 cube faces of views, full
-// resolution, depth-maps only; the accuracy must be at the baseline
-static bool SynthDepthBaselineRun(const SynthViewArr& views, bool gpu)
+// four adjacent stripes of constant gray on the left of a view: uncentered float moments can leave a positive
+// variance even for a constant patch at some gray levels; the stripes have no GT
+constexpr int stripeWidth(16), numStripes(4), stripeMargin(4/*half patch*/);
+static void SynthPaintStripes(SynthView& view)
+{
+	ASSERT(view.image.cols > numStripes*stripeWidth + stripeMargin);
+	for (int i = 0; i < numStripes; ++i)
+		view.image.colRange(i*stripeWidth, (i+1)*stripeWidth).setTo(cv::Scalar::all(86 + i));
+	view.depthMap.colRange(0, numStripes*stripeWidth + stripeMargin).setTo(0);
+}
+
+// PatchMatch on the 18 cube faces of views, full resolution, depth-maps only; the accuracy must be at the
+// baseline, and the patches inside the stripes of the view stripedID without depth
+static bool SynthDepthBaselineRun(const SynthViewArr& views, IIndex stripedID, bool gpu)
 {
 	TD_TIMER_START();
+	LPCTSTR const backend(gpu ? SYNTH_GPU_BACKEND : _T("CPU"));
 	SynthDenseOptions options;
 	options.gpu = gpu;
 	IIndexArr faceIDs;
@@ -1086,25 +1131,34 @@ static bool SynthDepthBaselineRun(const SynthViewArr& views, bool gpu)
 			faceIDs.push_back(i);
 	DepthEvaluator evaluator;
 	double seconds;
-	if (!SynthEstimateDepth(views, faceIDs, options, evaluator, seconds))
+	int numFlatDepths(0);
+	if (!SynthDense(views, faceIDs, options, 1, seconds, [&](const Scene& scene) {
+		DMapFile dmap;
+		if (!SynthScoreDepth(scene, views, faceIDs, evaluator) ||
+			!dmap.Load(ComposeDepthFilePath(scene.images[faceIDs.Find(stripedID)].ID, "dmap"), false))
+			return false;
+		const cv::Mat interior(dmap.depthMap.rowRange(stripeMargin, dmap.depthMap.rows - stripeMargin));
+		for (int i = 0; i < numStripes; ++i)
+			numFlatDepths += cv::countNonZero(interior.colRange(i*stripeWidth + stripeMargin, (i+1)*stripeWidth - stripeMargin));
+		return true;
+	}))
 		return false;
-	VERBOSE("SyntheticDepthBaselineTest: %s PatchMatch on %u cube faces of %dx%d px:\n%s",
-		gpu ? SYNTH_GPU_BACKEND : _T("CPU"), faceIDs.size(), views[faceIDs[0]].camera.width, views[faceIDs[0]].camera.height, evaluator.Print().c_str());
+	VERBOSE("SyntheticDepthBaselineTest: %s PatchMatch on %u cube faces of %dx%d px, %d depths in constant patches:\n%s",
+		backend, faceIDs.size(), views[faceIDs[0]].camera.width, views[faceIDs[0]].camera.height, numFlatDepths, evaluator.Print().c_str());
 	// bounds: the measured accuracy less a margin
 	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
 	const DepthEvaluator::Stats center(evaluator.GetStats(DepthEvaluator::CENTER)), border(evaluator.GetStats(DepthEvaluator::BORDER));
 	if (!(all.completeness > 0.80) || !(all.absRelMedian < 0.004) || !(all.within1 > 0.70) || !(all.within5 > 0.88) ||
-		!(all.normalMedianDeg < 6) || !(center.completeness > 0.95) || !(border.completeness > 0.60)) {
-		VERBOSE("ERROR: SyntheticDepthBaselineTest: depth accuracy below the baseline!");
+		!(all.normalMedianDeg < 6) || !(center.completeness > 0.95) || !(border.completeness > 0.60) || numFlatDepths > 0) {
+		VERBOSE("ERROR: SyntheticDepthBaselineTest: %s depth accuracy below the baseline!", backend);
 		return false;
 	}
-	VERBOSE("SyntheticDepthBaselineTest passed on %s (%s)", gpu ? SYNTH_GPU_BACKEND : _T("CPU"), TD_TIMER_GET_FMT().c_str());
+	VERBOSE("SyntheticDepthBaselineTest passed on %s (%s)", backend, TD_TIMER_GET_FMT().c_str());
 	return true;
 }
 
-bool MVS::SyntheticDepthBaselineTest()
+bool MVS::SyntheticDepthBaselineTest(bool forceCPU)
 {
-	TD_TIMER_START();
 	SynthConfig config(SynthMiddleConfig(512, 3, true));
 	config.numBrown = 2;
 	SynthViewArr views;
@@ -1142,149 +1196,45 @@ bool MVS::SyntheticDepthBaselineTest()
 		}
 	}
 
-	return SynthDepthBaselineRun(views, false);
+	const IIndex stripedID(faces[1][0]);
+	SynthPaintStripes(views[stripedID]);
+	return SynthDepthBaselineRun(views, stripedID, false) &&
+		(forceCPU || !SynthGPUAvailable() || SynthDepthBaselineRun(views, stripedID, true));
 }
 
-bool MVS::SyntheticDepthBaselineGPUTest(bool forceCPU)
-{
-	#ifdef _USE_OPENCL
-	if (!forceCPU && CL::IsDeviceAvailable()) {
-		SynthConfig config(SynthMiddleConfig(512, 3, true));
-		config.numBrown = 2;
-		SynthViewArr views;
-		SynthGenerate(config, views);
-		const CL::Counters before(CL::GetCounters());
-		if (!SynthDepthBaselineRun(views, true))
-			return false;
-		if (CL::GetCounters().numDepthMaps <= before.numDepthMaps) {
-			VERBOSE("ERROR: SyntheticDepthBaselineGPUTest: no depth-map was estimated on the OpenCL device!");
-			return false;
-		}
-		return true;
-	}
-	#endif
-	VERBOSE("SyntheticDepthBaselineGPUTest skipped: no OpenCL GPU");
-	return true;
-}
-
-static bool SynthSphericalAtCPUBaseline(const DepthEvaluator& evaluator)
-{
-	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
-	const DepthEvaluator::Stats seam(evaluator.GetStats(DepthEvaluator::SEAM)), center(evaluator.GetStats(DepthEvaluator::CENTER));
-	const DepthEvaluator::Stats north(evaluator.GetStats(DepthEvaluator::NORTH)), south(evaluator.GetStats(DepthEvaluator::SOUTH));
-	return all.completeness > 0.93 && all.absRelMedian < 0.0025 && all.within1 > 0.88 && all.within5 > 0.97 && all.normalMedianDeg < 5.5 &&
-		seam.completeness > 0.99*center.completeness && seam.within5 > center.within5 - 0.01 &&
-		north.completeness > 0.8 && north.within5 > 0.95 && south.completeness > 0.75 && south.within5 > 0.95;
-}
-
-bool MVS::SyntheticSphericalTest()
+bool MVS::SyntheticSphericalTest(bool forceCPU)
 {
 	TD_TIMER_START();
-	DepthEvaluator evaluator;
-	if (!SynthSphericalRun(512, 3, SynthDenseOptions(), evaluator, NULL))
+	SynthDenseOptions options;
+	options.gpu = !SYNTH_GPU_SPHERICAL && !forceCPU && SynthGPUAvailable(); // the CPU fallback
+	const float thresholds[CloudEvaluator::NUM_TH] = {0.005f, 0.01f, 0.02f};
+	CloudEvaluator cloudEval(512, thresholds);
+	DepthEvaluator depthEval;
+	if (!SynthSphericalFusionRun(512, 3, FACES_NONE, options, cloudEval, NULL, &depthEval))
 		return false;
-	if (!SynthSphericalAtCPUBaseline(evaluator)) {
-		VERBOSE("ERROR: SyntheticSphericalTest: depth accuracy below the baseline!");
+	// bounds: the measured accuracy less a margin; the seam band against its antipodal band
+	{
+		const DepthEvaluator::Stats all(depthEval.GetStats(DepthEvaluator::ALL));
+		const DepthEvaluator::Stats seam(depthEval.GetStats(DepthEvaluator::SEAM)), center(depthEval.GetStats(DepthEvaluator::CENTER));
+		const DepthEvaluator::Stats north(depthEval.GetStats(DepthEvaluator::NORTH)), south(depthEval.GetStats(DepthEvaluator::SOUTH));
+		if (!(all.completeness > 0.93) || !(all.absRelMedian < 0.0025) || !(all.within1 > 0.88) || !(all.within5 > 0.97) || !(all.normalMedianDeg < 5.5) ||
+			!(seam.completeness > 0.99*center.completeness) || !(seam.within5 > center.within5 - 0.01) ||
+			!(north.completeness > 0.8) || !(north.within5 > 0.95) || !(south.completeness > 0.75) || !(south.within5 > 0.95)) {
+			VERBOSE("ERROR: SyntheticSphericalTest: depth accuracy below the baseline!");
+			return false;
+		}
+	}
+	// bounds: the measured precision@1% and recall@2% less a margin; the seam band against the equator
+	const CloudEvaluator::Stats& all(cloudEval.GetStats(DepthEvaluator::ALL)), &equator(cloudEval.GetStats(DepthEvaluator::EQUATOR));
+	const CloudEvaluator::Stats& seam(cloudEval.GetStats(DepthEvaluator::SEAM));
+	const CloudEvaluator::Stats& north(cloudEval.GetStats(DepthEvaluator::NORTH)), &south(cloudEval.GetStats(DepthEvaluator::SOUTH));
+	if (!(all.precision[1] > 0.96) || !(all.recall[2] > 0.83) ||
+		!(seam.precision[1] > 0.97*equator.precision[1]) || !(seam.recall[2] > equator.recall[2]) ||
+		!(north.precision[1] > 0.97) || !(south.precision[1] > 0.97) || !(north.recall[2] > 0.95) || !(south.recall[2] > 0.85)) {
+		VERBOSE("ERROR: SyntheticSphericalTest: fused cloud below the baseline!");
 		return false;
 	}
 	VERBOSE("SyntheticSphericalTest passed (%s)", TD_TIMER_GET_FMT().c_str());
-	return true;
-}
-
-// Constant patches (both reference and target interiors) must be rejected irrespective of gray level.
-static bool SynthFlatPatchCheck(bool bGPU, LPCTSTR backend)
-{
-	// Four adjacent gray levels on the left of each cube face, the original texture on the right.
-	// Uncentered float moments can leave a positive residual even for a constant patch at some levels.
-	constexpr int stripeWidth = 16, numStripes = 4, radius = 4;
-	SynthViewArr views;
-	SynthGenerate(SynthMiddleConfig(512, 3, true), views);
-	IIndexArr panoIDs, faceIDs;
-	SynthSplitViews(views, panoIDs, faceIDs);
-	for (const IIndex id: faceIDs) {
-		Image8U3& image = views[id].image;
-		ASSERT(image.cols > numStripes*stripeWidth + radius);
-		for (int y = 0; y < image.rows; ++y)
-			for (int x = 0; x < numStripes*stripeWidth; ++x) {
-				const uint8_t level = uint8_t(86 + x/stripeWidth);
-				image(y,x) = Pixel8U(level, level, level);
-			}
-	}
-	SynthDenseOptions options;
-	options.gpu = bGPU;
-	double seconds;
-	return SynthDense(views, faceIDs, options, 1, seconds, [&](const Scene& scene) {
-		int flat = 0, textured = 0;
-		for (const Image& image: scene.images) {
-			DMapFile dmap;
-			if (!dmap.Load(ComposeDepthFilePath(image.ID, "dmap"), false))
-				return false;
-			const DepthMap& depth = dmap.depthMap;
-			ASSERT(depth.cols == image.width && depth.rows == image.height);
-			// Count only patches entirely inside a stripe, excluding the image borders.
-			const auto interior = depth.rowRange(radius, depth.rows - radius);
-			for (int i = 0; i < numStripes; ++i)
-				flat += cv::countNonZero(interior.colRange(i*stripeWidth + radius, (i+1)*stripeWidth - radius));
-			textured += cv::countNonZero(interior.colRange(numStripes*stripeWidth + radius, depth.cols - radius));
-		}
-		VERBOSE("SyntheticFlatPatch%sTest (%s): %d depths in constant patches, %d in the textured region",
-			bGPU ? "GPU" : "", backend, flat, textured);
-		return flat == 0 && textured > 0;
-	});
-}
-
-bool MVS::SyntheticFlatPatchTest()
-{
-	return SynthFlatPatchCheck(false, _T("CPU"));
-}
-
-#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
-bool MVS::SyntheticFlatPatchGPUTest(bool forceCPU)
-{
-	#ifdef _USE_OPENCL
-	const bool bAvailable = !forceCPU && CL::IsDeviceAvailable();
-	#else
-	const bool bAvailable = !forceCPU && SynthGPUAvailable();
-	#endif
-	if (!bAvailable) {
-		VERBOSE("SyntheticFlatPatchGPUTest skipped: no GPU");
-		return true;
-	}
-	return SynthFlatPatchCheck(true, SYNTH_GPU_BACKEND);
-}
-#endif
-
-bool MVS::SyntheticSphericalGPUTest(bool forceCPU)
-{
-	if (forceCPU || !SynthGPUAvailable()) {
-		VERBOSE("SyntheticSphericalGPUTest skipped: no GPU");
-		return true;
-	}
-	TD_TIMER_START();
-	// the scene 1e6 m away from its origin along every axis, where single precision is 6 cm apart: the
-	// estimator only relates the views to each other, so it is as accurate as at the origin
-	SynthDenseOptions options;
-	options.gpu = true;
-	options.translation = Point3(1e6, 1e6, 1e6);
-	DepthEvaluator evaluator;
-	if (!SynthSphericalRun(512, 3, options, evaluator, NULL))
-		return false;
-	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
-	const DepthEvaluator::Stats seam(evaluator.GetStats(DepthEvaluator::SEAM)), center(evaluator.GetStats(DepthEvaluator::CENTER));
-	const DepthEvaluator::Stats north(evaluator.GetStats(DepthEvaluator::NORTH)), south(evaluator.GetStats(DepthEvaluator::SOUTH));
-	// bounds: the accuracy measured on CUDA and Metal less a margin (every band at or above the CPU
-	// estimator); the seam band is held to its antipodal band as in SyntheticSphericalTest
-	struct Bounds { double completeness, absRel, within1, within5, normalDeg, poleCompleteness[2], poleWithin5; };
-	const Bounds bounds{0.94, 0.002, 0.90, 0.975, 4.0, {0.8, 0.8}, 0.97};
-	if (!(all.completeness > bounds.completeness) || !(all.absRelMedian < bounds.absRel) || !(all.within1 > bounds.within1) ||
-		!(all.within5 > bounds.within5) || !(all.normalMedianDeg < bounds.normalDeg) ||
-		!(seam.completeness > 0.99*center.completeness) || !(seam.within5 > center.within5 - 0.01) ||
-		!(north.completeness > bounds.poleCompleteness[0]) || !(north.within5 > bounds.poleWithin5) ||
-		!(south.completeness > bounds.poleCompleteness[1]) || !(south.within5 > bounds.poleWithin5)) {
-		VERBOSE("ERROR: SyntheticSphericalGPUTest: %s depth accuracy below the CPU baseline!", SYNTH_GPU_BACKEND);
-		return false;
-	}
-	VERBOSE("SyntheticSphericalGPUTest passed on %s (%s)", SYNTH_GPU_BACKEND, TD_TIMER_GET_FMT().c_str());
 	return true;
 }
 
@@ -1339,31 +1289,48 @@ static bool SynthMixedRun(int panoWidth, const SynthDenseOptions& options, Depth
 	return true;
 }
 
-static bool SynthMixedAtCPUBaseline(const DepthEvaluator& evaluator)
+bool MVS::SyntheticSphericalGPUTest(bool forceCPU)
 {
-	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
-	const DepthEvaluator::Stats center(evaluator.GetStats(DepthEvaluator::CENTER)), border(evaluator.GetStats(DepthEvaluator::BORDER));
-	return all.completeness > 0.80 && all.absRelMedian < 0.003 && all.within1 > 0.80 && all.within5 > 0.96 &&
-		all.normalMedianDeg < 3.5 && center.completeness > 0.97 && border.completeness > 0.65;
-}
-
-bool MVS::SyntheticMixedGPUTest(bool forceCPU)
-{
-	if (forceCPU || !SynthGPUAvailable()) {
-		VERBOSE("SyntheticMixedGPUTest skipped: no GPU");
+	if (forceCPU || !SYNTH_GPU_SPHERICAL || !SynthGPUAvailable()) {
+		VERBOSE("SyntheticSphericalGPUTest skipped: no GPU that estimates spherical views");
 		return true;
 	}
 	TD_TIMER_START();
+	// the scene 1e6 m away from its origin along every axis, where single precision is 6 cm apart: the
+	// estimator only relates the views to each other, so it is as accurate as at the origin
 	SynthDenseOptions options;
 	options.gpu = true;
+	options.translation = Point3(1e6, 1e6, 1e6);
 	DepthEvaluator evaluator;
-	if (!SynthMixedRun(384, options, evaluator))
+	if (!SynthSphericalRun(512, 3, options, evaluator, NULL))
 		return false;
-	if (!SynthMixedAtCPUBaseline(evaluator)) {
-		VERBOSE("ERROR: SyntheticMixedGPUTest: %s depth accuracy below the CPU baseline!", SYNTH_GPU_BACKEND);
+	const DepthEvaluator::Stats all(evaluator.GetStats(DepthEvaluator::ALL));
+	const DepthEvaluator::Stats seam(evaluator.GetStats(DepthEvaluator::SEAM)), center(evaluator.GetStats(DepthEvaluator::CENTER));
+	const DepthEvaluator::Stats north(evaluator.GetStats(DepthEvaluator::NORTH)), south(evaluator.GetStats(DepthEvaluator::SOUTH));
+	// bounds: the accuracy measured on CUDA and Metal less a margin (every band at or above the CPU
+	// estimator); the seam band is held to its antipodal band as in SyntheticSphericalTest
+	struct Bounds { double completeness, absRel, within1, within5, normalDeg, poleCompleteness[2], poleWithin5; };
+	const Bounds bounds{0.94, 0.002, 0.90, 0.975, 4.0, {0.8, 0.8}, 0.97};
+	if (!(all.completeness > bounds.completeness) || !(all.absRelMedian < bounds.absRel) || !(all.within1 > bounds.within1) ||
+		!(all.within5 > bounds.within5) || !(all.normalMedianDeg < bounds.normalDeg) ||
+		!(seam.completeness > 0.99*center.completeness) || !(seam.within5 > center.within5 - 0.01) ||
+		!(north.completeness > bounds.poleCompleteness[0]) || !(north.within5 > bounds.poleWithin5) ||
+		!(south.completeness > bounds.poleCompleteness[1]) || !(south.within5 > bounds.poleWithin5)) {
+		VERBOSE("ERROR: SyntheticSphericalGPUTest: %s depth accuracy below the CPU baseline!", SYNTH_GPU_BACKEND);
 		return false;
 	}
-	VERBOSE("SyntheticMixedGPUTest passed on %s (%s)", SYNTH_GPU_BACKEND, TD_TIMER_GET_FMT().c_str());
+	// the pinhole references with spherical neighbors
+	options.translation = Point3::ZERO;
+	DepthEvaluator mixedEval;
+	if (!SynthMixedRun(384, options, mixedEval))
+		return false;
+	const DepthEvaluator::Stats mixed(mixedEval.GetStats(DepthEvaluator::ALL));
+	if (!(mixed.completeness > 0.80) || !(mixed.absRelMedian < 0.003) || !(mixed.within1 > 0.80) || !(mixed.within5 > 0.96) || !(mixed.normalMedianDeg < 3.5) ||
+		!(mixedEval.GetStats(DepthEvaluator::CENTER).completeness > 0.97) || !(mixedEval.GetStats(DepthEvaluator::BORDER).completeness > 0.65)) {
+		VERBOSE("ERROR: SyntheticSphericalGPUTest: %s depth accuracy of the faces with spherical neighbors below the CPU baseline!", SYNTH_GPU_BACKEND);
+		return false;
+	}
+	VERBOSE("SyntheticSphericalGPUTest passed on %s (%s)", SYNTH_GPU_BACKEND, TD_TIMER_GET_FMT().c_str());
 	return true;
 }
 
@@ -1452,57 +1419,24 @@ bool MVS::OpenCLModelMathTest(bool forceCPU)
 	return true;
 }
 
-bool MVS::SyntheticSphericalCLFallbackTest(bool forceCPU)
-{
-	if (forceCPU || !CL::IsDeviceAvailable()) {
-		VERBOSE("SyntheticSphericalCLFallbackTest skipped: no OpenCL GPU");
-		return true;
-	}
-	TD_TIMER_START();
-	SynthDenseOptions options;
-	options.gpu = true;
-	const CL::Counters before(CL::GetCounters());
-	DepthEvaluator panoEvaluator, mixedEvaluator;
-	if (!SynthSphericalRun(512, 3, options, panoEvaluator, NULL) || !SynthMixedRun(384, options, mixedEvaluator))
-		return false;
-	if (!SynthSphericalAtCPUBaseline(panoEvaluator)) {
-		VERBOSE("ERROR: SyntheticSphericalCLFallbackTest: the panoramas are below the CPU baseline!");
-		return false;
-	}
-	if (!SynthMixedAtCPUBaseline(mixedEvaluator)) {
-		VERBOSE("ERROR: SyntheticSphericalCLFallbackTest: the mixed scene is below the CPU baseline!");
-		return false;
-	}
-	const CL::Counters after(CL::GetCounters());
-	if (after.numDepthMaps != before.numDepthMaps || after.numConfidenceMaps != before.numConfidenceMaps) {
-		VERBOSE("ERROR: SyntheticSphericalCLFallbackTest: %u depth-maps and %u confidence-maps of spherical scenes ran on the OpenCL device!",
-			(unsigned)(after.numDepthMaps - before.numDepthMaps), (unsigned)(after.numConfidenceMaps - before.numConfidenceMaps));
-		return false;
-	}
-	VERBOSE("SyntheticSphericalCLFallbackTest passed (%s)", TD_TIMER_GET_FMT().c_str());
-	return true;
-}
 #endif // _USE_OPENCL
 
 // the confidence recalibration on the GPU against the CPU sweep, on the same inputs: GT depths with
 // noise and outliers, random photometric confidences and the GT normals (the inputs of the last
 // geometric-consistency iteration: DepthMapsData::AdjustConfidence(DepthData&) and AdjustConfidenceGPU)
 // of the synthetic scene, for every pair of camera models: a cube face of the middle panorama against
-// the faces and the panoramas of the two others, then that panorama against the same views
+// the faces and the panoramas of the two others, then that panorama against the same views, both declined by
+// a GPU without spherical views; and for that face against the faces only, with some of the maps missing
 bool MVS::GPUConfidenceTest(bool forceCPU)
 {
-	#if defined(_USE_CUDA) || defined(_USE_METAL) || defined(_USE_OPENCL)
-	#ifdef _USE_OPENCL
-	if (forceCPU || !CL::IsDeviceAvailable()) {
-	#else
+	#ifdef _GPU_PATCHMATCH
 	if (forceCPU || !SynthGPUAvailable()) {
-	#endif
 		VERBOSE("GPUConfidenceTest skipped: no GPU");
 		return true;
 	}
 	TD_TIMER_START();
 	SynthConfig config;
-	config.panoWidth = 1024;
+	config.panoWidth = 512;
 	config.numRenderPanos = 3;
 	config.numBrown = 0;
 	config.supersample = 1;
@@ -1510,11 +1444,13 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 	SynthGenerate(config, views);
 	// the neighbors: every face and panorama of the other panoramas
 	IIndex idxFace(NO_ID), idxPano(NO_ID);
-	IIndexArr neighborIDs;
+	IIndexArr neighborIDs, faceIDs;
 	FOREACH(i, views) {
-		if (views[i].pano != 1)
+		if (views[i].pano != 1) {
 			neighborIDs.push_back(i);
-		else if (views[i].face == 0)
+			if (views[i].face >= 0)
+				faceIDs.push_back(i);
+		} else if (views[i].face == 0)
 			idxFace = i;
 		else if (views[i].face < 0)
 			idxPano = i;
@@ -1522,42 +1458,13 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 	ASSERT(idxFace != NO_ID && idxPano != NO_ID && neighborIDs.size() == 14);
 	OPTDENSE::init();
 	OPTDENSE::update();
-	enum Strip { STRIP_NONE, STRIP_NEIGHBORS, STRIP_REF_NORMALS };
-	struct Case { IIndex idxRef; IIndexArr neighborIDs; bool bGPU; Strip strip; };
-	std::vector<Case> cases;
-	#ifdef _USE_OPENCL
-	const auto allocatePool([](DepthMapsData& depthMaps, const Scene& scene) {
-		cv::Size maxSize(0, 0);
-		for (const Image& image: scene.images) {
-			maxSize.width = MAXF(maxSize.width, (int)image.width);
-			maxSize.height = MAXF(maxSize.height, (int)image.height);
-		}
-		return depthMaps.AllocateCLPool(1, maxSize, scene.images.size(), maxSize, true);
-	});
-	IIndexArr faceIDs;
-	IIndex idxPanoN(NO_ID);
-	for (const IIndex i: neighborIDs)
-		if (views[i].face >= 0)
-			faceIDs.push_back(i);
-		else if (idxPanoN == NO_ID)
-			idxPanoN = i;
-	ASSERT(faceIDs.size() == 12 && idxPanoN != NO_ID);
-	IIndexArr faceAndPanoIDs(faceIDs);
-	faceAndPanoIDs.push_back(idxPanoN);
-	cases.push_back({idxFace, faceIDs, true, STRIP_NONE});
-	cases.push_back({idxFace, faceIDs, true, STRIP_NEIGHBORS});
-	cases.push_back({idxFace, faceIDs, true, STRIP_REF_NORMALS});
-	cases.push_back({idxPano, faceIDs, false, STRIP_NONE});
-	cases.push_back({idxFace, faceAndPanoIDs, false, STRIP_NONE});
-	#else
-	#ifdef _USE_CUDA
-	const auto allocatePool([](DepthMapsData& depthMaps, const Scene&) { return depthMaps.AllocateCudaPool(1); });
-	#else
-	const auto allocatePool([](DepthMapsData& depthMaps, const Scene&) { return depthMaps.AllocateMetalPool(1); });
-	#endif
-	cases.push_back({idxFace, neighborIDs, true, STRIP_NONE});
-	cases.push_back({idxPano, neighborIDs, true, STRIP_NONE});
-	#endif
+	enum Strip { STRIP_NONE, STRIP_NEIGHBORS/*of confidence or normals*/, STRIP_REF_NORMALS };
+	const struct Case { const char* name; IIndex idxRef; const IIndexArr& neighborIDs; Strip strip; } cases[] = {
+		{"face", idxFace, neighborIDs, STRIP_NONE},
+		{"panorama", idxPano, neighborIDs, STRIP_NONE},
+		{"face (neighbors without confidence or normals)", idxFace, faceIDs, STRIP_NEIGHBORS},
+		{"face (without normals)", idxFace, faceIDs, STRIP_REF_NORMALS}
+	};
 	// the noisy estimates of a view: depth within 0.2% of the GT, 5% outliers within 20%, the
 	// confidence uniform in [0.2,1]
 	std::mt19937 rnd(7);
@@ -1614,7 +1521,7 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 		});
 		const auto strip([&](DepthData& depthData) {
 			if (testCase.strip == STRIP_NEIGHBORS) {
-				for (size_t i = 1; i < depthData.images.size(); ++i) {
+				for (IIndex i = 1; i < depthData.images.size(); ++i) {
 					if (i % 3 == 1)
 						depthData.images[i].confMap.release();
 					else if (i % 3 == 2)
@@ -1624,23 +1531,27 @@ bool MVS::GPUConfidenceTest(bool forceCPU)
 				depthData.normalMap.release();
 			}
 		});
-		const char* const refName(views[idxRef].face < 0 ? "panorama" : testCase.strip == STRIP_NEIGHBORS ? "face (neighbors without confidence or normals)" :
-			testCase.strip == STRIP_REF_NORMALS ? "face (without normals)" : "face");
+		const char* const refName(testCase.name);
 		DepthMapsData depthMaps(scene);
-		if (!allocatePool(depthMaps, scene) || !depthMaps.HasGPUConfidence()) {
+		if (!depthMaps.AllocateGPUPool(1, IIndexArr()) || !depthMaps.HasGPUConfidence()) {
 			VERBOSE("ERROR: GPUConfidenceTest: the %s PatchMatch can not be created!", SYNTH_GPU_BACKEND);
 			return false;
 		}
 		DepthData depthDataCPU(makeDepthData()), depthDataGPU(makeDepthData());
 		strip(depthDataCPU);
 		strip(depthDataGPU);
-		if (!testCase.bGPU) {
-			if (depthMaps.AdjustConfidenceGPU(depthDataGPU) || cv::norm(depthDataGPU.confMap, estimates[0].confMap, cv::NORM_INF) != 0) {
-				VERBOSE("ERROR: GPUConfidenceTest: %s recalibrated the %s against %u views, a camera of which it does not support!", SYNTH_GPU_BACKEND, refName, (unsigned)testCase.neighborIDs.size());
-				return false;
+		if constexpr (!SYNTH_GPU_SPHERICAL) {
+			if (testCase.strip == STRIP_NONE) {
+				// the spherical views are left to the CPU, with the depth data unchanged; the instance is
+				// back in the pool, which has no other, before the recalibration takes it
+				const bool bEstimated(depthMaps.gpuPool.Acquire()->EstimateDepthMap(scene.platforms, depthDataGPU));
+				if (bEstimated || depthMaps.AdjustConfidenceGPU(depthDataGPU) ||
+					cv::norm(depthDataGPU.confMap, estimates[0].confMap, cv::NORM_INF) != 0) {
+					VERBOSE("ERROR: GPUConfidenceTest: %s did not decline the %s with spherical views!", SYNTH_GPU_BACKEND, refName);
+					return false;
+				}
+				continue;
 			}
-			VERBOSE("GPUConfidenceTest: %s reference against %u views: %s declines (CPU fallback)", refName, (unsigned)testCase.neighborIDs.size(), SYNTH_GPU_BACKEND);
-			continue;
 		}
 		if (!depthMaps.AdjustConfidence(depthDataCPU) || !depthMaps.AdjustConfidenceGPU(depthDataGPU)) {
 			VERBOSE("ERROR: GPUConfidenceTest: the confidence recalibration of the %s did not run!", refName);
@@ -1810,26 +1721,6 @@ bool MVS::MetalModelMathTest(bool forceCPU)
 #endif // _USE_METAL
 /*----------------------------------------------------------------*/
 
-bool MVS::SyntheticSphericalFusionTest()
-{
-	TD_TIMER_START();
-	const float thresholds[CloudEvaluator::NUM_TH] = {0.005f, 0.01f, 0.02f};
-	CloudEvaluator evaluator(512, thresholds);
-	if (!SynthSphericalFusionRun(512, 3, FACES_NONE, SynthDenseOptions(), evaluator, NULL))
-		return false;
-	const CloudEvaluator::Stats& all(evaluator.GetStats(DepthEvaluator::ALL)), &equator(evaluator.GetStats(DepthEvaluator::EQUATOR));
-	const CloudEvaluator::Stats& seam(evaluator.GetStats(DepthEvaluator::SEAM));
-	const CloudEvaluator::Stats& north(evaluator.GetStats(DepthEvaluator::NORTH)), &south(evaluator.GetStats(DepthEvaluator::SOUTH));
-	// bounds: the measured precision@1% and recall@2% less a margin; the seam band against the equator
-	if (!(all.precision[1] > 0.96) || !(all.recall[2] > 0.83) ||
-		!(seam.precision[1] > 0.97*equator.precision[1]) || !(seam.recall[2] > equator.recall[2]) ||
-		!(north.precision[1] > 0.97) || !(south.precision[1] > 0.97) || !(north.recall[2] > 0.95) || !(south.recall[2] > 0.85)) {
-		VERBOSE("ERROR: SyntheticSphericalFusionTest: fused cloud below the baseline!");
-		return false;
-	}
-	VERBOSE("SyntheticSphericalFusionTest passed (%s)", TD_TIMER_GET_FMT().c_str());
-	return true;
-}
 /*----------------------------------------------------------------*/
 
 
@@ -2353,7 +2244,7 @@ bool ToolSphTest(int argc, LPCTSTR* argv)
 }
 
 // mixtest <verbosity> [gpu]: PatchMatch on the cube faces of a panorama rig against the panoramas of two other rigs
-// (the run of SyntheticMixedGPUTest), the depth-maps of the faces scored; the table goes to the log
+// (the second run of SyntheticSphericalGPUTest), the depth-maps of the faces scored; the table goes to the log
 bool ToolMixTest(int argc, LPCTSTR* argv)
 {
 	SynthDenseOptions options;

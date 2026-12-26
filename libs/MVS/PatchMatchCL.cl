@@ -35,11 +35,9 @@
 // models of CameraModelsCL.cl (pinhole only; div_cr and sqrt_cr are there too).
 //
 // The scoring is the one of PatchMatchCUDA.cu (pinhole views), with two numerically stable but
-// mathematically identical rewrites, so that the result agrees with a float reference on (almost)
-// every hypothesis instead of only up to the cancellation noise of the original formulas:
-//  - photometric: the NCC sums are shifted, the reference patch by its center pixel and the target
-//    patch by its first sample (25 fetches, zero extra texture fetch; variance and covariance do not
-//    change under a shift);
+// mathematically identical rewrites that avoid the cancellation noise of the original formulas:
+//  - photometric: the NCC sums of the reference patch are shifted by its center pixel (variance and
+//    covariance do not change under a shift);
 //  - geometric: the reprojection offset is computed directly from the relative depth error and the
 //    view center instead of as the difference of two absolute pixel positions; the first stage (up
 //    to the sampled depth) is never contracted and uses correctly rounded divisions.
@@ -51,16 +49,11 @@
 // uniform in [0,1) on a 2^-24 grid) instead of curand; the helpers drawing from it are never contracted
 // and take correctly rounded square roots, so a host reference draws the same numbers.
 //
-// Build options of the PatchMatch kernels (InitializeScore, ProcessPixel, FilterPlanes; one program per pair):
-//   -DNUM_VIEWS=n  the number of neighbor views (required)
+// Build options:
+//   -DNUM_VIEWS=n  the number of neighbor views
 //   -DGEOM=0|1     add the geometric consistency of the neighbor depth-maps to the costs
-
-#ifndef NUM_VIEWS
-#error "NUM_VIEWS (the number of neighbor views) must be defined"
-#endif
-#ifndef GEOM
-#define GEOM 0
-#endif
+//   -DfMinRefVariance, fMinVarianceProduct, fDepthPriorMaxVar, fDepthPriorSigma, fEstimationGeometricWeight:
+//                  the constants of PatchMatchConstants.h
 
 
 // D E F I N E S ///////////////////////////////////////////////////
@@ -71,13 +64,6 @@
 #define N_PATCH_SAMPLES 25 // ((2*nSizeHalfWindow)/nSizeStep+1)^2
 #define maxDist 4.f // the largest geometric weight (reprojection error in pixels, saturated)
 #define NO_LAYER 0xffffffffu // a view without depth-map
-
-// Mirrored from libs/MVS/PatchMatchConstants.h
-#define fMinRefVariance 1e-8f
-#define fMinVarianceProduct 1e-16f
-#define fDepthPriorMaxVar 0.0025f
-#define fDepthPriorSigma (-1.f / (1.f * 0.02f))
-#define fEstimationGeometricWeight 0.1f
 
 #define sigmaColor (-1.f / (2.f * 25.f/255.f * 25.f/255.f))
 
@@ -210,7 +196,7 @@ float ScoreNCC(const RefPatchCache* cache, const float sumTrg, const float sumTr
 // ScorePlane, pinhole: the homography of the plane (normal, depth at p) maps the reference ray frame
 // F = [1/fx 0 u; 0 1/fy v; 0 0 1] of p into the view, HF = R*F + t*(n^T*F)/(n^T*X), M = K_view*HF
 // (K_view the view's PixelHomography);
-// the target patch sums are shifted by the first sample (25 fetches, zero extra texture fetch)
+// the target patch sums are not shifted, unlike the reference ones: shifting scores texture-poor surfaces slightly worse on the GPU
 float ScorePlane(const RefPatchCache* cache, const float ifx, const float ify, const float u, const float v,
 	__constant const View* view, __read_only image2d_array_t images, const float4 plane, const float lowDepth)
 {
@@ -245,19 +231,13 @@ float ScorePlane(const RefPatchCache* cache, const float ifx, const float ify, c
 	const float3 dx = (float3)(M[0], M[3], M[6]) * 2.f, dy = (float3)(M[1], M[4], M[7]) * 2.f;
 	const uint layer = view->imageLayer;
 	const int w = view->width, h = view->height;
-	// Shift target intensities by the first sample so constant target patches yield exact 0.f
-	// variance and low-contrast patches avoid cancellation, with 25 fetches instead of 26.
-	float firstTrg = 0.f;
 	float sumTrg = 0.f, sumTrgTrg = 0.f, sumRefTrg = 0.f;
 	float3 baseX = X;
 	int idx = 0;
 	for (int i = 0; i < 5; ++i) {
 		for (int j = 0; j < 5; ++j) {
 			const float invZ = 1.f / X.z;
-			const float rawTrg = BilinearImage(images, layer, w, h, X.x * invZ + 0.5f, X.y * invZ + 0.5f);
-			if (idx == 0)
-				firstTrg = rawTrg;
-			const float trgPix = rawTrg - firstTrg;
+			const float trgPix = BilinearImage(images, layer, w, h, X.x * invZ + 0.5f, X.y * invZ + 0.5f);
 			const float wgt = cache->weight[idx];
 			const float wTrg = wgt * trgPix;
 			sumTrg += wTrg;

@@ -93,11 +93,16 @@ public:
 	// Returns false on CUDA/HIP allocation or execution failure, leaving depthData unchanged for CPU fallback.
 	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = NULL);
 
+	// recalibrate the confidence-map of a reference from its host maps and the request's neighbors
+	// (the epilogue when the fused recalibration did not run); false, leaving depthData unchanged, on failure
+	bool AdjustConfidence(DepthData&, const ConfAdjustRequest&) const;
+
 	float4 GetPlaneHypothesis(const int index);
 	float GetCost(const int index);
 
 private:
-	static bool ReportError(cudaError_t err, const char* call, const char* file, int line);
+	// all of these return false on CUDA failure, after which only Release() may be called
+	bool RunEstimation(const PlatformArr&, DepthData&, ConfAdjustRequest*);
 	void ReleaseCUDA();
 	bool AllocatePatchMatchCUDA(const cv::Mat1f& image);
 	// an equirectangular view's textures take normalized coordinates, wrapping the columns

@@ -32,15 +32,16 @@ and Metal.
 - **Device selection**: `CL::SelectDevice` (`CLDevice.cpp`) takes the GPU named by `--gpu-device` (`-2`/`cpu`/empty
   forces the CPU), else the GPU with the most compute units times clock. On Linux with Mesa rusticl, no device is
   listed unless enabled (e.g. `RUSTICL_ENABLE=radeonsi`; the backend does not set it).
-- **Per-image CPU fallback**: All host OpenCL calls use `CL_TRY`/`CL::ReportError`, returning `false` on allocation,
-  program-build, enqueue, wait, or read-back failure without aborting the process. `EstimateDepthMap` acquires the
-  worker slot through `GPUWorkerPool<MVS::CL::PatchMatch>`, keeps coarse seeds local, and commits scale-0 outputs
-  (`depthMap`, `normalMap`, `confMap`, `viewsMap`) only after every OpenCL pass succeeds. On failure it drains queued
-  confidence/band events, releases its device buffers so the next attempt starts clean, and returns `false` so
-  `DepthMapsData::EstimateDepthMapCPUFallback` re-runs that image on the CPU after releasing the GPU lease.
-  `AdjustConfidence` likewise writes into a local `ConfidenceMap` and commits only on success.
-- **Active worker accounting**: `Scene::ComputeDepthMaps` runs `activeWorkers + 1` host threads when `nMaxThreads > 1`
-  (overlapping view I/O with GPU execution), where `activeWorkers` is the number of valid instances in `pmCLPool`.
+- **Handles and errors**: every OpenCL object is held by a releasing handle (`CL::Mem`, `CL::Kernel`, ...), and every
+  call goes through `CL_TRY`, which logs the failure and makes the caller return `false`; nothing aborts the process.
+- **One GPU pool for all the backends**: `DepthMapsData::gpuPool` (`GPUWorkerPool`, `SceneDensify.h`) holds the
+  `PatchMatch` instances of the backend compiled in (CUDA/HIP, Metal or OpenCL, all with the same interface) and lends
+  each to one host thread at a time. `Scene::ComputeDepthMaps` runs one host thread more than there are instances, so
+  that the views of the next depth map load while the GPU works.
+- **Per-image CPU fallback**: `EstimateDepthMap` writes its outputs only after every pass succeeded; on failure it
+  releases its device buffers and returns `false`, and `DepthMapsData::EstimateDepthMap` estimates that image on the CPU,
+  one image at a time. The number of these images is logged at the end. `AdjustConfidence` likewise leaves the depth
+  data unchanged on failure.
 
 ### Limits of the target and what the code does about them
 
@@ -63,25 +64,27 @@ costs (target 200 ms; the first bands of a level scale from `InitializeScore`'s 
 The kernels mirror the CUDA ones (initialize, checkerboard half iterations with ACMH view selection, smoothing,
 refinement, filter, and on-device `UpscalePlanes`) with these platform details:
 
-- **Shifted weighted ZNCC**: reference patch intensities are shifted by the center pixel, and target patch intensities
-  are shifted by the first patch sample (25 texture fetches, zero extra fetch), with explicit `<= 0.f` guards on both
-  variances before multiplying. Constant patches yield exact `0.f` variance and low-contrast patches avoid
-  single-precision cancellation without a separate constant-patch branch.
+- **Shifted weighted ZNCC**: reference patch intensities are shifted by the center pixel, so a constant patch has a
+  variance of exactly `0.f` and is rejected by the `<= 0.f` guard, without a separate constant-patch branch. The target
+  patch is not shifted (section 4).
 - **Geometric weight**: reshaped to avoid cancellation/FMA drift; the first stage up to the sampled depth disables
   contraction and uses correctly rounded divisions.
 - **Images and sampling**: `image2d_array_t` layers sampled by the hardware bilinear sampler clamped to each view's
   bounds; depth maps use software bilinear sampling.
-- **RNG and work-groups**: 32-bit PCG per pixel (as in Metal), 8×8 work-groups. `NUM_VIEWS` and `GEOM` are compile-time
-  constants of each program.
+- **RNG and work-groups**: 32-bit PCG per pixel (as in Metal), 8×8 work-groups. The number of views, the geometric
+  consistency (`NUM_VIEWS`, `GEOM`) and the constants shared with the other estimators (`PatchMatchConstants.h`) are
+  build options, so each program is specialized and the constants have a single source.
 - **Per-worker programs and reserved buffers**: each worker builds its own programs and owns its command queue and
   device buffers. Sharing a `cl_program` between queues crashes Mesa radeonsi (`si_launch_grid`) on pre-GFX11 GPUs
-  because each queue patches its own scratch address into the shared binary. Buffers are reserved once for the largest
-  pinhole depth map (sharing the device budget less 1/20 of total memory and 64 MiB) and reused across passes.
+  because each queue patches its own scratch address into the shared binary. The buffers are reserved once, for the
+  largest depth map with a pinhole reference (`CL::Capacity`, whose `DeviceMemory()` also bounds the number of workers),
+  and grow only if a depth map needs more.
+- **Pyramid**: the planes stay on the device between the pyramid levels (`UpscalePlanes`); only the views are uploaded.
 
 ### Confidence recalibration (`ConfidenceCL.cl`)
 
 The confidence kernels (`ConfidencePrior`, `ConfidenceSweep`, `ConfidencePosterior`) stream one neighbor at a time into
-buffers sized to the largest reference, so VRAM cost stays independent of neighbor count. When fused into the last
+buffers sized to the largest depth map, so VRAM cost stays independent of neighbor count. When fused into the last
 geometric-consistency iteration, the recalibration reads the already-resident device `planes` buffer while the host
 unpacks `selectedViews`. The standalone `AdjustConfidence` path uploads host maps into the same worker buffers and runs
 when the fused path did not run.
@@ -90,8 +93,7 @@ when the fused path did not run.
 
 The pinhole math comes from `CameraModelsCL.cl`, mirroring `CameraModels.h`/`DepthGeometry.h` (ray, ray frame,
 projection, plane homography, normal from depth gradient, plane depth) and prepended to every program by
-`CL::Device::BuildProgram`. `OpenCLModelMathTest` checks it on the device against the host. `MODEL_PINHOLE` is the
-only supported model.
+`CL::Device::BuildProgram`. `OpenCLModelMathTest` checks it on the device against the host.
 
 ## 3. Validation
 
@@ -99,12 +101,29 @@ only supported model.
 |---|---|
 | AMD Radeon 550X (Polaris, 25 W cap), Linux Mesa 26.2 rusticl/radeonsi — ETH3D depth maps (without confidence recalibration) | F-score at 2 cm / 5 cm: `0.744 / 0.842` (pipes), `0.874 / 0.952` (courtyard), `0.648 / 0.838` (facade) |
 | AMD Radeon 550X vs. Ryzen 7 2700 CPU — depth-map stage (median of 5 runs) | `5.9x` pipes, `8.8x` courtyard; 1, 2, and 4 workers produce byte-identical pipes depth maps |
-| Intel Iris Xe Graphics (96 CU, 7110 MiB), Windows 11, OpenCL 3.0 NEO (driver 32.0.101.7026) — `Tests 0 1`, `Tests 1 1`, `Tests 2 1` (Release) | All exit `0`: `OpenCLBackendTest`, `OpenCLModelMathTest`, `SyntheticDepthBaselineTest` (OpenCL: completeness `0.948`, absrel-med `0.00177`, `<1%` `0.860`, `<2%` `0.928`, normal-med `3.00°`), `SyntheticFlatPatchGPUTest` (`0` depths in constant patches, `103,575` textured), `SyntheticSphericalCLFallbackTest`, `GPUConfidenceTest` (mean `|diff|` `7.87e-07`, `2.67e-07`, `1.82e-06` across pinhole cases; declines spherical and >12-neighbor cases), `PipelineTest` |
+| Intel Iris Xe Graphics (96 CU, 7110 MiB), Windows 11, OpenCL 3.0 NEO (driver 32.0.101.7026) — `Tests 0 1`, `Tests 1 1`, `Tests 2 1` (Release) | All exit `0`; synthetic baseline on OpenCL: completeness `0.948`, absrel-med `0.00177`, `<1%` `0.860`, `<2%` `0.928`, normal-med `3.00°`, `0` depths in constant patches; confidence against the CPU: mean `|diff|` at most `1.82e-06` |
 | Intel Iris Xe — `OpenCLModelMathTest` (16,384 samples) | Max error: `Ray 0.00e+00`, `RayFrame 0.00e+00`, `Project 0.00e+00`, `PixelHomography 1.19e-07`, `NormalFromDepthGradient 0.00e+00`, `InterpolatePlaneDepth 9.41e-06`; `0` visibility mismatches |
 | Intel Iris Xe — `DensifyPointCloud` on `apps/Tests/data/scene.mvs` (4 images, 1.17 MP) | OpenCL Release: `10.75 s` (`146,762` pts, fused confidence `4/4`, longest band `8–11 ms`, longest conf kernel `0.4 ms`, `39 MiB/worker`, cold kernel build `1.6 s`; warm Debug depth passes `1.56 s + 1.42 s + 1.26 s`). CPU Release: `17.92 s` (`191,598` pts, adaptive confidence auto-disabled). Zero errors or fallbacks |
 | Intel Iris Xe — ETH3D `pipes` depth maps (`--max-resolution 2560`, 14 images, vs. GT Z-depth, 7.04M valid GT px) | OpenCL (3 workers, `1243 MiB/worker`, fused confidence `14/14`): depth stage `40.56 s` (total `58.48 s`, `4.07M` pts), completeness `0.822`, med `\|err\|` `2.37 mm` (`absrel 0.00100`), `<1/<2/<5 cm` `0.707 / 0.759 / 0.808`, `F@2cm / 5cm` `0.685 / 0.729`. CPU (i7-1185G7): depth stage `544.52 s` (total `557.72 s`, `2.00M` pts), completeness `0.330`, med `\|err\|` `3.78 mm` (`absrel 0.00146`), `F@2cm / 5cm` `0.356 / 0.385`. Depth-stage speedup `13.4×`; zero errors or fallbacks |
 | Intel Iris Xe — ETH3D `courtyard` depth maps (`--max-resolution 2560`, 38 images, vs. GT Z-depth, 25.25M valid GT px) | OpenCL (auto-capped to 2 workers, `2678 MiB/worker`, fused confidence `38/38`): depth stage `274.74 s` (total `401.89 s`, `19.08M` pts), completeness `0.964`, med `\|err\|` `4.94 mm` (`absrel 0.00062`), `<1/<2/<5 cm` `0.713 / 0.878 / 0.950`, `<1/<2/<5%` `0.968 / 0.974 / 0.977`, `F@2cm / 5cm` `0.862 / 0.932`. Zero errors or fallbacks |
 | Debug build (`_HEADLESS_DEBUG`) on Intel Iris Xe — `Tests 0 1`, `Tests 1 1`, `DensifyPointCloud` | All exit `0`, `0` `[ASSERT]` lines on stderr; `DensifyPointCloud` matches Release OpenCL point count (`146,762` pts) |
+
+NVIDIA RTX 4070 (Windows 11, driver 621.24, OpenCL 3.0): the same scenes estimated by all the backends with the default
+options, every depth map scored against the ground-truth depth of its view (rendered from the laser scan or the
+ground-truth mesh; every 5th view of the Tanks and Temples scenes). F is the depth-map F-score at the given error, the
+completeness its share of ground-truth pixels with an estimate, and the cloud F-score that of the fused cloud (at 2 cm;
+at the official 3 mm and 5 mm for Ignatius and Truck). The CPU estimation is not deterministic: its values are the mean
+of 4 runs on pipes and office (standard deviation of F at most 0.003).
+
+| Scene (views, error) | F: CPU / CUDA / OpenCL | Completeness: CPU / CUDA / OpenCL | Cloud F: CPU / CUDA / OpenCL |
+|---|---|---|---|
+| EPFL fountain-P11 (11, 1 cm) | `0.601 / 0.589 / 0.589` | `0.986 / 0.991 / 0.991` | `0.889 / 0.889 / 0.889` |
+| EPFL Herz-Jesu-P8 (8, 1 cm) | `0.506 / 0.512 / 0.513` | `0.987 / 0.981 / 0.981` | `0.813 / 0.810 / 0.810` |
+| ETH3D pipes (14, 2 cm) | `0.718 / 0.705 / 0.705` | `0.955 / 0.864 / 0.864` | `0.740 / 0.749 / 0.749` |
+| ETH3D office (24, 2 cm) | `0.453 / 0.457 / 0.458` | `0.817 / 0.692 / 0.692` | `0.593 / 0.591 / 0.591` |
+| ETH3D courtyard (38, 2 cm) | `0.762 / 0.786 / 0.786` | `0.970 / 0.961 / 0.961` | `0.815 / 0.874 / 0.875` |
+| Ignatius (53, 6 mm) | `0.525 / 0.606 / 0.607` | `0.988 / 0.996 / 0.996` | `0.715 / 0.788 / 0.788` |
+| Truck (51, 1 cm) | `0.565 / 0.617 / 0.618` | `0.988 / 0.995 / 0.995` | `0.700 / 0.743 / 0.742` |
 
 Run the OpenCL tests on Linux with `RUSTICL_ENABLE=radeonsi build/bin/Tests 0 1` (and `2 1`), or on Windows with an
 installed OpenCL 1.2+ ICD via `Tests.exe 0 1` (and `2 1`).
@@ -115,6 +134,10 @@ installed OpenCL 1.2+ ICD via `Tests.exe 0 1` (and `2 1`).
   stack to maintain.
 - Software bilinear sampling: bit-identical to the CPU but 44% slower (ETH3D pipes 90.7 s vs. 50.9 s); the hardware
   sampler preserves the F-score.
+- Shifting the target patch by its first sample as well, as the CPU does: exact in single precision, but worse on
+  texture-poor scenes (OpenCL, 3 seeds, depth-map F-score at 2 cm: ETH3D pipes −0.10 pp, office −0.06 pp;
+  cloud F-score at 1 cm of pipes −0.13 pp), with no difference on textured ones. Rejecting or damping faint target texture
+  does not recover it. The CPU keeps the shift: without it office loses 0.17 pp (4 runs) and pipes does not change.
 - Packing views into one image atlas: loses precision above 8192 px before the 1/256 filter weight rounding.
 - Moving private per-pixel arrays or the cost array to `__local`, or enlarging the register budget: no gain or slower
   on Polaris.
@@ -124,6 +147,6 @@ installed OpenCL 1.2+ ICD via `Tests.exe 0 1` (and `2 1`).
 
 - Spherical (panorama) views run on the CPU; `CameraModelsCL.cl` is structured so a `Spherical` model can be added
   without changing callers.
-- Tested platforms are Linux Mesa rusticl/radeonsi (Polaris, Vega) and Windows Intel OpenCL 3.0 NEO (Iris Xe); NVIDIA,
-  Apple, and other OpenCL ICDs are untested.
+- Tested platforms are Linux Mesa rusticl/radeonsi (Polaris, Vega), Windows Intel OpenCL 3.0 NEO (Iris Xe), and Windows
+  NVIDIA OpenCL 3.0 (RTX 4070); Apple and other OpenCL ICDs are untested.
 - A job past the 2 s amdgpu timeout is not reported by rusticl; behavior after such a driver kill is not examined.

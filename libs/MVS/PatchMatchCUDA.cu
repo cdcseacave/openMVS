@@ -346,19 +346,14 @@ __device__ inline void ComputeRefPatchCache(const ImagePixels refImage, const Po
 // column (dy); offset moves the dehomogenized coordinates onto the texel centers
 struct PatchSums {
 	float sumTrg = 0.f, sumTrgTrg = 0.f, sumRefTrg = 0.f;
-	float firstTrg = 0.f;
 
-	// Shift target intensities by the first sample so constant target patches yield exact 0.f
-	// variance and low-contrast patches avoid catastrophic cancellation, with zero extra fetches.
+	// not shifted, unlike the reference patch: shifting scores texture-poor surfaces slightly worse on the GPU
 	__device__ inline void Add(const RefPatchCache& cache, int idx, float trgPix) {
 		ASSERT(idx >= 0 && idx < N_PATCH_SAMPLES);
-		if (idx == 0)
-			firstTrg = trgPix;
-		const float diff = trgPix - firstTrg;
-		const float wTrg = cache.weight[idx] * diff;
+		const float wTrg = cache.weight[idx] * trgPix;
 		sumTrg += wTrg;
-		sumTrgTrg += wTrg * diff;
-		sumRefTrg += cache.weightRefPix[idx] * diff;
+		sumTrgTrg += wTrg * trgPix;
+		sumRefTrg += cache.weightRefPix[idx] * trgPix;
 	}
 };
 __device__ inline void SampleWarpedPatch(const RefPatchCache& cache, const ImagePixels trgImage, Point3 X, const Point3& dx, const Point3& dy, const float offsetX, const float offsetY, PatchSums& sums)
@@ -1028,9 +1023,7 @@ __host__ bool PatchMatch::UploadCameras()
 {
 	const size_t n = cameras.size();
 	ASSERT(n <= MAX_VIEWS + 1);
-	if (!ReportError(cudaMemcpyToSymbolAsync(g_cameraStorage, cameras.data(), sizeof(Camera) * n, 0, cudaMemcpyHostToDevice, cudaStream),
-			"cudaMemcpyToSymbolAsync(g_cameraStorage)", __FILE__, __LINE__))
-		return false;
+	CUDA_TRY(cudaMemcpyToSymbolAsync(g_cameraStorage, cameras.data(), sizeof(Camera) * n, 0, cudaMemcpyHostToDevice, cudaStream));
 	// the views relative to the reference
 	ModelView views[MAX_VIEWS + 1];
 	const Pose& ref = cameras[0].pose;
@@ -1043,13 +1036,13 @@ __host__ bool PatchMatch::UploadCameras()
 		view.texScale = (params.sphericalViews >> i) & 1u ?
 			Point2(1.f / camera.size.x(), 1.f / camera.size.y()) : Point2(1.f, 1.f);
 	}
-	return ReportError(cudaMemcpyToSymbolAsync(g_viewStorage, views, sizeof(ModelView) * n, 0, cudaMemcpyHostToDevice, cudaStream),
-		"cudaMemcpyToSymbolAsync(g_viewStorage)", __FILE__, __LINE__);
+	CUDA_TRY(cudaMemcpyToSymbolAsync(g_viewStorage, views, sizeof(ModelView) * n, 0, cudaMemcpyHostToDevice, cudaStream));
+	return true;
 }
 __host__ bool PatchMatch::UploadParams()
 {
-	return ReportError(cudaMemcpyToSymbolAsync(g_params, &params, sizeof(Params), 0, cudaMemcpyHostToDevice, cudaStream),
-		"cudaMemcpyToSymbolAsync(g_params)", __FILE__, __LINE__);
+	CUDA_TRY(cudaMemcpyToSymbolAsync(g_params, &params, sizeof(Params), 0, cudaMemcpyHostToDevice, cudaStream));
+	return true;
 }
 
 __host__ bool PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
@@ -1103,17 +1096,12 @@ __host__ bool PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
 	if (params.fThresholdKeepCost > 0)
 		FilterPlanes<<<gridSizeFull, blockSize, 0, cudaStream>>>(cudaDepthNormalEstimates, cudaDepthNormalCosts, cudaSelectedViews, width, height);
 
-	if (!ReportError(cudaGetLastError(), "PatchMatch kernel launch", __FILE__, __LINE__))
-		return false;
-	if (!ReportError(cudaMemcpyAsync(depthNormalEstimates, cudaDepthNormalEstimates, sizeof(Point4) * width * height, cudaMemcpyDeviceToHost, cudaStream),
-			"cudaMemcpyAsync(depthNormalEstimates)", __FILE__, __LINE__))
-		return false;
-	if (ptrCostMap && !ReportError(cudaMemcpyAsync(ptrCostMap, cudaDepthNormalCosts, sizeof(float) * width * height, cudaMemcpyDeviceToHost, cudaStream),
-			"cudaMemcpyAsync(ptrCostMap)", __FILE__, __LINE__))
-		return false;
-	if (ptrViewsMap && !ReportError(cudaMemcpyAsync(ptrViewsMap, cudaSelectedViews, sizeof(uint32_t) * width * height, cudaMemcpyDeviceToHost, cudaStream),
-			"cudaMemcpyAsync(ptrViewsMap)", __FILE__, __LINE__))
-		return false;
+	CUDA_TRY(cudaGetLastError());
+	CUDA_TRY(cudaMemcpyAsync(depthNormalEstimates, cudaDepthNormalEstimates, sizeof(Point4) * width * height, cudaMemcpyDeviceToHost, cudaStream));
+	if (ptrCostMap)
+		CUDA_TRY(cudaMemcpyAsync(ptrCostMap, cudaDepthNormalCosts, sizeof(float) * width * height, cudaMemcpyDeviceToHost, cudaStream));
+	if (ptrViewsMap)
+		CUDA_TRY(cudaMemcpyAsync(ptrViewsMap, cudaSelectedViews, sizeof(uint32_t) * width * height, cudaMemcpyDeviceToHost, cudaStream));
 	return true;
 }
 /*----------------------------------------------------------------*/

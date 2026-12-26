@@ -448,6 +448,23 @@ struct MVS_API DepthEstimatorBase {
 	// bmask gets the keep-mask (bit set = keep), or pMask the mask != label if given; returns false
 	// and leaves both untouched if there is no mask to load
 	static bool ImportIgnoreMask(const Image&, const PlatformArr&, const cv::Size&, int nIgnoreMaskLabel, BitMatrix&, Image8U* =NULL);
+	// the matching cost from which the estimates of a pyramid level are discarded, zero to keep them all
+	// (scaleNumber: 0 the full resolution, totalScaleNumber the smallest one)
+	static float GetThresholdKeepCost(unsigned scaleNumber, unsigned totalScaleNumber, bool bGeomConsistency) {
+		if (scaleNumber > 0 && scaleNumber < totalScaleNumber)
+			return 0;
+		// relaxed if the next levels or the geometric-consistency passes refine them
+		return scaleNumber > 0 || (!bGeomConsistency && OPTDENSE::nEstimationGeometricIters) ?
+			OPTDENSE::fNCCThresholdKeep * 1.2f : OPTDENSE::fNCCThresholdKeep;
+	}
+	// the neighbor views the GPU kernels selected for a pixel, one bit each, as at most maxViews indices (255 if unused)
+	static ViewsID UnpackViews(uint32_t bitViews, int maxViews) {
+		ViewsID views(255, 255, 255, 255);
+		for (int i = 0, j = 0; bitViews && j < maxViews; ++i, bitViews >>= 1)
+			if (bitViews & 1)
+				views[j++] = (uint8_t)i;
+		return views;
+	}
 	static void MapMatrix2ZigzagIdx(const cv::Size& size, MapRefArr& coords, const BitMatrix& mask, int rawStride=nZigzagMinStride);
 
 	static const float scaleRanges[12];

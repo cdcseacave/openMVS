@@ -45,6 +45,15 @@ void abortCudaCall(cudaError_t error, const char* call, const char* file, int li
 	ASSERT("CudaError" == NULL);
 	exit(EXIT_FAILURE);
 }
+
+bool reportCudaCall(cudaError_t error, const char* call, const char* file, int line)
+{
+	if (error == cudaSuccess)
+		return true;
+	VERBOSE("error: CUDA %s:%d: %s (%s (code %d) - %s)", file, line, call, cudaGetErrorName(error), static_cast<int>(error), cudaGetErrorString(error));
+	cudaGetLastError();
+	return false;
+}
 /*----------------------------------------------------------------*/
 
 
