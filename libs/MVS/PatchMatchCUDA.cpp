@@ -66,7 +66,8 @@ namespace CUDA {
 // reading results into its per-instance pinned buffer.
 namespace {
 std::mutex g_patchMatchCudaMutex;
-cudaEvent_t g_constMemReady = nullptr;
+cudaEvent_t g_constMemReady = nullptr; // created on the device g_constMemDevice
+int g_constMemDevice = -1;
 
 // destroy the texture object and free its CUDA array; a slot is left unallocated
 // when its view has no depth-map, and destroying a null texture object is an error
@@ -264,7 +265,7 @@ bool PatchMatch::AllocateImageCUDA(size_t i, const cv::Mat1f& image, bool bInitI
 bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depthData, ConfAdjustRequest* pConfRequest)
 {
 	ASSERT(IsValid());
-	if (RunEstimation(platforms, depthData, pConfRequest))
+	if (SEACAVE::CUDA::activateDevice() && RunEstimation(platforms, depthData, pConfRequest))
 		return true;
 	// start clean at the next depth-map
 	Release();
@@ -472,13 +473,17 @@ bool PatchMatch::RunEstimation(const PlatformArr& platforms, DepthData& depthDat
 		// kernel sequences so the next worker's __constant__ writes wait for
 		// the previous worker's kernels to finish reading them. Host mutex
 		// covers only the queueing window, not kernel execution.
-		static const bool bConstMemEvent(SEACAVE::CUDA::reportCudaCall(cudaEventCreateWithFlags(&g_constMemReady, cudaEventDisableTiming),
-			"cudaEventCreateWithFlags", __FILE__, __LINE__));
-		if (!bConstMemEvent)
-			return false;
 		bool bLaunched = false;
 		{
 			std::lock_guard<std::mutex> queueLock(g_patchMatchCudaMutex);
+			if (g_constMemDevice != SEACAVE::CUDA::device.ID) {
+				if (g_constMemReady)
+					cudaEventDestroy(g_constMemReady);
+				g_constMemReady = nullptr;
+				g_constMemDevice = -1;
+				CUDA_TRY(cudaEventCreateWithFlags(&g_constMemReady, cudaEventDisableTiming));
+				g_constMemDevice = SEACAVE::CUDA::device.ID;
+			}
 			CUDA_TRY(cudaStreamWaitEvent(cudaStream, g_constMemReady, 0));
 			bLaunched = UploadCameras() && RunCUDA(
 				scaleNumber == 0 ? outConf.getData() : NULL,
@@ -511,8 +516,8 @@ bool PatchMatch::RunEstimation(const PlatformArr& platforms, DepthData& depthDat
 		// On any CUDA error done stays false, the conversion below runs as usual and the caller
 		// falls back to the epilogue (re-upload) path.
 		bool bFusedConfDone(false);
-		if (pConfRequest && scaleNumber == 0 && params.bGeomConsistency &&
-			!outConf.empty() && outConf.isContinuous() && outConf.size() == size) {
+		if (pConfRequest && scaleNumber == 0) {
+			ASSERT(params.bGeomConsistency && outConf.isContinuous() && outConf.size() == size);
 			// the ignore mask applied below discards its depths: the recalibration reads them as missing
 			ASSERT(!bMasked || mask.size() == size);
 			// neighbor-depth texture reuse: the geometric-consistency pass already holds every
@@ -545,10 +550,8 @@ bool PatchMatch::RunEstimation(const PlatformArr& platforms, DepthData& depthDat
 		}
 
 		// GPU pass succeeded: materialize destination maps before readback
-		if (depthData.depthMap.size() != size)
-			depthData.depthMap.create(size);
-		if (depthData.normalMap.size() != size)
-			depthData.normalMap.create(size);
+		depthData.depthMap.create(size);
+		depthData.normalMap.create(size);
 
 		// load depth-map, normal-map and confidence-map from CUDA memory
 		for (int r = 0; r < size.height; ++r) {
@@ -594,10 +597,16 @@ bool PatchMatch::RunEstimation(const PlatformArr& platforms, DepthData& depthDat
 	return true;
 }
 
-bool PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequest& request) const
+bool PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequest& request)
 {
+	ASSERT(IsValid());
+	if (!SEACAVE::CUDA::activateDevice())
+		return false;
 	const DepthMap& depthMap = depthData.depthMap;
 	const NormalMap& normalMap = depthData.normalMap;
+	ASSERT(!depthMap.empty() && depthMap.isContinuous() && depthData.confMap.size() == depthMap.size() && depthData.confMap.isContinuous());
+	ASSERT(normalMap.empty() || (normalMap.size() == depthMap.size() && normalMap.isContinuous()));
+	ASSERT(request.spherical == depthData.GetView().IsSpherical());
 	ConfidenceMap confMap(depthMap.size());
 	if (!RunConfidenceCUDA(depthMap.cols, depthMap.rows,
 			depthMap.ptr<float>(), normalMap.empty() ? NULL : normalMap.ptr<float>(), depthData.confMap.ptr<float>(),

@@ -8,22 +8,6 @@
 #include "Common.h"
 #include "UtilCUDA.h"
 
-// GPU device-selection string + CPU-sentinel check, shared by all backends and
-// available even when no GPU backend is compiled (UtilCUDA.cpp is always built).
-namespace SEACAVE {
-namespace CUDA {
-GENERAL_API String desiredDeviceIDs("-1");
-// returns true for any of: empty, "-2", "cpu"/case-insensitive, "none"
-bool isCpuRequested(const String& deviceIDs)
-{
-	if (deviceIDs.empty() || deviceIDs == "-2")
-		return true;
-	const String lower(deviceIDs.ToLower());
-	return lower == "cpu" || lower == "none";
-}
-} // namespace CUDA
-} // namespace SEACAVE
-
 #ifdef _USE_CUDA
 
 
@@ -36,15 +20,7 @@ namespace CUDA {
 
 // S T R U C T S ///////////////////////////////////////////////////
 
-GENERAL_API Devices devices;
-
-// log the failed CUDA runtime call and abort
-void abortCudaCall(cudaError_t error, const char* call, const char* file, int line)
-{
-	VERBOSE("CUDA error at %s:%d: %s (%s (code %d) - %s)", file, line, call, cudaGetErrorName(error), static_cast<int>(error), cudaGetErrorString(error));
-	ASSERT("CudaError" == NULL);
-	exit(EXIT_FAILURE);
-}
+GENERAL_API Device device;
 
 bool reportCudaCall(cudaError_t error, const char* call, const char* file, int line)
 {
@@ -122,7 +98,7 @@ static String _formatComputeCapabilities()
 #endif
 
 // fill the Device struct if the device can run the CUDA code
-static bool _initDevice(int devID, Device& device)
+static bool _queryDevice(int devID, Device& candidate)
 {
 	cudaDeviceProp props;
 	int computeMode;
@@ -151,91 +127,75 @@ static bool _initDevice(int devID, Device& device)
 		return false;
 	}
 	#endif
-	device.ID = devID;
-	device.major = props.major;
-	device.minor = props.minor;
-	device.warpSize = props.warpSize;
+	candidate.ID = devID;
+	candidate.major = props.major;
+	candidate.minor = props.minor;
+	candidate.warpSize = props.warpSize;
 	return true;
 }
 
-// initialize CUDA devices from a comma-separated list of device IDs
-CUresult initDevices(const String& deviceIDs)
+// the usable device with the highest compute capability, then performance (ID negative if none)
+static Device _findFastestDevice(int deviceCount)
 {
-	ASSERT(devices.IsEmpty());
-	if (isCpuRequested(deviceIDs))
-		return CUDA_ERROR_INVALID_DEVICE;
+	Device best;
+	size_t maxPerf(0);
+	for (int devID = 0; devID < deviceCount; ++devID) {
+		Device candidate;
+		int multiProcessorCount, clockRate;
+		if (!_queryDevice(devID, candidate) ||
+			cudaDeviceGetAttribute(&multiProcessorCount, cudaDevAttrMultiProcessorCount, devID) != cudaSuccess ||
+			cudaDeviceGetAttribute(&clockRate, cudaDevAttrClockRate, devID) != cudaSuccess)
+			continue;
+		const size_t perf((size_t)multiProcessorCount * (size_t)clockRate);
+		if (std::tie(candidate.major, candidate.minor, perf) > std::tie(best.major, best.minor, maxPerf)) {
+			best = candidate;
+			maxPerf = perf;
+		}
+	}
+	return best;
+}
+
+bool initDevice(int index)
+{
+	if (isEnabled() && (index < 0 || index == device.ID))
+		return activateDevice();
 
 	// no driver, no device or a driver too old for the CUDA runtime: expected on
 	// machines without an NVIDIA GPU, so not an error
 	int deviceCount;
 	if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0) {
 		VERBOSE("No CUDA device available");
-		return CUDA_ERROR_NO_DEVICE;
+		return false;
 	}
-
-	if (deviceIDs == "-1") {
-		// auto-select the supported device with the highest compute capability, then performance
-		size_t maxPerf(0);
-		Device bestDevice;
-		for (int devID = 0; devID < deviceCount; ++devID) {
-			Device device;
-			if (!_initDevice(devID, device))
-				continue;
-			int multiProcessorCount, clockRate;
-			if (cudaDeviceGetAttribute(&multiProcessorCount, cudaDevAttrMultiProcessorCount, devID) != cudaSuccess ||
-				cudaDeviceGetAttribute(&clockRate, cudaDevAttrClockRate, devID) != cudaSuccess)
-				continue;
-			const size_t perf((size_t)multiProcessorCount * (size_t)clockRate);
-			if (bestDevice.ID < 0 ||
-				device.major > bestDevice.major ||
-				(device.major == bestDevice.major && device.minor > bestDevice.minor) ||
-				(device.major == bestDevice.major && device.minor == bestDevice.minor && perf > maxPerf))
-			{
-				bestDevice = device;
-				maxPerf = perf;
-			}
-		}
-		if (bestDevice.ID >= 0)
-			devices.Insert(bestDevice);
-	} else {
-		// parse comma-separated device IDs
-		CLISTDEF2(String) tokens;
-		Util::strSplit(deviceIDs, _T(','), tokens);
-		for (const String& token: tokens) {
-			if (token.empty())
-				continue;
-			const int devID = std::atoi(token.c_str());
-			if (devID < 0 || devID >= deviceCount) {
-				VERBOSE("CUDA device %d does not exist (%d detected)", devID, deviceCount);
-				continue;
-			}
-			Device device;
-			if (_initDevice(devID, device))
-				devices.Insert(device);
-		}
-	}
-	if (devices.IsEmpty()) {
+	Device selected;
+	if (index < 0)
+		selected = _findFastestDevice(deviceCount);
+	else if (index < deviceCount)
+		_queryDevice(index, selected);
+	else
+		VERBOSE("CUDA device %d does not exist (%d detected)", index, deviceCount);
+	if (selected.ID < 0) {
 		VERBOSE("No usable CUDA device");
-		return CUDA_ERROR_NO_DEVICE;
+		return false;
 	}
-
-	// set the first device as active
-	if (cudaSetDevice(devices[0].ID) != cudaSuccess) {
-		VERBOSE("CUDA device %d: failed to activate it", devices[0].ID);
-		devices.Release();
-		return CUDA_ERROR_INVALID_DEVICE;
+	device = selected;
+	if (!activateDevice()) {
+		device = Device();
+		return false;
 	}
-
 	#if TD_VERBOSE != TD_VERBOSE_OFF
-	for (const Device& device: devices) {
-		cudaDeviceProp props;
-		cudaGetDeviceProperties(&props, device.ID);
+	cudaDeviceProp props;
+	if (cudaGetDeviceProperties(&props, device.ID) == cudaSuccess)
 		DEBUG("CUDA device %d initialized: %s (compute capability %d.%d; memory %s)",
-			device.ID, props.name, device.major, device.minor,
-			Util::formatBytes(props.totalGlobalMem).c_str());
-	}
+			device.ID, props.name, device.major, device.minor, Util::formatBytes(props.totalGlobalMem).c_str());
 	#endif
-	return CUDA_SUCCESS;
+	return true;
+}
+
+bool activateDevice()
+{
+	ASSERT(isEnabled());
+	return reportCudaCall(cudaSetDevice(device.ID), "cudaSetDevice", __FILE__, __LINE__);
 }
 /*----------------------------------------------------------------*/
 

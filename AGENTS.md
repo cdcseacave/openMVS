@@ -124,8 +124,9 @@ The camera models are `libs/Math/Camera/CameraModels.h` (`Pinhole<T>`, `Spherica
 uses them directly: `CUDA::Camera` (`libs/MVS/CUDA/Camera.h`) stores only the model-neutral intrinsics
 `fx, fy, cx, cy` (plus pose and size) and the kernel builds the model it knows with
 `camera.Model<PinholeModel>()` / `Model<SphericalModel>()`. Do not add camera classes or pinhole helpers
-(`K()`, `TransformPointI2C`, ...) that duplicate the models; the Metal shader mirrors the same models in its
-one hand-mirror block (`AsPinhole`/`AsSpherical`), covered by `MetalModelMathTest`.
+(`K()`, `TransformPointI2C`, ...) that duplicate the models; Metal and OpenCL can not include
+them and mirror them by hand in one place each: the block `AsPinhole`/`AsSpherical` of `PatchMatchMetal.metal`, covered by
+`MetalModelMathTest`, and `CameraModelsCL.cl` (pinhole only), covered by `OpenCLModelMathTest`.
 
 `SEACAVE::PairIdx` (in `libs/Common/Types.h`) packs two `uint32_t` indices into a single `uint64_t` via a union. Use it — never hand-rolled `(uint64_t(a) << 32) | b` bit-packing — whenever you need a composite key from two 32-bit indices. Common cases: `(imageID, featureID)` for per-observation lookups, `(platformID, cameraID)`, or image-pair buckets. Two forms:
 - `PairIdx(a, b)` — raw constructor; stores the two fields in order, no reordering. Use this when `a` and `b` have *different meaning* (e.g. image vs feature). Works as an `unordered_map` key out-of-the-box since `std::hash<PairIdx>` is already specialized in `Types.inl`.

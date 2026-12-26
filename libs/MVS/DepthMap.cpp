@@ -120,7 +120,7 @@ MDEFVAR_OPTDENSE_bool(bFuseRecycleDropped, "Fuse Recycle Dropped", "dense-fuse: 
 DEFVAR_OPTDENSE_bool(bEstimateConfidenceGPU, "Estimate Confidence GPU", "when a GPU (CUDA, Metal or OpenCL) is available and used for depth-map estimation, run the ADJUST_CONFIDENCE recalibration on the GPU in the last geometric-consistency iteration (1), or force the CPU version anyway (0); no effect when estimation runs on the CPU", "1")
 DEFVAR_OPTDENSE_uint32(nEstimationIters, "Estimation Iters", "Number of patch-match iterations", "3")
 DEFVAR_OPTDENSE_uint32(nEstimationGeometricIters, "Estimation Geometric Iters", "Number of geometric consistent patch-match iterations (0 - disabled)", "2")
-DEFVAR_OPTDENSE_uint32(nPatchMatchCUDAInstances, "PatchMatch CUDA Instances", "Number of parallel CUDA PatchMatch worker instances (clamped to nMaxThreads)", "4")
+DEFVAR_OPTDENSE_uint32(nGPUWorkers, "GPU Workers", "Maximum number of depth-maps estimated in parallel on the GPU, fewer if they do not fit in memory", "4")
 MDEFVAR_OPTDENSE_uint32(nRandomIters, "Random Iters", "Number of iterations for random assignment per pixel", "6")
 MDEFVAR_OPTDENSE_uint32(nRandomMaxScale, "Random Max Scale", "Maximum number of iterations to skip during random assignment", "2")
 MDEFVAR_OPTDENSE_float(fRandomDepthRatio, "Random Depth Ratio", "Depth range ratio of the current estimate for random plane assignment", "0.003", "0.004")

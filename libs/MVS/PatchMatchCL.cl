@@ -47,7 +47,7 @@
 //
 // Random numbers: a 32-bit PCG per pixel as in PatchMatchMetal.metal (seeded x*1973 + y*9277 + 1234,
 // uniform in [0,1) on a 2^-24 grid) instead of curand; the helpers drawing from it are never contracted
-// and take correctly rounded square roots, so a host reference draws the same numbers.
+// and take correctly rounded square roots, so every device draws the same numbers.
 //
 // Build options:
 //   -DNUM_VIEWS=n  the number of neighbor views
@@ -264,7 +264,7 @@ float GeometricConsistencyWeight(const float fx0, const float fy0, const float u
 	float3 X1;
 	float depth1;
 	{
-		// first stage, up to the sampled depth: exact as the host reference (a rounding difference in
+		// first stage, up to the sampled depth: the same bits on every device (a rounding difference in
 		// x1 moves the bilinear depth at depth edges)
 		#pragma OPENCL FP_CONTRACT OFF
 		const float X0x = u * depth, X0y = v * depth, X0z = 1.f * depth;
@@ -355,8 +355,8 @@ float3 RandomNormal(const float u, const float v, uint* rs)
 	return DotRay(n, u, v) > 0.f ? -n : n;
 }
 
-// MultiViewScorePlane (pinhole views): the cost of the plane against every neighbor view, plus 0.1 times
-// the geometric consistency weight if GEOM
+// MultiViewScorePlane (pinhole views): the cost of the plane against every neighbor view, plus, if GEOM,
+// fEstimationGeometricWeight times its geometric consistency
 void MultiViewScorePlane(const RefPatchCache* cache, const float ifx, const float ify, const float u, const float v,
 	__constant const View* views, __read_only image2d_array_t images, __read_only image2d_array_t depths,
 	const float4 plane, const float lowDepth, float* costVector)
@@ -546,7 +546,7 @@ float3 PerturbedNormal(const float u, const float v, const float3 n, uint* rs)
 	const float theta = (RandUniform(rs) - 0.5f) * (0.01f * M_PI_F);
 	// sin and cos as Taylor polynomials: |theta| <= 0.005*pi, where the next terms (theta^7/5040, theta^8/40320)
 	// are below 1e-16, so both are (almost always) correctly rounded; the device's sin/cos do not link under
-	// rusticl with an unpatched libclc ("nir_shader not fully linked", Mesa 26.2)
+	// Mesa rusticl 26.2 ("nir_shader not fully linked")
 	const float t2 = theta * theta;
 	const float sinT = theta + theta * t2 * (-1.f / 6.f + t2 * (1.f / 120.f));
 	const float cosT = 1.f + t2 * (-0.5f + t2 * (1.f / 24.f - t2 * (1.f / 720.f)));

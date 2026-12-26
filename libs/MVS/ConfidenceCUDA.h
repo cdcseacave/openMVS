@@ -17,11 +17,6 @@
 #ifndef _MVS_CONFIDENCECUDA_H_
 #define _MVS_CONFIDENCECUDA_H_
 
-// NOTE: these declarations are intentionally NOT wrapped in #ifdef _USE_CUDA -- they use only plain
-// POD/STL types (no cudaStream_t etc.), so they are harmless to declare in a non-CUDA build. The
-// definitions (ConfidenceCUDA.cu) are compiled only in CUDA builds, and every call site is guarded
-// with #ifdef _USE_CUDA, so a non-CUDA build never references the missing symbols.
-
 #include "ConfidenceGPU.h"
 
 #include <cstdint>
@@ -30,7 +25,7 @@
 namespace MVS {
 namespace CUDA {
 
-// the host descriptors shared with the Metal backend (ConfidenceGPU.h)
+// the host descriptors shared by the GPU backends (ConfidenceGPU.h)
 using MVS::ConfNeighborHost;
 using MVS::ConfAdjustRequest;
 

@@ -30,7 +30,7 @@
 */
 
 /*
-* The OpenCL device of the OpenCL compute backend (PatchMatchCL): its choice (--gpu-device), context,
+* The OpenCL device of the OpenCL compute backend (PatchMatchCL): its choice (--device), context,
 * limits and free memory, the build of the embedded kernels, and the wrappers of the OpenCL objects.
 * Internal to the library: unlike the public backend headers it includes the OpenCL headers.
 */
@@ -127,10 +127,9 @@ struct Device {
 	static Kernel CreateKernel(const Program&, const char* name);
 };
 
-// the shared device requested by SEACAVE::CUDA::desiredDeviceIDs (common to all GPU backends, set by
-// --gpu-device): -1 the GPU with the most compute units times clock, >=0 the first listed index among the
-// GPUs of all platforms, a CPU sentinel none; created by the first caller and released with the last
-// holder; nullptr (reported) if there is no usable device
+// the device of IsDeviceAvailable(), which must be true: of the GPUs of all platforms, the one deviceSelection
+// names by index, else the one with the most compute units times clock; created by the first caller and
+// released with the last holder; nullptr (reported) if it can not be used
 std::shared_ptr<Device> AcquireDevice();
 
 } // namespace CL

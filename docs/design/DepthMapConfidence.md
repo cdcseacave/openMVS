@@ -286,7 +286,7 @@ BlendedMVS differ only through the order of the selected neighbour views (mean R
   inliers); the sweep favoured a small floor.
 - **The integrated CPU mode as default** — ties or loses against the standalone phase's thread
   parallelism; only the GPU makes it nearly free.
-- **More `nPatchMatchCUDAInstances` to feed the inline sweep** — bandwidth-bound; oversubscribing
+- **More GPU workers (`--gpu-workers`) to feed the inline sweep** — bandwidth-bound; oversubscribing
   the GPU slows estimation.
 - **The estimator's geometric-consistency score as a confidence feature** — already folded into the
   NCC score; not worth a new per-pixel buffer through both estimators.

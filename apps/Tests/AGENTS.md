@@ -86,12 +86,12 @@ Tests (MVS suite 2), each bound being the measured accuracy less a margin:
 | `NeighborViewsPointCloudRigTest()` | `Scene::EstimateNeighborViewsPointCloud` on two rigs (a panorama and its 6 faces at one center each) without sparse points: no assertion, every point finite and seen by the views of two rigs |
 | `EstimatePointCloudNormalsSphericalTest()` | `Scene::EstimatePointCloudNormals` on 3 panoramas at half resolution: the scene images keep their resolution, camera and pixels; the points whose target view projects within 4 columns of the seam are refined (points next to a pole left out): at most twice the share of the others left at their coarse normal (texture-less or failed optimization, about 5 %) plus one point, their mean normal error within 1.5x that of the others |
 | `TowerSphericalTest()` | `Scene::InitTowerScene` on 24 panoramas in three rings around the pillar, on their seam: every tower point has a horizontal normal and two panoramas seeing it from the side it faces |
-| `SyntheticDepthBaselineTest()` | GT consistency across the models, then PatchMatch on the 18 128x128 faces of 3 panoramas on the CPU and, unless `forceCPU`, on the GPU of the build (CUDA, Metal or OpenCL), both held to the same bounds; one face has constant gray stripes, which must get no depth |
-| `SyntheticSphericalTest()` | CPU PatchMatch and dense fusion of 3 512x256 panoramas: the depth-maps overall and per band (seam held to its antipodal band), cloud precision/recall per band; OpenCL builds run it with the GPU enabled, so it covers their CPU fallback |
+| `SyntheticDepthBaselineTest()` | GT consistency across the models, then PatchMatch on the 18 128x128 faces of 3 panoramas on the CPU and, unless `forceCPU`, on every available GPU backend of the build, all held to the same bounds; one face has constant gray stripes, which must get no depth |
+| `SyntheticSphericalTest()` | CPU PatchMatch and dense fusion of 3 512x256 panoramas: the depth-maps overall and per band (seam held to its antipodal band), cloud precision/recall per band; with an OpenCL GPU it runs on OpenCL, so it covers the CPU fallback |
 | `MetalModelMathTest()` | Apple only: the Metal mirror of `CameraModels.h` / `DepthGeometry.h` against the C++ models |
 | `SyntheticSphericalGPUTest()` | CUDA or Metal, held to the CPU accuracy: the same panoramas moved 1e6 m from the origin (as accurate as there: the estimator only relates the views), and the 6 96x96 faces of the middle of 3 rigs with the 384x192 panoramas of the 2 others as their only neighbors (the `MODEL_PINHOLE_REF` kernels); skipped without a GPU or with `forceCPU` |
 | `OpenCLModelMathTest()` | OpenCL only: the OpenCL mirror of `CameraModels.h` / `DepthGeometry.h` (`CameraModelsCL.cl`, pinhole) against the C++ model; skipped without a GPU or with `forceCPU` |
-| `GPUConfidenceTest()` | the confidence recalibration on CUDA, Metal or OpenCL against the CPU sweep, on noisy GT depth-maps, also with missing neighbor confidences/normals and reference normals; OpenCL must decline the spherical views; skipped without a GPU or with `forceCPU` |
+| `GPUConfidenceTest()` | the confidence recalibration on every available GPU backend against the CPU sweep, on noisy GT depth-maps, also with missing neighbor confidences/normals and reference normals; OpenCL must decline the spherical views; skipped without a GPU or with `forceCPU` |
 
 ## Spherical seam and model consistency (`TestsMVS.cpp`)
 
@@ -123,8 +123,8 @@ Tool modes (argv[1] is not a number; an unknown mode prints the usage). They alw
 write `Tests-*.log` in the current directory; the result tables go to the log and, for most modes, stdout:
 ```
 Tests synth <outDir> [panoWidth=512]                       # the dataset: PNG, GT .dmap, cameras.json, scene.mvs of the faces
-Tests sphtest <verbosity> [panoWidth=512] [numPanos=3] [faces=1] [maxViews] [maxThreads] [gpu=0]
-Tests mixtest <verbosity> [gpu=0]                          # PatchMatch on cube faces against panoramas (the second run of SyntheticSphericalGPUTest)
+Tests sphtest <verbosity> [panoWidth=512] [numPanos=3] [faces=1] [maxViews] [maxThreads] [device=cpu]
+Tests mixtest <verbosity> [device=cpu]                     # PatchMatch on cube faces against panoramas (the second run of SyntheticSphericalGPUTest)
 Tests conftest <verbosity>                                 # GPUConfidenceTest alone
 Tests sphfuse <verbosity> [panoWidth=512] [numPanos=3] [faces=1] [fusionFilter=2] [maxThreads]   # faces 2: mixed scene
 Tests evaldepth <gt.dmap|gtFolder> <est.dmap|estFolder> [pinhole|spherical]

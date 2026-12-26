@@ -31,10 +31,9 @@ stage.
 ### 2.1 Entry point and backend selection
 
 `apps/RefineMesh/RefineMesh.cpp:main` loads the scene, optionally attaches per-image masks
-(`--mask-path`, `--ignore-mask-label`), loads (or requires) the input mesh, and picks a backend via
-`SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs)` (true for an empty `--gpu-device`,
-`-2`, `cpu` or `none`; false for `-1` = best GPU or `>=0` = device id list). `--gpu-device` defaults
-to `-1`, so a CUDA build refines on the best GPU unless the CPU is requested. Refinement mutates the
+(`--mask-path`, `--ignore-mask-label`), loads (or requires) the input mesh, and picks the backend by
+`--device` (`auto` by default, `libs/Common/UtilDevice.h`): CUDA if allowed (`auto` or `cuda[:<index>]`)
+and available, else the CPU, with a warning if another device was asked for. Refinement mutates the
 mesh in place, so `main` snapshots `scene.mesh.vertices`/`faces` before a CUDA attempt; if
 `Scene::RefineMeshCUDA` returns `false`, it restores the snapshot and runs `Scene::RefineMesh` (CPU)
 on the original input.

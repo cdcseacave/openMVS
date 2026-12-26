@@ -37,24 +37,13 @@
 
 #include "SemiGlobalMatcher.h"
 #include "ImageCache.h"
+#include "PatchMatchGPU.h"
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 
 
 // D E F I N E S ///////////////////////////////////////////////////
-
-// the backend of the GPU PatchMatch, at most one per build
-#if defined(_USE_CUDA)
-#define _GPU_PATCHMATCH CUDA
-#define _GPU_PATCHMATCH_NAME _T("CUDA")
-#elif defined(_USE_METAL)
-#define _GPU_PATCHMATCH METAL
-#define _GPU_PATCHMATCH_NAME _T("Metal")
-#elif defined(_USE_OPENCL)
-#define _GPU_PATCHMATCH CL
-#define _GPU_PATCHMATCH_NAME _T("OpenCL")
-#endif
 
 
 // S T R U C T S ///////////////////////////////////////////////////
@@ -63,21 +52,25 @@ namespace MVS {
 
 // Forward declarations
 class MVS_API Scene;
-#ifdef _GPU_PATCHMATCH
-namespace _GPU_PATCHMATCH {
-class PatchMatch;
-} // namespace _GPU_PATCHMATCH
-typedef _GPU_PATCHMATCH::PatchMatch GPUPatchMatch;
+
+// whether this build runs on the given type of device and there is one, the one deviceSelection asks for if it
+// names its index; a CUDA device becomes the one in use
+MVS_API bool IsDeviceAvailable(DeviceType);
+// the device to estimate the depth-maps on: the first one available of those deviceSelection allows, or the
+// CPU (reported if the user asked for a GPU)
+MVS_API DeviceType SelectDevice();
+// the default number of views and of PatchMatch iterations of a depth-map: the CPU affords fewer than a GPU
+inline unsigned DefaultNumViews(DeviceType device) { return device == DeviceType::CPU ? 5 : 8; }
+inline unsigned DefaultEstimationIters(DeviceType device) { return device == DeviceType::CPU ? 3 : 4; }
 
 // the GPU PatchMatch instances, each leased to one estimation at a time
-template <typename T>
 class GPUWorkerPool
 {
 public:
 	// gives the instance back at the end of its lease
 	struct Return {
 		GPUWorkerPool* pool;
-		void operator()(T* instance) const {
+		void operator()(GPUPatchMatch* instance) const {
 			{
 				const std::lock_guard<std::mutex> lock(pool->mutex);
 				pool->idle.push_back(instance);
@@ -85,11 +78,11 @@ public:
 			pool->available.notify_one();
 		}
 	};
-	typedef std::unique_ptr<T,Return> Lease;
+	typedef std::unique_ptr<GPUPatchMatch,Return> Lease;
 
 	bool Empty() const { return instances.empty(); }
 	unsigned Size() const { return (unsigned)instances.size(); }
-	void Add(std::unique_ptr<T>&& instance) {
+	void Add(std::unique_ptr<GPUPatchMatch>&& instance) {
 		idle.push_back(instance.get());
 		instances.push_back(std::move(instance));
 	}
@@ -102,23 +95,22 @@ public:
 	Lease Acquire() {
 		std::unique_lock<std::mutex> lock(mutex);
 		available.wait(lock, [this]() { return !idle.empty(); });
-		T* const instance(idle.back());
+		GPUPatchMatch* const instance(idle.back());
 		idle.pop_back();
 		return Lease(instance, Return{this});
 	}
 	// all the instances, none of them leased
-	const std::vector<std::unique_ptr<T>>& GetInstances() const {
+	const std::vector<std::unique_ptr<GPUPatchMatch>>& GetInstances() const {
 		ASSERT(idle.size() == instances.size());
 		return instances;
 	}
 
 private:
-	std::vector<std::unique_ptr<T>> instances;
-	std::vector<T*> idle;
+	std::vector<std::unique_ptr<GPUPatchMatch>> instances;
+	std::vector<GPUPatchMatch*> idle;
 	std::mutex mutex;
 	std::condition_variable available;
 };
-#endif // _GPU_PATCHMATCH
 
 // structure used to compute all depth-maps
 class MVS_API DepthMapsData
@@ -141,13 +133,11 @@ public:
 	template<template<typename> class MODEL>
 	bool EstimateDepthMapCPU(IIndex idxImage, int nGeometricIter);
 
-	#ifdef _GPU_PATCHMATCH
-	// create at most poolSize GPU PatchMatch instances, ready for the photometric estimation of the given
-	// images; returns false if no GPU can be used (the CPU estimates the depth-maps)
-	bool AllocateGPUPool(unsigned poolSize, const IIndexArr& images);
+	// create the GPU PatchMatch instances on the selected device, as many as fit in memory for the given images
+	// but at most maxWorkers, ready for the photometric estimation; returns false if the CPU estimates instead
+	bool AllocateGPUPool(const IIndexArr& images, unsigned maxWorkers);
 	// prepare the instances for the geometric-consistency estimation
 	void ReinitGPUPoolForGeom();
-	#endif // _GPU_PATCHMATCH
 
 	bool RemoveSmallSegments(DepthData& depthData);
 	bool GapInterpolation(DepthData& depthData);
@@ -172,7 +162,7 @@ public:
 	// above indexes into. Writes depthDataRef.confMap directly (no confMapAdjusted deferred swap: see
 	// the .cpp comment for why the standalone phase's race does not apply here).
 	bool AdjustConfidence(DepthData& depthDataRef);
-	// whether the GPU estimating the depth-maps (CUDA, Metal or OpenCL) also recalibrates their confidence:
+	// whether the GPU estimating the depth-maps also recalibrates their confidence:
 	// a GPU PatchMatch pool exists and bEstimateConfidenceGPU is set
 	bool HasGPUConfidence() const;
 	// GPU counterpart of AdjustConfidence(DepthData&) -- same neighbor build, the prior +
@@ -210,13 +200,13 @@ public:
 	DepthEstimator::MapRefArr coords; // map pixel index to zigzag matrix coordinates
 	DepthEstimator::MapRefArr coordsTrg; // ... same for target image
 
-	#ifdef _GPU_PATCHMATCH
+	// the device estimating the depth-maps, set by AllocateGPUPool
+	DeviceType device = DeviceType::CPU;
 	// the host preparation and unpacking of the depth-maps run in parallel; the backend orders the kernels
 	// of its instances if they share state (the __constant__ memory of CUDA)
-	GPUWorkerPool<GPUPatchMatch> gpuPool;
+	GPUWorkerPool gpuPool;
 	std::mutex mtxCPUFallback; // one CPU estimation at a time: it uses all threads, coords and prevDepthMapSize
-	std::atomic<unsigned> numCPUFallbacks; // depth-map estimations the GPU failed or can not do
-	#endif // _GPU_PATCHMATCH
+	std::atomic<unsigned> numCPUFallbacks{0}; // depth-map estimations the GPU failed or can not do
 };
 /*----------------------------------------------------------------*/
 
@@ -242,10 +232,8 @@ struct MVS_API DenseDepthMapData {
 	// iteration, counted per depth-map: done on the GPU, done on the CPU (GPU-error fallback), failed
 	volatile Thread::safe_t nConfAdjustedGPU, nConfAdjustedCPU, nConfAdjustFailed;
 	STEREO::SemiGlobalMatcher sgm;
-	// number of workers in the dense-reconstruction ThreadPool; set by
-	// DenseReconstruction once the CUDA pool size is known. Used by the worker
-	// EVT_PROCESSIMAGE handler to broadcast EVT_CLOSE to all sibling workers
-	// (the old single-EVT_CLOSE pattern hung when nWorkers > 2).
+	// number of workers in the dense-reconstruction ThreadPool, set by Scene::ComputeDepthMaps once the size of
+	// the GPU pool is known; the first one to run out of work sends EVT_CLOSE to each of them
 	unsigned nDenseWorkers;
 
 	DenseDepthMapData(Scene& _scene, int _nFusionMode=0, float _fSampleMeshNeighbors=0);

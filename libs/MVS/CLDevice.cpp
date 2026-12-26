@@ -74,7 +74,7 @@ std::string DeviceInfoString(cl_device_id device, cl_device_info param)
 	return value.c_str(); // without the terminator
 }
 
-// the GPUs of all platforms, in platform order; only the ones that can build programs
+// the GPUs of all platforms, in platform order; only the ones that can build programs and sample images
 std::vector<cl_device_id> ListGPUDevices()
 {
 	std::vector<cl_device_id> devices;
@@ -91,22 +91,19 @@ std::vector<cl_device_id> ListGPUDevices()
 		std::vector<cl_device_id> platformDevices(numDevices);
 		clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, numDevices, platformDevices.data(), NULL);
 		for (cl_device_id device: platformDevices)
-			if (DeviceInfo<cl_bool>(device, CL_DEVICE_AVAILABLE) && DeviceInfo<cl_bool>(device, CL_DEVICE_COMPILER_AVAILABLE))
+			if (DeviceInfo<cl_bool>(device, CL_DEVICE_AVAILABLE) && DeviceInfo<cl_bool>(device, CL_DEVICE_COMPILER_AVAILABLE) &&
+				DeviceInfo<cl_bool>(device, CL_DEVICE_IMAGE_SUPPORT))
 				devices.push_back(device);
 	}
 	return devices;
 }
 
 // the requested device (AcquireDevice), NULL if there is none
-cl_device_id SelectDevice()
+cl_device_id FindRequestedGPU()
 {
-	const String& deviceIDs(SEACAVE::CUDA::desiredDeviceIDs);
-	if (SEACAVE::CUDA::isCpuRequested(deviceIDs))
-		return NULL;
 	const std::vector<cl_device_id> devices(ListGPUDevices());
-	const int deviceID(std::atoi(deviceIDs.c_str()));
-	if (deviceID >= 0)
-		return deviceID < (int)devices.size() ? devices[deviceID] : NULL;
+	if (deviceSelection.type == DeviceType::OPENCL && deviceSelection.index >= 0)
+		return deviceSelection.index < (int)devices.size() ? devices[deviceSelection.index] : NULL;
 	const auto speed([](cl_device_id device) {
 		return (uint64_t)DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS) * DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_CLOCK_FREQUENCY);
 	});
@@ -126,12 +123,18 @@ bool CL::ReportError(cl_int err, const char* call, const char* file, int line)
 
 bool CL::IsDeviceAvailable()
 {
-	return SelectDevice() != NULL;
+	if (FindRequestedGPU() != NULL)
+		return true;
+	if (const size_t numDevices = ListGPUDevices().size())
+		VERBOSE("OpenCL device %d does not exist (%u detected)", deviceSelection.index, (unsigned)numDevices);
+	else
+		VERBOSE("No OpenCL GPU available (Mesa rusticl needs its driver enabled, ex. RUSTICL_ENABLE=radeonsi)");
+	return false;
 }
 
 bool CL::DeviceMemory(size_t& freeMemory, size_t& totalMemory)
 {
-	const cl_device_id device(SelectDevice());
+	const cl_device_id device(FindRequestedGPU());
 	if (device == NULL)
 		return false;
 	freeMemory = totalMemory = (size_t)DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE);
@@ -161,10 +164,6 @@ CL::Device::Device(cl_device_id _device)
 	VERBOSE("OpenCL device: %s (%s, %u compute units, %u MiB)",
 		DeviceInfoString(device, CL_DEVICE_NAME).c_str(), DeviceInfoString(device, CL_DEVICE_VERSION).c_str(),
 		DeviceInfo<cl_uint>(device, CL_DEVICE_MAX_COMPUTE_UNITS), (unsigned)(DeviceInfo<cl_ulong>(device, CL_DEVICE_GLOBAL_MEM_SIZE) >> 20));
-	if (!DeviceInfo<cl_bool>(device, CL_DEVICE_IMAGE_SUPPORT)) {
-		VERBOSE("error: the OpenCL device has no image support");
-		return;
-	}
 	maxAlloc = DeviceInfo<cl_ulong>(device, CL_DEVICE_MAX_MEM_ALLOC_SIZE);
 	maxImageWidth = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE2D_MAX_WIDTH);
 	maxImageHeight = DeviceInfo<size_t>(device, CL_DEVICE_IMAGE2D_MAX_HEIGHT);
@@ -219,7 +218,7 @@ CL::Program CL::Device::BuildProgram(const std::string& options, const char* src
 		VERBOSE("error: the OpenCL kernels do not build (options '%s'):\n%s", options.c_str(), log.c_str());
 		return Program();
 	}
-	DEBUG_EXTRA("OpenCL kernels built with '%s' (%s)", options.c_str(), TD_TIMER_GET_FMT().c_str());
+	DEBUG_ULTIMATE("OpenCL kernels built with '%s' (%s)", options.c_str(), TD_TIMER_GET_FMT().c_str());
 	return program;
 }
 
@@ -235,12 +234,8 @@ std::shared_ptr<CL::Device> CL::AcquireDevice()
 {
 	static std::mutex mutex;
 	static std::weak_ptr<Device> current;
-	const cl_device_id device(SelectDevice());
-	if (device == NULL) {
-		if (!SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs))
-			VERBOSE("WARNING: OpenCL GPU device '%s' not found (Mesa rusticl needs its driver enabled, ex. RUSTICL_ENABLE=radeonsi)", SEACAVE::CUDA::desiredDeviceIDs.c_str());
-		return nullptr;
-	}
+	const cl_device_id device(FindRequestedGPU());
+	ASSERT(device != NULL);
 	const std::lock_guard<std::mutex> lock(mutex);
 	std::shared_ptr<Device> shared(current.lock());
 	if (!shared || shared->device != device) {

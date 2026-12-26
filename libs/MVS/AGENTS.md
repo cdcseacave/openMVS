@@ -106,11 +106,11 @@ Scene::DenseReconstruction(nFusionMode, ...)
 - **PatchMatch stereo**: Random init + iterative propagation + sub-pixel refinement; camera-model generic (pinhole or spherical reference, depth = distance along the ray) on the CPU, CUDA and Metal; every consumer of depth-maps reaches a view through its `Camera`, which carries the projection model (`Camera.h`); see `docs/design/SphericalPatchMatch.md`
 - **Semi-Global Matching** (`SemiGlobalMatcher.h`): alternative CPU depth-map estimator to PatchMatch (`--fusion-mode -2`), multi-view hierarchical SGM over inverse-depth samples
 - **Confidence filtering**: Multi-view consistency checks
-- **Confidence recalibration** (`ConfidenceRefine.h`, `ConfidenceCUDA.cu`): replaces the photometric `1-NCC` confidence with a posterior predicting fusion survival (intra-map plane prior + soft multi-view confirmation + free-space violations). Controlled by the `ADJUST_CONFIDENCE` bit of `nOptimize`, whose default `ADJUST_CONFIDENCE_AUTO` resolves in `ComputeDepthMaps` to ON only for CUDA estimation (fused into the last geometric iteration, ~3ms/map) and OFF for CPU. The posterior's shape constants are deliberately compile-time in `ConfidenceRefine.h` -- one jointly GT-calibrated operating point, not independent knobs. Design, GT evidence, rejected alternatives and open threads: `docs/design/DepthMapConfidence.md`.
+- **Confidence recalibration** (`ConfidenceRefine.h`, `ConfidenceCUDA.cu`, `ConfidenceMetal.metal`, `ConfidenceCL.cl`): replaces the photometric `1-NCC` confidence with a posterior predicting fusion survival (intra-map plane prior + soft multi-view confirmation + free-space violations). Controlled by the `ADJUST_CONFIDENCE` bit of `nOptimize`, whose default `ADJUST_CONFIDENCE_AUTO` resolves in `ComputeDepthMaps` to ON only for GPU estimation (fused into the last geometric iteration, ~3ms/map on CUDA) and OFF for CPU. The posterior's shape constants are deliberately compile-time in `ConfidenceRefine.h` -- one jointly GT-calibrated operating point, not independent knobs. Design, GT evidence, rejected alternatives and open threads: `docs/design/DepthMapConfidence.md`.
 - **DMapCache** (`DMapCache.h`): LRU disk cache for large-scale processing; also holds the color pixels of the cached depth-maps during fusion
 - **ImageCache** (`ImageCache.h`): thread-safe LRU cache decoding images on demand through the decoder it is built with; densify stores the gray intensities the estimator consumes (`DecodeImageGray` in `SceneDensify.cpp`), the Viewer the full resolution color pixels it crops observation patches from
 - **View-locality order** (`SortImagesByViewLocality`): the depth-maps are estimated walking the view graph, so consecutive ones share views and the cache decodes each image once
-- **PatchMatchCUDA** (`PatchMatchCUDA.h`): GPU-accelerated depth estimation; every hypothesis cost is coupled to a per-pixel smoothed plane of its 4 adjacent neighbours of the other checkerboard colour (agreement in depth and, by the texture weight of the reference patch, in normal; fitted inside `ProcessPixel`, mirrored in Metal; `docs/design/PatchMatchSmoothness.md`)
+- **GPU PatchMatch** (`PatchMatchGPU.h`; CUDA/HIP, Metal, OpenCL): GPU-accelerated depth estimation; every hypothesis cost is coupled to a per-pixel smoothed plane of its 4 adjacent neighbours of the other checkerboard colour (agreement in depth and, by the texture weight of the reference patch, in normal; fitted inside `ProcessPixel`, mirrored in Metal and OpenCL; `docs/design/PatchMatchSmoothness.md`)
 
 ### 3. Mesh Reconstruction (`SceneReconstruct.cpp`, 43KB)
 ```cpp
@@ -168,11 +168,11 @@ carries an exhaustive check of the conversions against F16C over all 2^32 float 
 plus a round-trip that compiles the header both ways over real `.dmap` files and compares
 the output byte for byte. Re-run those after touching the codec.
 
-## GPU/CUDA Components
-- `PatchMatchCUDA.h/cpp/inl` - GPU-parallel depth estimation
+## GPU Components
+- `PatchMatchGPU.h` - interface of the GPU depth estimation, implemented by `PatchMatchCUDA.*` (CUDA, HIP), `PatchMatchMetal.*` and `PatchMatchCL.*` (OpenCL)
 - `SceneRefineCUDA.cpp` - GPU mesh refinement with CUDA kernels
 - `CUDA/Camera.h`, `CUDA/Maths.h` - GPU utility types: `CUDA::Camera` holds model-neutral intrinsics (`fx, fy, cx, cy`), pose and size; kernels read a view through the `CameraModels.h` models (`camera.Model<PinholeModel>()`/`Model<SphericalModel>()`), never through camera helpers of their own (root `AGENTS.md`, "Camera Models on the GPU")
-- GPU selection via `desiredDeviceID`, compute capabilities 5.0+
+- Device selection at run time: `--device` (`libs/Common/UtilDevice.h`), `MVS::SelectDevice()`; CUDA compute capability 5.0+
 
 ## Performance Optimizations
 - **Parallelization**: OpenMP + `BS::light_thread_pool`

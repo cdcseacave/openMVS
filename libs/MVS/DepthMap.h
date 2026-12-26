@@ -170,7 +170,7 @@ extern MVS_API bool bFuseRecycleDropped;
 extern MVS_API bool bEstimateConfidenceGPU; // when GPU (CUDA, Metal or OpenCL) estimation is used, run ADJUST_CONFIDENCE on the GPU in the last geometric-consistency iteration (default); 0 forces the CPU version
 extern MVS_API unsigned nEstimationIters;
 extern MVS_API unsigned nEstimationGeometricIters;
-extern MVS_API unsigned nPatchMatchCUDAInstances;
+extern MVS_API unsigned nGPUWorkers;
 extern MVS_API unsigned nRandomIters;
 extern MVS_API unsigned nRandomMaxScale;
 extern MVS_API float fRandomDepthRatio;

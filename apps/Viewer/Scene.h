@@ -79,19 +79,11 @@ public:
 		unsigned maxResolution{2560};
 		unsigned minResolution{640};
 		unsigned subResolutionLevels{2};
-		#ifdef _USE_CUDA
-		unsigned numViews{8};
-		#else
-		unsigned numViews{5};
-		#endif
+		unsigned numViews{MVS::DefaultNumViews(DeviceType::AUTO)}; // the window sets the default of the device
 		unsigned minViews{3};
 		unsigned minViewsTrust{2};
 		unsigned minViewsFuse{2};
-		#ifdef _USE_CUDA
-		unsigned estimationIters{4};
-		#else
-		unsigned estimationIters{3};
-		#endif
+		unsigned estimationIters{MVS::DefaultEstimationIters(DeviceType::AUTO)}; // same
 		unsigned geometricIters{2};
 		unsigned fuseFilter{2};
 		bool estimateColors{true};

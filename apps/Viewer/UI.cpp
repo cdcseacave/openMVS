@@ -3108,6 +3108,20 @@ void UI::ShowDensifyWorkflowWindow(Window& window) {
 	ImGui::TextUnformatted("Generate a dense point-cloud from the current scene.");
 	ImGui::Separator();
 
+	// the defaults of the views and iterations depend on the device: set when the window opens first, and when
+	// a device of another type is selected
+	static bool deviceChanged(true);
+	static DeviceType device(DeviceType::AUTO);
+	if (deviceChanged && !workflowRunning) {
+		deviceChanged = false;
+		const DeviceType newDevice(MVS::SelectDevice());
+		if (device != newDevice) {
+			device = newDevice;
+			opts.numViews = MVS::DefaultNumViews(device);
+			opts.estimationIters = MVS::DefaultEstimationIters(device);
+		}
+	}
+
 	int resolutionLevel = (int)opts.resolutionLevel;
 	if (ImGui::SliderInt("Resolution Level", &resolutionLevel, 0, 6))
 		opts.resolutionLevel = (unsigned)MAXF(resolutionLevel, 0);
@@ -3215,15 +3229,16 @@ void UI::ShowDensifyWorkflowWindow(Window& window) {
 	ImGui::DragFloat("ROI Border (%)", &opts.borderROI, 0.1f, -100.f, 100.f, "%.2f");
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Percentage to expand (positive) or shrink (negative) the ROI border.\nUseful to include context or tighten the bounds.");
-	#ifdef _GPU_PATCHMATCH
-	static char gpuDeviceBuf[64] = {};
-	if (gpuDeviceBuf[0] == '\0')
-		strncpy(gpuDeviceBuf, SEACAVE::CUDA::desiredDeviceIDs.c_str(), sizeof(gpuDeviceBuf)-1);
-	if (ImGui::InputText("GPU Device(s)", gpuDeviceBuf, sizeof(gpuDeviceBuf)))
-		SEACAVE::CUDA::desiredDeviceIDs = gpuDeviceBuf;
+	static char deviceBuf[64] = {};
+	if (deviceBuf[0] == '\0')
+		strncpy(deviceBuf, deviceSelection.ToString().c_str(), sizeof(deviceBuf)-1);
+	// applied once valid
+	ImGui::BeginDisabled(workflowRunning);
+	if (ImGui::InputText("Device", deviceBuf, sizeof(deviceBuf)) && deviceSelection.Set(deviceBuf))
+		deviceChanged = true;
+	ImGui::EndDisabled();
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("GPU device(s) for depth-map estimation\n(comma-separated IDs, -1 for best GPU, empty for CPU)");
-	#endif
+		ImGui::SetTooltip("Device estimating the depth-maps:\n- auto: the first one available of CUDA, Metal, OpenCL and CPU\n- cuda, metal, opencl or cpu: only the named one (the CPU if it is not available)\nAppend an index to choose among several CUDA or OpenCL GPUs, ex. cuda:1");
 
 	ImGui::Separator();
 	const bool canRun = scene.IsOpen() && hasImages;

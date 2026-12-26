@@ -35,6 +35,7 @@
 
 // I N C L U D E S /////////////////////////////////////////////////
 
+#include "PatchMatchGPU.h"
 #include "CUDA/Camera.h"
 
 // OpenCV
@@ -47,22 +48,11 @@
 
 // S T R U C T S ///////////////////////////////////////////////////
 
-// the nvcc translation unit sees no MVS headers: PlatformArr is declared as in Platform.h, which the
-// host translation unit (PatchMatchCUDA.cpp) checks, as it sees both declarations
-namespace SEACAVE {
-template <typename TYPE, typename ARG_TYPE, int useConstruct, int grow, typename IDX_TYPE> class cList;
-} // namespace SEACAVE
-
 namespace MVS {
-
-class Platform;
-typedef SEACAVE::cList<Platform, const Platform&, 1, 16, uint32_t> PlatformArr;
-struct DepthData;
-struct ConfAdjustRequest; // ConfidenceGPU.h (fused confidence recalibration)
 
 namespace CUDA {
 
-class PatchMatch {
+class PatchMatch : public GPUPatchMatch {
 public:
 	struct Params {
 		int nNumViews = 5;
@@ -81,24 +71,13 @@ public:
 
 public:
 	PatchMatch();
-	~PatchMatch();
+	~PatchMatch() override;
 
-	void Init(bool bGeomConsistency);
-	void Release();
-	bool IsValid() const { return cudaStream != 0; }
-
-	// pConfRequest (optional): on the last geometric-consistency iteration, run the fused GPU
-	// confidence recalibration right after the estimation kernels, reusing the device-resident
-	// reference buffers (see ConfidenceCUDA.h ConfAdjustRequest); its done flag reports back.
-	// Returns false on CUDA/HIP allocation or execution failure, leaving depthData unchanged for CPU fallback.
-	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = NULL);
-
-	// recalibrate the confidence-map of a reference from its host maps and the request's neighbors
-	// (the epilogue when the fused recalibration did not run); false, leaving depthData unchanged, on failure
-	bool AdjustConfidence(DepthData&, const ConfAdjustRequest&) const;
-
-	float4 GetPlaneHypothesis(const int index);
-	float GetCost(const int index);
+	bool IsValid() const override { return cudaStream != 0; }
+	void Init(bool bGeomConsistency) override;
+	void Release() override;
+	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = nullptr) override;
+	bool AdjustConfidence(DepthData&, const ConfAdjustRequest&) override;
 
 private:
 	// all of these return false on CUDA failure, after which only Release() may be called

@@ -164,13 +164,8 @@ bool PatchMatch::IsValid() const { return impl && impl->valid; }
 
 void PatchMatch::Init(bool bGeomConsistency)
 {
-	if (bGeomConsistency) {
-		params.bGeomConsistency = true;
-		params.nEstimationIters = 1;
-	} else {
-		params.bGeomConsistency = false;
-		params.nEstimationIters = OPTDENSE::nEstimationIters;
-	}
+	params.bGeomConsistency = bGeomConsistency;
+	params.nEstimationIters = bGeomConsistency ? 1 : OPTDENSE::nEstimationIters;
 }
 
 // No-op: mirrors the CUDA interface, but the Metal backend keeps no persistent
@@ -303,11 +298,7 @@ bool PatchMatch::Impl::RunConfidence(int W, int H, id<MTLBuffer> planes, id<MTLB
 
 bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depthData, ConfAdjustRequest* confRequest)
 {
-	if (!IsValid()) {
-		if (confRequest)
-			confRequest->done = false;
-		return false;
-	}
+	ASSERT(IsValid());
 	TD_TIMER_STARTD();
 	ASSERT(depthData.images.size() > 1);
 
@@ -370,11 +361,6 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		const int W = size.width, Hh = size.height;
 		const int area = W * Hh;
 		id<MTLDevice> dev = impl->device;
-		const auto fail = [&]() {
-			if (confRequest)
-				confRequest->done = false;
-			return false;
-		};
 
 		// upload cameras + image textures; each view is sized to its own image
 		// (neighbor views can differ in resolution from the reference, so a shared
@@ -406,7 +392,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 			td.usage = MTLTextureUsageShaderRead;
 			id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
 			if (!tex)
-				return fail();
+				return false;
 			[tex replaceRegion:MTLRegionMake2D(0, 0, image.cols, image.rows) mipmapLevel:0
 				withBytes:image.ptr<float>() bytesPerRow:image.step[0]];
 			[texs addObject:tex];
@@ -420,7 +406,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		id<MTLBuffer> bRng    = [dev newBufferWithLength:sizeof(uint32_t)*area options:MTLResourceStorageModeShared];
 		id<MTLBuffer> bSel    = [dev newBufferWithLength:sizeof(uint32_t)*area options:MTLResourceStorageModeShared];
 		if (!bCams || !bPlanes || !bLow || !bCosts || !bRng || !bSel)
-			return fail();
+			return false;
 		memset(bRng.contents, 0, sizeof(uint32_t)*area);
 		memset(bSel.contents, 0, sizeof(uint32_t)*area);
 
@@ -450,7 +436,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		id<MTLBuffer> bPrm = [dev newBufferWithBytes:&mp length:sizeof(MtlParams) options:MTLResourceStorageModeShared];
 		id<MTLBuffer> bViews = [dev newBufferWithBytes:views.data() length:sizeof(MtlModelView)*numImages options:MTLResourceStorageModeShared];
 		if (!bPrm || !bViews)
-			return fail();
+			return false;
 
 		// the sines and cosines of the longitude of every column and of the elevation of every row of an
 		// equirectangular reference, its rays and ray frames being built from them
@@ -461,7 +447,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 			ASSERT(W % 2 == 0);
 			bTrig = [dev newBufferWithLength:sizeof(simd_float2)*(W + Hh) options:MTLResourceStorageModeShared];
 			if (!bTrig)
-				return fail();
+				return false;
 			simd_float2* trig = (simd_float2*)bTrig.contents;
 			ComputeSphericalTrig(dd.images.front().camera.Model<Spherical<double>>(), size, trig, trig + W);
 		}
@@ -484,7 +470,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 					dtd.usage = MTLTextureUsageShaderRead;
 					dt = [dev newTextureWithDescriptor:dtd];
 					if (!dt)
-						return fail();
+						return false;
 					[dt replaceRegion:MTLRegionMake2D(0,0,dmap.cols,dmap.rows) mipmapLevel:0
 						withBytes:dmap.ptr<float>() bytesPerRow:dmap.step[0]];
 				}
@@ -517,12 +503,12 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		// overlap anyway, so results are identical — only the CPU stalls are removed).
 		id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
 		if (!cb)
-			return fail();
+			return false;
 		// InitializeScore (full grid)
 		{
 			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 			if (!enc)
-				return fail();
+				return false;
 			[enc setComputePipelineState:psI];
 			bindCommon(enc);
 			[enc dispatchThreads:MTLSizeMake(W, Hh, 1) threadsPerThreadgroup:tg];
@@ -533,7 +519,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 			for (int pass = 0; pass < 2; ++pass) {
 				id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 				if (!enc)
-					return fail();
+					return false;
 				[enc setComputePipelineState:(pass==0 ? psB : psR)];
 				bindCommon(enc);
 				// setBytes copies the value into the command buffer at encode time,
@@ -547,7 +533,7 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		if (params.fThresholdKeepCost > 0) {
 			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 			if (!enc)
-				return fail();
+				return false;
 			[enc setComputePipelineState:impl->psFilter];
 			[enc setBuffer:bPlanes offset:0 atIndex:1];
 			[enc setBuffer:bCosts offset:0 atIndex:3];
@@ -561,19 +547,15 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		if (cb.status != MTLCommandBufferStatusCompleted) {
 			VERBOSE("error: Metal PatchMatch failed (status=%ld): %s",
 				(long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "not completed");
-			return fail();
+			return false;
 		}
 
 		// GPU pass succeeded: materialize destination maps before readback
-		if (dd.depthMap.size() != size)
-			dd.depthMap.create(size);
-		if (dd.normalMap.size() != size)
-			dd.normalMap.create(size);
+		dd.depthMap.create(size);
+		dd.normalMap.create(size);
 		if (scaleNumber == 0) {
-			if (dd.confMap.size() != size)
-				dd.confMap.create(size);
-			if (dd.viewsMap.size() != size)
-				dd.viewsMap.create(size);
+			dd.confMap.create(size);
+			dd.viewsMap.create(size);
 		}
 
 		// the fused confidence recalibration of the last geometric-consistency iteration, from the
@@ -632,10 +614,9 @@ bool PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 	return true;
 }
 
-bool PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequest& request) const
+bool PatchMatch::AdjustConfidence(DepthData& depthData, const ConfAdjustRequest& request)
 {
-	if (!IsValid())
-		return false;
+	ASSERT(IsValid());
 	const DepthMap& depthMap = depthData.depthMap;
 	const NormalMap& normalMap = depthData.normalMap;
 	ConfidenceMap& confMap = depthData.confMap;

@@ -33,7 +33,7 @@
 // the camera models of the OpenCL kernels: one hand mirror of libs/Math/Camera/CameraModels.h and
 // libs/Common/DepthGeometry.h (OpenCL C has no Eigen), function by function; keep it in step with them.
 // Embedded at configure time (CameraModelsCL_cl.h); CL::Device::BuildProgram puts it in front of every
-// program (PatchMatchCL.cl). Only the pinhole model: a depth-map with a spherical view is estimated on the
+// program (PatchMatchCL.cl and ConfidenceCL.cl). Only the pinhole model: a depth-map with a spherical view is estimated on the
 // CPU.
 //
 // Numerics: the divisions are correctly rounded (div_cr), as the host's are; the programs differ in

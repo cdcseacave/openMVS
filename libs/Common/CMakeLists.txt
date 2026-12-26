@@ -31,10 +31,10 @@ if(_USE_METAL)
 endif()
 
 if(_USE_HIP)
-	# the architectures the HIP code is compiled for, see initDevices()
+	# the architectures the HIP code is compiled for, see initDevice()
 	TARGET_COMPILE_DEFINITIONS(Common PRIVATE "_HIP_ARCHS=\"${_HIP_ARCHS}\"")
 elseif(_USE_CUDA)
-	# the compute capabilities the CUDA code is compiled for, see initDevices()
+	# the compute capabilities the CUDA code is compiled for, see initDevice()
 	TARGET_COMPILE_DEFINITIONS(Common PRIVATE _CUDA_ARCHS_SASS=${_CUDA_ARCHS_SASS} _CUDA_ARCHS_SASS_EXACT=${_CUDA_ARCHS_SASS_EXACT} _CUDA_ARCH_PTX=${_CUDA_ARCH_PTX})
 endif()
 

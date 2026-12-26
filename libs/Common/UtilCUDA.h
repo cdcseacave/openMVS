@@ -9,18 +9,6 @@
 #define  __SEACAVE_CUDA_H__
 
 
-// GPU device-selection string shared by all backends (CUDA and Metal), available
-// even when no GPU backend is compiled. Set via --gpu-device:
-// "-1" best GPU, "-2"/"cpu"/"none"/empty CPU, >=0 comma-separated device IDs.
-namespace SEACAVE {
-namespace CUDA {
-extern GENERAL_API String desiredDeviceIDs;
-// returns true if deviceIDs is a CPU sentinel (empty / "-2" / "cpu" / "none")
-GENERAL_API bool isCpuRequested(const String& deviceIDs);
-} // namespace CUDA
-} // namespace SEACAVE
-
-
 #ifdef _USE_CUDA
 
 
@@ -39,16 +27,14 @@ namespace SEACAVE {
 
 namespace CUDA {
 
-// global list of initialized devices
+// the device in use
 struct Device {
-	int ID;
-	int major, minor;
-	int warpSize; // threads per warp (AMD: 32 or 64 per wavefront)
-
-	inline Device() : ID(-1), major(0), minor(0), warpSize(0) {}
+	int ID = -1;
+	int major = 0, minor = 0; // compute capability
+	int warpSize = 0; // threads per warp (AMD: 32 or 64 per wavefront)
 };
-typedef CLISTDEF0(Device) Devices;
-extern GENERAL_API Devices devices;
+extern GENERAL_API Device device;
+inline bool isEnabled() { return device.ID >= 0; }
 
 // logs the failed CUDA driver call; returns its result
 inline CUresult __reportCudaError(CUresult result, LPCSTR call, LPCSTR file, int line) {
@@ -67,11 +53,11 @@ inline CUresult __reportCudaError(CUresult result, LPCSTR call, LPCSTR file, int
 #define checkCudaError(val) { const CUresult ret(reportCudaError(val)); if (ret != CUDA_SUCCESS) return ret; }
 /*----------------------------------------------------------------*/
 
-// initialize CUDA devices from a comma-separated list of device IDs;
-// if deviceIDs is "-1", the best available device is selected;
-// if deviceIDs is empty, "-2", "cpu", or "none", CUDA is disabled (CPU only)
-GENERAL_API CUresult initDevices(const String& deviceIDs = String());
-inline bool isEnabled() { return !devices.empty(); }
+// use the CUDA device of the given index, or if negative the fastest one (or the one already in use);
+// returns false, reporting why, if it can not run the CUDA code of this build
+GENERAL_API bool initDevice(int index = -1);
+// the device is current per host thread: make the one in use current on the calling thread
+GENERAL_API bool activateDevice();
 /*----------------------------------------------------------------*/
 
 

@@ -1,4 +1,4 @@
-# OpenCL Backend (GPUs without CUDA or HIP)
+# OpenCL Backend
 
 ## 1. Purpose and scope
 
@@ -6,8 +6,8 @@ The OpenCL backend (`-DOpenMVS_USE_OPENCL=ON`) runs PatchMatch depth estimation 
 and depth-map confidence recalibration (`libs/MVS/ConfidenceCL.cl`) on OpenCL 1.2 GPUs; `libs/MVS/CLDevice.cpp/.h`
 owns device selection, the shared context, memory queries, error reporting, and program builds. It is a port of the
 CUDA kernels, not a second algorithm: every kernel keeps the CUDA orders and thresholds (see `PatchMatchSmoothness.md`
-and `DepthMapConfidence.md`), and the deviations forced by the platform are listed in section 2. Where CUDA or HIP
-(`HIPBackend.md`) is enabled, they are used and the OpenCL backend is not built; Metal keeps macOS.
+and `DepthMapConfidence.md`), and the deviations forced by the platform are listed in section 2. It can be
+built alone or beside CUDA or HIP (`HIPBackend.md`), which are preferred at run time; on macOS Metal is used instead.
 
 Why OpenCL next to HIP: the HIP build compiles the CUDA sources through ROCm, so every CUDA change reaches it without
 a second copy, but its densify path has not been run on a wave64 GPU (Polaris, Vega; `HIPBackend.md`, sections 2 and
@@ -27,17 +27,21 @@ and Metal.
 
 - **Build configuration**: `-DOpenMVS_USE_OPENCL=ON` adds the `opencl` vcpkg manifest feature when vcpkg is used,
   finds `OpenCL::OpenCL`, defines `_USE_OPENCL`, and embeds `CameraModelsCL.cl`, `PatchMatchCL.cl`, and
-  `ConfidenceCL.cl` as hex byte arrays at configure time (`*_cl.h`). Disabled automatically when `_USE_CUDA` or `APPLE`
-  is set.
-- **Device selection**: `CL::SelectDevice` (`CLDevice.cpp`) takes the GPU named by `--gpu-device` (`-2`/`cpu`/empty
-  forces the CPU), else the GPU with the most compute units times clock. On Linux with Mesa rusticl, no device is
-  listed unless enabled (e.g. `RUSTICL_ENABLE=radeonsi`; the backend does not set it).
-- **Handles and errors**: every OpenCL object is held by a releasing handle (`CL::Mem`, `CL::Kernel`, ...), and every
-  call goes through `CL_TRY`, which logs the failure and makes the caller return `false`; nothing aborts the process.
-- **One GPU pool for all the backends**: `DepthMapsData::gpuPool` (`GPUWorkerPool`, `SceneDensify.h`) holds the
-  `PatchMatch` instances of the backend compiled in (CUDA/HIP, Metal or OpenCL, all with the same interface) and lends
-  each to one host thread at a time. `Scene::ComputeDepthMaps` runs one host thread more than there are instances, so
-  that the views of the next depth map load while the GPU works.
+  `ConfidenceCL.cl` as hex byte arrays at configure time (`*_cl.h`). Ignored on macOS.
+- **Device selection**: `--device` (`DeviceSelection`, `libs/Common/UtilDevice.h`) is the only parameter. `auto`, the
+  default, takes the first one available of CUDA (HIP), Metal, OpenCL and CPU (`MVS::SelectDevice`,
+  `SceneDensify.cpp`); `opencl` only OpenCL, or the CPU, with a warning, if there is no OpenCL GPU.
+  `FindRequestedGPU` (`CLDevice.cpp`) takes the GPU with the most compute units times clock, or the one of
+  `opencl:<index>`. On Linux with Mesa rusticl, no device is listed unless enabled (e.g. `RUSTICL_ENABLE=radeonsi`; the
+  backend does not set it).
+- **Handles and errors**: every OpenCL object is held by a releasing handle (`CL::Mem`, `CL::Kernel`, ...), and
+  every call that can fail at run time is reported (`CL_TRY`, `CL::ReportError`) and makes the caller return `false`;
+  nothing aborts the process.
+- **One interface and one pool for all the backends**: CUDA/HIP, Metal and OpenCL implement `MVS::GPUPatchMatch`
+  (`PatchMatchGPU.h`). `DepthMapsData::gpuPool` (`GPUWorkerPool`, `SceneDensify.h`) holds the instances of the selected
+  one, at most `--gpu-workers` and as many as fit in memory, and lends each to one host thread at a time.
+  `Scene::ComputeDepthMaps` runs one host thread more than there are instances, so that the views of the next depth map
+  load while the GPU works.
 - **Per-image CPU fallback**: `EstimateDepthMap` writes its outputs only after every pass succeeded; on failure it
   releases its device buffers and returns `false`, and `DepthMapsData::EstimateDepthMap` estimates that image on the CPU,
   one image at a time. The number of these images is logged at the end. `AdjustConfidence` likewise leaves the depth
@@ -49,7 +53,7 @@ and Metal.
 |---|---|
 | OpenCL C 1.2 | no generic address space, no sub-groups; kernels use `image2d_array_t`/`image2d_t` reads and `__local` memory only |
 | Driver per-allocation cap (e.g. 1 GiB on Mesa rusticl/Polaris) | a depth map whose image array or per-pixel buffers exceed `CL_DEVICE_MAX_MEM_ALLOC_SIZE` is estimated on the CPU |
-| No correctly rounded division/square root | `div_cr`/`sqrt_cr` (`CameraModelsCL.cl`), and `#pragma OPENCL FP_CONTRACT OFF` where the CPU reference must match |
+| No correctly rounded division/square root | `div_cr`/`sqrt_cr` (`CameraModelsCL.cl`), and `#pragma OPENCL FP_CONTRACT OFF` where every device must compute the same bits |
 | `sin`/`cos` do not link in Mesa rusticl 26.2 | `PerturbedNormal` evaluates a Taylor polynomial (angle at most 0.005π, error below 1e-16) |
 | 2 s GPU job timeout (Linux amdgpu `lockup_timeout`) | no job may run near 2 s; PatchMatch splits work into dynamically sized row bands (target 200 ms) |
 | No standard OpenCL query for free VRAM | on Linux, queried from amdgpu sysfs (`mem_info_vram_*`) via `cl_khr_pci_bus_info` (guarded by `#if defined(__linux__)`); on other platforms, `CL_DEVICE_GLOBAL_MEM_SIZE` is used |
@@ -97,18 +101,7 @@ projection, plane homography, normal from depth gradient, plane depth) and prepe
 
 ## 3. Validation
 
-| Platform / Check | Result |
-|---|---|
-| AMD Radeon 550X (Polaris, 25 W cap), Linux Mesa 26.2 rusticl/radeonsi — ETH3D depth maps (without confidence recalibration) | F-score at 2 cm / 5 cm: `0.744 / 0.842` (pipes), `0.874 / 0.952` (courtyard), `0.648 / 0.838` (facade) |
-| AMD Radeon 550X vs. Ryzen 7 2700 CPU — depth-map stage (median of 5 runs) | `5.9x` pipes, `8.8x` courtyard; 1, 2, and 4 workers produce byte-identical pipes depth maps |
-| Intel Iris Xe Graphics (96 CU, 7110 MiB), Windows 11, OpenCL 3.0 NEO (driver 32.0.101.7026) — `Tests 0 1`, `Tests 1 1`, `Tests 2 1` (Release) | All exit `0`; synthetic baseline on OpenCL: completeness `0.948`, absrel-med `0.00177`, `<1%` `0.860`, `<2%` `0.928`, normal-med `3.00°`, `0` depths in constant patches; confidence against the CPU: mean `|diff|` at most `1.82e-06` |
-| Intel Iris Xe — `OpenCLModelMathTest` (16,384 samples) | Max error: `Ray 0.00e+00`, `RayFrame 0.00e+00`, `Project 0.00e+00`, `PixelHomography 1.19e-07`, `NormalFromDepthGradient 0.00e+00`, `InterpolatePlaneDepth 9.41e-06`; `0` visibility mismatches |
-| Intel Iris Xe — `DensifyPointCloud` on `apps/Tests/data/scene.mvs` (4 images, 1.17 MP) | OpenCL Release: `10.75 s` (`146,762` pts, fused confidence `4/4`, longest band `8–11 ms`, longest conf kernel `0.4 ms`, `39 MiB/worker`, cold kernel build `1.6 s`; warm Debug depth passes `1.56 s + 1.42 s + 1.26 s`). CPU Release: `17.92 s` (`191,598` pts, adaptive confidence auto-disabled). Zero errors or fallbacks |
-| Intel Iris Xe — ETH3D `pipes` depth maps (`--max-resolution 2560`, 14 images, vs. GT Z-depth, 7.04M valid GT px) | OpenCL (3 workers, `1243 MiB/worker`, fused confidence `14/14`): depth stage `40.56 s` (total `58.48 s`, `4.07M` pts), completeness `0.822`, med `\|err\|` `2.37 mm` (`absrel 0.00100`), `<1/<2/<5 cm` `0.707 / 0.759 / 0.808`, `F@2cm / 5cm` `0.685 / 0.729`. CPU (i7-1185G7): depth stage `544.52 s` (total `557.72 s`, `2.00M` pts), completeness `0.330`, med `\|err\|` `3.78 mm` (`absrel 0.00146`), `F@2cm / 5cm` `0.356 / 0.385`. Depth-stage speedup `13.4×`; zero errors or fallbacks |
-| Intel Iris Xe — ETH3D `courtyard` depth maps (`--max-resolution 2560`, 38 images, vs. GT Z-depth, 25.25M valid GT px) | OpenCL (auto-capped to 2 workers, `2678 MiB/worker`, fused confidence `38/38`): depth stage `274.74 s` (total `401.89 s`, `19.08M` pts), completeness `0.964`, med `\|err\|` `4.94 mm` (`absrel 0.00062`), `<1/<2/<5 cm` `0.713 / 0.878 / 0.950`, `<1/<2/<5%` `0.968 / 0.974 / 0.977`, `F@2cm / 5cm` `0.862 / 0.932`. Zero errors or fallbacks |
-| Debug build (`_HEADLESS_DEBUG`) on Intel Iris Xe — `Tests 0 1`, `Tests 1 1`, `DensifyPointCloud` | All exit `0`, `0` `[ASSERT]` lines on stderr; `DensifyPointCloud` matches Release OpenCL point count (`146,762` pts) |
-
-NVIDIA RTX 4070 (Windows 11, driver 621.24, OpenCL 3.0): the same scenes estimated by all the backends with the default
+Accuracy, on an NVIDIA RTX 4070 (Windows 11, driver 621.24, OpenCL 3.0): the same scenes estimated by all the backends with the default
 options, every depth map scored against the ground-truth depth of its view (rendered from the laser scan or the
 ground-truth mesh; every 5th view of the Tanks and Temples scenes). F is the depth-map F-score at the given error, the
 completeness its share of ground-truth pixels with an estimate, and the cloud F-score that of the fused cloud (at 2 cm;
@@ -125,8 +118,16 @@ of 4 runs on pipes and office (standard deviation of F at most 0.003).
 | Ignatius (53, 6 mm) | `0.525 / 0.606 / 0.607` | `0.988 / 0.996 / 0.996` | `0.715 / 0.788 / 0.788` |
 | Truck (51, 1 cm) | `0.565 / 0.617 / 0.618` | `0.988 / 0.995 / 0.995` | `0.700 / 0.743 / 0.742` |
 
-Run the OpenCL tests on Linux with `RUSTICL_ENABLE=radeonsi build/bin/Tests 0 1` (and `2 1`), or on Windows with an
-installed OpenCL 1.2+ ICD via `Tests.exe 0 1` (and `2 1`).
+Speed of the depth estimation, against the CPU of the same machine:
+
+| Device | Speedup |
+|---|---|
+| AMD Radeon 550X (Polaris, 25 W), Linux, Mesa 26.2 rusticl/radeonsi, against a Ryzen 7 2700 | `5.9x` pipes, `8.8x` courtyard |
+| Intel Iris Xe (96 CU), Windows 11, OpenCL 3.0 NEO, against an i7-1185G7 | `13.4x` pipes |
+
+The number of workers does not change the depth maps. The tests (`Tests 0 1` and `Tests 2 1`; `RUSTICL_ENABLE=radeonsi`
+on Mesa) run every backend available: the synthetic scene must reach the bounds of the CPU, the confidence be that of the
+CPU sweep, and the camera models those of `CameraModels.h`.
 
 ## 4. Rejected alternatives
 
@@ -147,6 +148,6 @@ installed OpenCL 1.2+ ICD via `Tests.exe 0 1` (and `2 1`).
 
 - Spherical (panorama) views run on the CPU; `CameraModelsCL.cl` is structured so a `Spherical` model can be added
   without changing callers.
-- Tested platforms are Linux Mesa rusticl/radeonsi (Polaris, Vega), Windows Intel OpenCL 3.0 NEO (Iris Xe), and Windows
+- The tested platforms are Linux Mesa rusticl/radeonsi (Polaris, Vega), Windows Intel OpenCL 3.0 NEO (Iris Xe), and Windows
   NVIDIA OpenCL 3.0 (RTX 4070); Apple and other OpenCL ICDs are untested.
 - A job past the 2 s amdgpu timeout is not reported by rusticl; behavior after such a driver kill is not examined.

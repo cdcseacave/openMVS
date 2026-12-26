@@ -175,8 +175,8 @@ protected:
 	Stats bands[DepthEvaluator::NUM_BANDS] = {};
 };
 
-// GT consistency across the camera models, then PatchMatch, on the CPU and on the GPU (if any, and unless
-// forceCPU), on the cube faces of three panoramas scored against the GT; one face has constant gray stripes,
+// GT consistency across the camera models, then PatchMatch, on the CPU and on every GPU backend available (none
+// if forceCPU), on the cube faces of three panoramas scored against the GT; one face has constant gray stripes,
 // whose patches have no photometric support and must get no depth
 bool SyntheticDepthBaselineTest(bool forceCPU);
 
