@@ -282,6 +282,8 @@ int main(int argc, LPCTSTR* argv)
 		viewer.GetWindow().RequestScreenshot(MAKE_PATH_SAFE(OPT::strScreenshotFileName), includeUI, true);
 	}
 	// enter viewer loop (returns immediately after the screenshot in scriptable mode)
+	if (OPT::strScreenshotFileName.empty())
+		viewer.GetWindow().SetVisible(true);
 	viewer.Run();
 	return EXIT_SUCCESS;
 }

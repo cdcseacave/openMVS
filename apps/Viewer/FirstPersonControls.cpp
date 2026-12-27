@@ -159,10 +159,14 @@ void FirstPersonControls::move(const Eigen::Vector3d& direction, double distance
 void FirstPersonControls::processMovement(double deltaTime) {
 	double speed = movementSpeed;
 
-	// Speed modifiers: Shift sprints, Ctrl moves slowly for fine positioning
+	// Speed modifiers: Shift sprints, Ctrl (or Cmd on macOS) moves slowly for fine positioning
 	if (keys[GLFW_KEY_LEFT_SHIFT] || keys[GLFW_KEY_RIGHT_SHIFT])
 		speed *= sprintMultiplier;
-	else if (keys[GLFW_KEY_LEFT_CONTROL] || keys[GLFW_KEY_RIGHT_CONTROL])
+	else if (keys[GLFW_KEY_LEFT_CONTROL] || keys[GLFW_KEY_RIGHT_CONTROL]
+		#ifdef __APPLE__
+		|| keys[GLFW_KEY_LEFT_SUPER] || keys[GLFW_KEY_RIGHT_SUPER]
+		#endif
+	)
 		speed *= 0.25;
 
 	double velocity = speed * deltaTime;

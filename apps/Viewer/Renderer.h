@@ -265,14 +265,10 @@ public:
 
 	// Incremental layer synchronization and targeted uploads
 	void SyncLayers(const Scene& sceneController, const Window& window, bool forceRebuild = false);
-	void UploadLayers(const Scene& sceneController, const Window& window) { SyncLayers(sceneController, window, true); }
-	void UploadPointClouds(const Scene& sceneController, float normalLength);
 	void SetPointConfidence(uint32_t layerID, const PointConfidenceFilter& filter);
 	void UploadCameras(const Window& window);
 	void UploadSelection(const Window& window);
 	void UploadBounds(const MVS::Scene& scene);
-	void SetSceneOrigin(const Eigen::Vector3d& origin) { sceneOrigin = origin; }
-	const Eigen::Vector3d& GetSceneOrigin() const { return sceneOrigin; }
 	void SetCurrentViewport(const cv::Rect& viewport) { currentViewport = viewport; }
 
 	// Rendering
@@ -297,8 +293,11 @@ public:
 	void RenderArcballGizmos(const Camera& camera, const class ArcballControls& controls);
 
 	void BeginEDLPass(const cv::Size& vpSize, const Eigen::Vector4f& clearColor, int msaaSamples);
-	void EndEDLPassAndComposite(const Camera& camera, float strength);
-	bool HasPointCloud() const;
+	void EndEDLPassAndComposite(const Camera& camera, float strength,
+		const cv::Rect& dstRect = cv::Rect(0, 0, 0, 0),
+		const Eigen::Vector2f& uvMin = Eigen::Vector2f(0.f, 0.f),
+		const Eigen::Vector2f& uvMax = Eigen::Vector2f(1.f, 1.f));
+	bool HasVisiblePointCloud(const Scene& sceneController) const;
 	bool DidUseLODLastFrame() const { return lastFrameUsedLOD; }
 
 	PickResult PickPrimitiveAt(const Point2f& screenPos, int radius, const Window& window);
@@ -309,6 +308,10 @@ public:
 	size_t GetMeshSubMeshCount() const { return flatSubMeshes.size(); }
 	uint32_t GetMeshSubMeshLayerID(size_t submeshIdx) const {
 		return submeshIdx < flatSubMeshes.size() ? flatSubMeshes[submeshIdx].layerID : NO_ID;
+	}
+	uint32_t GetLayerUploadedRevision(uint32_t layerID) const {
+		const auto it = layerResources.find(layerID);
+		return it != layerResources.end() ? it->second.uploadedRevision : NO_ID;
 	}
 
 	// Compare split view: restrict scene passes to a subset of layers (empty = all)

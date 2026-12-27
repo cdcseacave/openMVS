@@ -71,6 +71,7 @@ Window::Window()
 	, msaaSamples(0)
 	, fpsMouseCaptured(false)
 	, pendingLODRefine(false)
+	, escapeConsumedOnPress(false)
 	, selectionType(SEL_NA)
 	, selectedNeighborCamera(NO_ID)
 	, clearColor(0.3f, 0.4f, 0.5f, 1.f)
@@ -199,8 +200,16 @@ bool Window::Initialize(const cv::Size& size, const String& windowTitle, Scene& 
 	if (!LOAD_OPENGL_FUNCTIONS()) {
 		DEBUG("Failed to initialize GLAD");
 		glfwDestroyWindow(window);
+		window = nullptr;
 		glfwTerminate();
 		return false;
+	}
+
+	// Clamp requested MSAA samples to driver limit
+	if (msaaSamples > 1) {
+		GLint maxSamples = 0;
+		glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+		msaaSamples = MINF(msaaSamples, maxSamples > 1 ? maxSamples : 0);
 	}
 
 	// Print OpenGL info
@@ -280,6 +289,9 @@ bool Window::Initialize(const cv::Size& size, const String& windowTitle, Scene& 
 			DEBUG("Cannot remove geometry while workflow is running");
 			return;
 		}
+		const Scene::Layer* activeLayer = scene.GetActiveLayer();
+		if (activeLayer == NULL || !activeLayer->visible)
+			return;
 		scene.RemoveSelectedGeometry();
 	});
 
@@ -366,9 +378,10 @@ void Window::Run() {
 			}
 		}
 
-		// Sleep without rendering while minimized or zero-sized
+		// Sleep without rendering while minimized or zero-sized (still drain completed workflows/loads)
 		if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) || windowSize.width <= 0 || windowSize.height <= 0) {
 			glfwWaitEvents();
+			GetScene().CheckWorkflowCompletion();
 			continue;
 		}
 
@@ -380,7 +393,7 @@ void Window::Run() {
 			(currentControlMode == CONTROL_FIRST_PERSON && firstPersonControls->isMoving());
 		if (needsContinuous) {
 			glfwPollEvents();
-		} else if (GetScene().IsWorkflowRunning() || ui->NeedsPeriodicRedraw()) {
+		} else if (GetScene().IsWorkflowRunning() || GetScene().HasPendingLayerLoads() || ui->NeedsPeriodicRedraw()) {
 			glfwWaitEventsTimeout(0.05);
 		} else {
 			glfwWaitEvents();
@@ -465,6 +478,10 @@ void Window::SetFPSMouseCapture(bool capture) {
 		if (glfwRawMouseMotionSupported())
 			glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
 		glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+		if (pendingLODRefine && !IsInteracting()) {
+			pendingLODRefine = false;
+			RequestRedraw();
+		}
 	}
 }
 
@@ -493,15 +510,17 @@ void Window::UploadRenderData() {
 		return;
 	}
 
-	// Preserve existing sub-mesh visibility for untouched layers when syncing incrementally
+	// Preserve existing sub-mesh visibility only for layers whose revision did not change
 	const size_t prevCount = renderer->GetMeshSubMeshCount();
-	std::unordered_map<uint64_t, bool> prevVis;
+	std::unordered_map<SEACAVE::PairIdx, bool> prevVis;
 	if (prevCount == meshSubMeshVisible.size()) {
 		std::unordered_map<uint32_t, uint32_t> localCounts;
 		for (size_t i = 0; i < prevCount; ++i) {
 			const uint32_t lid = renderer->GetMeshSubMeshLayerID(i);
 			const uint32_t lidx = localCounts[lid]++;
-			prevVis[SEACAVE::PairIdx(lid, lidx)] = meshSubMeshVisible[i];
+			const Scene::Layer* layer = scene.GetLayerByID(lid);
+			if (layer && layer->revision == renderer->GetLayerUploadedRevision(lid))
+				prevVis[SEACAVE::PairIdx(lid, lidx)] = meshSubMeshVisible[i];
 		}
 	}
 
@@ -509,8 +528,10 @@ void Window::UploadRenderData() {
 	selectionController->clearSelection();
 	selectionType = SEL_NA;
 	selectionIdx.Release();
+	selectedNeighborCamera = NO_ID;
 
 	renderer->SyncLayers(scene, *this, false);
+	renderer->UploadSelection(*this);
 	const size_t newCount = renderer->GetMeshSubMeshCount();
 	meshSubMeshVisible.assign(newCount, true);
 	if (!prevVis.empty()) {
@@ -552,15 +573,15 @@ void Window::Render() {
 	// of the picture): tested once, before drawing, so a load finishing during the frame waits for the next
 	const bool bScreenshotReady(!pendingScreenshotPath.empty() && !GetScene().HasPendingImageLoads());
 
-	// Dynamically tighten near/far planes from visible scene bounds to maximize depth precision
+	// Dynamically tighten near/far planes from full non-percentile visible scene bounds
 	{
 		AABB3f visibleBounds(true);
 		for (const Scene::Layer& layer : GetScene().GetLayers())
-			if (layer.visible && !layer.bounds.IsEmpty())
-				visibleBounds.Insert(layer.bounds);
+			if (layer.visible && !layer.renderBounds.IsEmpty())
+				visibleBounds.Insert(layer.renderBounds);
 		if (visibleBounds.IsEmpty()) {
 			if (const Scene::Layer* active = GetScene().GetActiveLayer())
-				visibleBounds = active->bounds;
+				visibleBounds = active->renderBounds;
 		}
 		if (!camera.IsCameraViewMode())
 			camera.UpdateNearFar(visibleBounds);
@@ -594,7 +615,7 @@ void Window::Render() {
 
 	Scene& scene = GetScene();
 	if (scene.IsOpen()) {
-		const bool useEDL = enableEDL && edlStrength > 0.f && showPointCloud && renderer->HasPointCloud();
+		const bool useEDL = enableEDL && edlStrength > 0.f && showPointCloud && renderer->HasVisiblePointCloud(scene);
 		if (useEDL)
 			renderer->BeginEDLPass(windowSize, clearColor, msaaSamples);
 
@@ -651,11 +672,12 @@ void Window::Render() {
 				if (compareMode == COMPARE_SPLIT) {
 					const cv::Rect viewport = GetCompareViewport(side);
 					GL_CHECK(glViewport(viewport.x, viewport.y, viewport.width, viewport.height));
+					renderer->SetCurrentViewport(viewport);
 				}
 				GL_CHECK(glScissor(side == 0 ? 0 : splitX, 0, side == 0 ? splitX : windowSize.width - splitX, windowSize.height));
 				renderer->UpdateViewProjection(GetSideCamera(side));
 				renderer->SetLayerPassFilter(std::move(sideLayers[side]));
-				renderScenePass(side == activeSide);
+				renderScenePass(side == activeSide && activeLayer->visible);
 			}
 			renderer->ClearLayerPassFilter();
 			GL_CHECK(glDisable(GL_SCISSOR_TEST));
@@ -663,22 +685,24 @@ void Window::Render() {
 			renderer->SetCurrentViewport(cv::Rect(0, 0, windowSize.width, windowSize.height));
 			renderer->UpdateViewProjection(camera); // restore the main camera for the overlays
 		} else {
-			renderScenePass(true);
+			renderScenePass(activeLayer != NULL && activeLayer->visible);
 		}
 
-		// Schedule one full-density refine redraw as soon as interactive drag stops after LOD
-		if (renderer->DidUseLODLastFrame()) {
-			pendingLODRefine = true;
-		} else if (pendingLODRefine) {
-			pendingLODRefine = false;
-		}
-		if (pendingLODRefine && !IsInteracting()) {
-			pendingLODRefine = false;
-			RequestRedraw();
-		}
+		// Track whether this frame drew reduced interactive LOD; refine redraw fires when interaction ends
+		pendingLODRefine = renderer->DidUseLODLastFrame();
 
-		if (useEDL)
-			renderer->EndEDLPassAndComposite(camera, edlStrength);
+		if (useEDL) {
+			if (IsCompareEnabled() && activeLayer != NULL) {
+				const int splitX = GetCompareSplitX();
+				const float splitU = windowSize.width > 0 ? static_cast<float>(splitX) / static_cast<float>(windowSize.width) : 0.5f;
+				renderer->EndEDLPassAndComposite(GetSideCamera(0), edlStrength,
+					cv::Rect(0, 0, splitX, windowSize.height), Eigen::Vector2f(0.f, 0.f), Eigen::Vector2f(splitU, 1.f));
+				renderer->EndEDLPassAndComposite(GetSideCamera(1), edlStrength,
+					cv::Rect(splitX, 0, windowSize.width - splitX, windowSize.height), Eigen::Vector2f(splitU, 0.f), Eigen::Vector2f(1.f, 1.f));
+			} else {
+				renderer->EndEDLPassAndComposite(camera, edlStrength);
+			}
+		}
 
 		// Render 2D selection overlay (after all 3D rendering, before UI)
 		withMainCameraViewport([&] { renderer->RenderSelectionOverlay(*this); });
@@ -975,7 +999,19 @@ void Window::WindowFocusCallback(GLFWwindow* window, int focused) {
 		win.SetFPSMouseCapture(false);
 		if (win.firstPersonControls)
 			win.firstPersonControls->clearInput();
+		if (win.arcballControls)
+			win.arcballControls->reset();
+		if (win.arcballControlsB)
+			win.arcballControlsB->reset();
+		if (win.selectionController && win.selectionController->isSelecting())
+			win.selectionController->reset();
+		if (win.bboxEditController && win.bboxEditController->isDragging())
+			win.bboxEditController->revert();
 		win.compareDragSide = -1;
+		if (win.pendingLODRefine) {
+			win.pendingLODRefine = false;
+			RequestRedraw();
+		}
 	}
 }
 
@@ -1069,6 +1105,7 @@ void Window::HandleMouseButton(int button, int action, int mods) {
 	Eigen::Vector2d normalizedPos = NormalizeMousePos(xpos, ypos, controlSide);
 
 	// Pass to active control system
+	const bool wasFPSCaptured = fpsMouseCaptured;
 	switch (currentControlMode) {
 	case CONTROL_ARCBALL:
 		GetSideArcballControls(side).handleMouseButton(button, action, normalizedPos);
@@ -1087,13 +1124,21 @@ void Window::HandleMouseButton(int button, int action, int mods) {
 		break;
 	}
 
-	// Handle raycast on click: cast through the camera of the viewport under the cursor
-	Ray3d ray = GetSideCamera(cursorSide).GetPickingRay(NormalizeMousePos(xpos, ypos, cursorSide));
-	// Convert logical window cursor coords to framebuffer pixel coords using devicePixelRatio
-	Point2f screenPos(
-		static_cast<float>(xpos * devicePixelRatio.x()),
-		static_cast<float>(ypos * devicePixelRatio.y()));
-	GetScene().OnCastRay(screenPos, ray, button, action, mods);
+	if (action == GLFW_RELEASE && pendingLODRefine && !IsInteracting()) {
+		pendingLODRefine = false;
+		RequestRedraw();
+	}
+
+	// Skip click raycasting in FPS mode where GLFW_CURSOR_DISABLED returns unbounded coordinates
+	if (currentControlMode != CONTROL_FIRST_PERSON && !wasFPSCaptured) {
+		// Handle raycast on click: cast through the camera of the viewport under the cursor
+		Ray3d ray = GetSideCamera(cursorSide).GetPickingRay(NormalizeMousePos(xpos, ypos, cursorSide));
+		// Convert logical window cursor coords to framebuffer pixel coords using devicePixelRatio
+		Point2f screenPos(
+			static_cast<float>(xpos * devicePixelRatio.x()),
+			static_cast<float>(ypos * devicePixelRatio.y()));
+		GetScene().OnCastRay(screenPos, ray, button, action, mods);
+	}
 }
 
 void Window::HandleScroll(double yoffset) {
@@ -1121,13 +1166,29 @@ void Window::HandleScroll(double yoffset) {
 }
 
 void Window::HandleKeyboard(int key, int action, int mods) {
+	// Always release FPS movement/modifier keys so ImGui focus capture never leaves keys stuck
+	if (currentControlMode == CONTROL_FIRST_PERSON && action == GLFW_RELEASE) {
+		firstPersonControls->handleKeyboard(key, action, mods);
+		if (pendingLODRefine && !IsInteracting()) {
+			pendingLODRefine = false;
+			RequestRedraw();
+		}
+	}
+
 	// Always respect ImGui keyboard capture first so typing in text fields never triggers shortcuts
 	if (ui->WantCaptureKeyboard())
 		return;
 
+	if (action == GLFW_PRESS && key == GLFW_KEY_ESCAPE) {
+		if (currentControlMode == CONTROL_SELECTION)
+			escapeConsumedOnPress = true;
+		else if (currentControlMode == CONTROL_BBOX_EDIT && bboxEditController->isDragging())
+			escapeConsumedOnPress = true;
+	}
+
 	const int disallowedMods = GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER;
 	const bool shiftOnly = (mods & GLFW_MOD_SHIFT) && !(mods & disallowedMods);
-	if (action == GLFW_PRESS && shiftOnly) {
+	if (action == GLFW_PRESS && shiftOnly && currentControlMode != CONTROL_FIRST_PERSON) {
 		switch (key) {
 		case GLFW_KEY_A:
 			ui->ToggleSceneInfo();
@@ -1175,7 +1236,7 @@ void Window::HandleKeyboard(int key, int action, int mods) {
 				// Let camera view mode, selection/bbox-edit controllers, and UI dialogs consume Esc first
 				if (camera.IsCameraViewMode() || currentControlMode == CONTROL_SELECTION || currentControlMode == CONTROL_BBOX_EDIT)
 					return;
-				if (ui->HasOpenOverlayOrDialog())
+				if (ui->HasOpenOverlayOrDialog(GetScene()))
 					return;
 				glfwSetWindowShouldClose(window, GLFW_TRUE);
 				return;
@@ -1205,12 +1266,14 @@ void Window::HandleKeyboard(int key, int action, int mods) {
 								bestMonitor = monitors[i];
 							}
 						}
-						if (const GLFWvidmode* mode = glfwGetVideoMode(bestMonitor))
+						if (const GLFWvidmode* mode = glfwGetVideoMode(bestMonitor)) {
 							glfwSetWindowMonitor(window, bestMonitor, 0, 0, mode->width, mode->height, mode->refreshRate);
+							isFullscreen = true;
+						}
 					} else {
 						glfwSetWindowMonitor(window, nullptr, windowedX, windowedY, windowedWidth, windowedHeight, GLFW_DONT_CARE);
+						isFullscreen = false;
 					}
-					isFullscreen = !isFullscreen;
 				}
 				return;
 
@@ -1236,7 +1299,7 @@ void Window::HandleKeyboard(int key, int action, int mods) {
 				break;
 
 			case GLFW_KEY_S:
-				if (primaryMod) {
+				if (primaryMod && currentControlMode != CONTROL_FIRST_PERSON) {
 					if (GetScene().HasBackgroundWork())
 						break;
 					if (mods & GLFW_MOD_SHIFT) {
@@ -1323,7 +1386,7 @@ void Window::HandleKeyboard(int key, int action, int mods) {
 				}
 				break;
 			case GLFW_KEY_W:
-				if (primaryMod) {
+				if (primaryMod && currentControlMode != CONTROL_FIRST_PERSON) {
 					if (GetScene().IsOpen() && !GetScene().HasBackgroundWork()) {
 						const int activeIdx = GetScene().GetActiveLayerIndex();
 						if (activeIdx >= 0 && ui->ConfirmDiscardLayer(GetScene(), (size_t)activeIdx))

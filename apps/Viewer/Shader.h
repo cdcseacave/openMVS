@@ -35,12 +35,8 @@ namespace VIEWER {
 
 class Shader {
 private:
-	struct StringViewHash {
-		using is_transparent = void;
-		size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
-	};
 	GLuint program;
-	std::unordered_map<std::string, GLint, StringViewHash, std::equal_to<>> uniformLocations;
+	std::map<std::string, GLint, std::less<>> uniformLocations; // C++14 transparent lookup (works in C++17 & C++20)
 	
 public:
 	Shader(const std::string& vertexSrc, const std::string& fragmentSrc, const std::string& geometrySrc = "");

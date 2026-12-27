@@ -95,9 +95,11 @@ UI::UI()
 	, menuFadeOutDelay(2.f)
 	, performanceOverlayBottomY(0.f)
 	, logVersion(0)
+	, consoleSyncedVersion(0)
 	, filteredLogVersion(UINT64_MAX)
 	, consoleAutoScroll(true)
-	, consoleScrollToBottom(false)
+	, consoleScrollToBottom(true)
+	, consoleWasAtBottom(true)
 	, deltaTime(0.0)
 	, lastRenderMs(0.0)
 	, frameCount(0)
@@ -387,10 +389,17 @@ void UI::ShowMainMenuBar(Window& window) {
 				}
 			};
 			addWorkflowEntry("Estimate ROI", hasPoints, showEstimateROIWorkflow, "Requires calibrated images and point-cloud.");
+			#ifdef __APPLE__
+			if (ImGui::MenuItem("Recompute Bounding Box", "Cmd+B", false, hasPoints && !backgroundWork))
+				window.GetScene().RunEstimateROIWorkflow(window.GetScene().GetEstimateROIWorkflowOptions());
+			else if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+				ImGui::SetTooltip("Run the ROI estimation workflow with the current options (same as Cmd+B)");
+			#else
 			if (ImGui::MenuItem("Recompute Bounding Box", "Ctrl+B", false, hasPoints && !backgroundWork))
 				window.GetScene().RunEstimateROIWorkflow(window.GetScene().GetEstimateROIWorkflowOptions());
 			else if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 				ImGui::SetTooltip("Run the ROI estimation workflow with the current options (same as Ctrl+B)");
+			#endif
 			if (ImGui::MenuItem("Set Bounding Box from Selection", nullptr, false, hasScene && !backgroundWork))
 				window.GetScene().SetROIFromSelection(false);
 			else if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -1188,8 +1197,9 @@ void UI::ShowBoundingBoxControls(Window& window) {
 void UI::ShowLayersPanel(Window& window)
 {
 	Scene& scene = window.GetScene();
-	ImGui::SetNextWindowPos(ImVec2(10, 470), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowSize(ImVec2(320, 320), ImGuiCond_FirstUseEver);
+	const float uiScale = window.GetUIScale();
+	ImGui::SetNextWindowPos(ImVec2(10.f * uiScale, 470.f * uiScale), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(360.f * uiScale, 340.f * uiScale), ImGuiCond_FirstUseEver);
 	if (!ImGui::Begin("Layers", &showLayersPanel)) {
 		ImGui::End();
 		return;
@@ -1203,19 +1213,20 @@ void UI::ShowLayersPanel(Window& window)
 		return;
 	}
 
-	if (ImGui::Button("Open...", ImVec2(90, 0))) {
+	const float topBtnW = MAXF(60.f * uiScale, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2.f) / 3.f);
+	if (ImGui::Button("Open...", ImVec2(topBtnW, 0))) {
 		std::vector<String> filenames;
 		if (ShowOpenFileDialog(filenames) && ConfirmDiscardChanges(scene, "open another scene"))
 			scene.OpenFiles(filenames, true);
 	}
 	ImGui::SameLine();
-	if (ImGui::Button("Add...", ImVec2(90, 0))) {
+	if (ImGui::Button("Add...", ImVec2(topBtnW, 0))) {
 		std::vector<String> filenames;
 		if (ShowOpenFileDialog(filenames))
 			scene.OpenFiles(filenames, false);
 	}
 	ImGui::SameLine();
-	if (ImGui::Button("Show All", ImVec2(90.f * window.GetUIScale(), 0)))
+	if (ImGui::Button("Show All", ImVec2(topBtnW, 0)))
 		scene.SetAllLayersVisible();
 
 	if (!scene.IsOpen()) {
@@ -1511,14 +1522,35 @@ void UI::ShowConsoleOverlay(Window& window)
 	ImGui::SetNextWindowBgAlpha(0.45f);
 
 	if (ImGui::Begin("Console", &showConsoleOverlay, window_flags)) {
-		if (ImGui::SmallButton("Clear")) {
+		const ImGuiStyle& style = ImGui::GetStyle();
+		const float clearW = ImGui::CalcTextSize("Clear").x + style.FramePadding.x * 2.f;
+		const float copyW = ImGui::CalcTextSize("Copy").x + style.FramePadding.x * 2.f;
+		const float autoScrollW = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("Auto-scroll").x;
+		const float rightGroupW = clearW + copyW + autoScrollW + style.ItemSpacing.x * 2.f;
+		const float availW = ImGui::GetContentRegionAvail().x;
+		const float filterW = MAXF(60.f * uiScale, availW - rightGroupW - style.ItemSpacing.x);
+
+		ImGui::SetNextItemWidth(filterW);
+		const bool filterChanged = ImGui::InputTextWithHint("##ConsoleFilter", "Filter...", consoleFilter.InputBuf, IM_COUNTOF(consoleFilter.InputBuf));
+		if (filterChanged)
+			consoleFilter.Build();
+
+		ImGui::SameLine();
+		const float rightOffset = MAXF(0.f, ImGui::GetContentRegionAvail().x - rightGroupW);
+		if (rightOffset > 0.f)
+			ImGui::SetCursorPosX(ImGui::GetCursorPosX() + rightOffset);
+
+		if (ImGui::Button("Clear")) {
 			std::lock_guard<std::mutex> lock(logMutex);
 			logBuffer.clear();
 			++logVersion;
+			consoleLogLines.clear();
+			consoleSyncedVersion = logVersion;
 			filteredLogIndices.clear();
+			filteredLogVersion = logVersion;
 		}
 		ImGui::SameLine();
-		if (ImGui::SmallButton("Copy")) {
+		if (ImGui::Button("Copy")) {
 			std::string all;
 			{
 				std::lock_guard<std::mutex> lock(logMutex);
@@ -1530,35 +1562,50 @@ void UI::ShowConsoleOverlay(Window& window)
 			ImGui::SetClipboardText(all.c_str());
 		}
 		ImGui::SameLine();
-		ImGui::Checkbox("Auto-scroll", &consoleAutoScroll);
-		ImGui::SameLine();
-		const bool filterChanged = consoleFilter.Draw("##ConsoleFilter", -FLT_MIN);
+		if (ImGui::Checkbox("Auto-scroll", &consoleAutoScroll) && consoleAutoScroll)
+			consoleScrollToBottom = true;
 		ImGui::Separator();
 
-		if (ImGui::BeginChild("##ConsoleScroll", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar)) {
+		// Snapshot log lines under lock so ImGui calls never hold logMutex
+		{
 			std::lock_guard<std::mutex> lock(logMutex);
+			if (consoleSyncedVersion != logVersion) {
+				consoleLogLines.assign(logBuffer.begin(), logBuffer.end());
+				consoleSyncedVersion = logVersion;
+			}
+		}
+
+		#if IMGUI_VERSION_NUM >= 19000
+		if (ImGui::BeginChild("##ConsoleScroll", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar)) {
+		#else
+		if (ImGui::BeginChild("##ConsoleScroll", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar)) {
+		#endif
 			const bool hasFilter = consoleFilter.IsActive();
-			if (hasFilter && (filteredLogVersion != logVersion || filterChanged)) {
+			if (hasFilter && (filteredLogVersion != consoleSyncedVersion || filterChanged)) {
 				filteredLogIndices.clear();
-				filteredLogIndices.reserve(logBuffer.size());
-				for (size_t i = 0; i < logBuffer.size(); ++i) {
-					if (consoleFilter.PassFilter(logBuffer[i].c_str()))
+				filteredLogIndices.reserve(consoleLogLines.size());
+				for (size_t i = 0; i < consoleLogLines.size(); ++i) {
+					if (consoleFilter.PassFilter(consoleLogLines[i].c_str()))
 						filteredLogIndices.push_back(i);
 				}
-				filteredLogVersion = logVersion;
+				filteredLogVersion = consoleSyncedVersion;
 			}
-			const int totalLines = static_cast<int>(hasFilter ? filteredLogIndices.size() : logBuffer.size());
+			const int totalLines = static_cast<int>(hasFilter ? filteredLogIndices.size() : consoleLogLines.size());
 			ImGuiListClipper clipper;
 			clipper.Begin(totalLines);
 			while (clipper.Step()) {
 				for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
 					const size_t idx = hasFilter ? filteredLogIndices[row] : static_cast<size_t>(row);
-					ImGui::TextUnformatted(logBuffer[idx].c_str());
+					ImGui::TextUnformatted(consoleLogLines[idx].c_str());
 				}
 			}
-			if (consoleScrollToBottom || (consoleAutoScroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 2.f)) {
+			if (consoleScrollToBottom || (consoleAutoScroll && consoleWasAtBottom)) {
 				ImGui::SetScrollHereY(1.0f);
 				consoleScrollToBottom = false;
+				consoleWasAtBottom = true;
+			} else {
+				const float maxScrollY = ImGui::GetScrollMaxY();
+				consoleWasAtBottom = (maxScrollY <= 0.f) || (ImGui::GetScrollY() >= maxScrollY - 2.f);
 			}
 		}
 		ImGui::EndChild();
@@ -1615,10 +1662,11 @@ void UI::ShowPerformanceOverlay(Window& window) {
 void UI::ShowWorkflowOverlay(Window& window) {
 	const Scene& scene = window.GetScene();
 	const bool workflowRunning = scene.IsWorkflowRunning();
+	const bool loadingLayers = scene.HasPendingLayerLoads();
 	const auto& history = scene.GetWorkflowHistory();
 
-	// Only show if there's an active workflow or history
-	if (!showWorkflowOverlay || (!workflowRunning && history.empty()))
+	// Only show if there's an active workflow, pending layer load, or history
+	if (!showWorkflowOverlay || (!workflowRunning && !loadingLayers && history.empty()))
 		return;
 
 	ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
@@ -1643,6 +1691,13 @@ void UI::ShowWorkflowOverlay(Window& window) {
 	ImGui::SetNextWindowBgAlpha(0.35f);
 
 	if (ImGui::Begin("Workflow Status", &showWorkflowOverlay, window_flags)) {
+		// Async layer loading
+		if (loadingLayers) {
+			ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), "Loading layer(s)...");
+			ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0));
+			if (workflowRunning || !history.empty())
+				ImGui::Separator();
+		}
 		// Current workflow
 		if (workflowRunning) {
 			const Scene::WorkflowType type = scene.GetCurrentWorkflowType();
@@ -1793,11 +1848,14 @@ void UI::ShowEmptySceneOverlay(const Window& window) {
 		// Open button
 		ImGui::Dummy(ImVec2(0,8));
 		ImGui::SetCursorPosX((win_size.x - btn_w) * 0.5f);
-		if (ImGui::Button("Open", ImVec2(btn_w, btn_h))) {
+		const bool loadingLayers = scene.HasPendingLayerLoads();
+		ImGui::BeginDisabled(loadingLayers);
+		if (ImGui::Button(loadingLayers ? "Loading..." : "Open", ImVec2(btn_w, btn_h))) {
 			std::vector<String> filenames;
 			if (ShowOpenFileDialog(filenames))
 				scene.OpenFiles(filenames, true);
 		}
+		ImGui::EndDisabled();
 	}
 	ImGui::End();
 }
@@ -2280,7 +2338,7 @@ void UI::ShowCameraInfoDialog(Window& window) {
 				constexpr int columnCount = 6;
 				const ImGuiTableFlags tableFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
 					ImGuiTableFlags_HighlightHoveredColumn | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY;
-				if (ImGui::BeginTable("NeighborsTable", columnCount, tableFlags, ImVec2(0.f, MINF(260.f * uiScale, ImGui::GetContentRegionAvail().y)))) {
+				if (ImGui::BeginTable("NeighborsTable", columnCount, tableFlags, ImVec2(0.f, MAXF(MINF(260.f * uiScale, ImGui::GetContentRegionAvail().y), 120.f * uiScale)))) {
 					ImGui::TableSetupScrollFreeze(0, 1);
 					ImGui::TableSetupColumn("Index/ID", ImGuiTableColumnFlags_WidthFixed, 56.f * uiScale);
 					if (useTrackBasedNeighbors)
@@ -2321,18 +2379,20 @@ void UI::ShowCameraInfoDialog(Window& window) {
 						}
 						// Handle double-click to focus on the neighbor camera
 						if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-							// Select and focus on the neighbor camera
-							window.selectionType = Window::SEL_CAMERA;
 							const MVS::IIndex selectionIdx = scene.ImageIdxMVS2Viewer(neighbor.ID);
-							window.SetSelectionId(selectionIdx);
-							window.selectedNeighborCamera = NO_ID;
-							// Clear point selection when switching camera
-							if (useTrackBasedNeighbors)
-								window.GetSelectionController().clearSelection();
-							window.GetCamera().SetCameraViewMode(selectionIdx);
-							window.GetRenderer().UploadSelection(window);
-							ImGui::SetWindowFocus(nullptr); // Defocus dialog window
-							window.RequestRedraw();
+							if (selectionIdx != NO_ID) {
+								// Select and focus on the neighbor camera
+								window.selectionType = Window::SEL_CAMERA;
+								window.SetSelectionId(selectionIdx);
+								window.selectedNeighborCamera = NO_ID;
+								// Clear point selection when switching camera
+								if (useTrackBasedNeighbors)
+									window.GetSelectionController().clearSelection();
+								window.GetCamera().SetCameraViewMode(selectionIdx);
+								window.GetRenderer().UploadSelection(window);
+								ImGui::SetWindowFocus(nullptr); // Defocus dialog window
+								window.RequestRedraw();
+							}
 						}
 						// Fill in the other columns with data
 						ImGui::TableSetColumnIndex(1);
@@ -2452,7 +2512,11 @@ void UI::ShowSelectionDialog(Window& window) {
 					matchingCams.emplace_back(static_cast<IDX>(i), fileName);
 			}
 			const float listH = MINF(140.f * window.GetUIScale(), ImGui::GetTextLineHeightWithSpacing() * (matchingCams.size() + 1));
+			#if IMGUI_VERSION_NUM >= 19000
+			if (ImGui::BeginChild("##CameraMatchList", ImVec2(0.f, MAXF(listH, 36.f)), ImGuiChildFlags_Borders)) {
+			#else
 			if (ImGui::BeginChild("##CameraMatchList", ImVec2(0.f, MAXF(listH, 36.f)), true)) {
+			#endif
 				ImGuiListClipper clipper;
 				clipper.Begin(static_cast<int>(matchingCams.size()));
 				while (clipper.Step()) {
@@ -2535,6 +2599,7 @@ void UI::ShowSelectionDialog(Window& window) {
 				window.selectionPoints[0] = imageData.camera.C;
 			} break;
 			}
+			window.selectedNeighborCamera = NO_ID;
 			window.selectionTime = glfwGetTime();
 
 			// Update renderer and request redraw
@@ -2548,7 +2613,7 @@ void UI::ShowSelectionDialog(Window& window) {
 		ImGui::EndDisabled();
 
 		ImGui::SameLine();
-		if (ImGui::Button("Cancel", ImVec2(120, 0))) {
+		if (ImGui::Button("Cancel", ImVec2(120.f * window.GetUIScale(), 0))) {
 			showSelectionDialog = false;
 			ImGui::CloseCurrentPopup();
 		}
@@ -2828,7 +2893,11 @@ void UI::ShowMeshControls(Window& window) {
 			};
 			if (useClip) {
 				const float childH = MINF(180.f * window.GetUIScale(), ImGui::GetTextLineHeightWithSpacing() * (items.size() + 1));
+				#if IMGUI_VERSION_NUM >= 19000
+				if (ImGui::BeginChild("##SubMeshList", ImVec2(0, MAXF(childH, 40.f)), ImGuiChildFlags_Borders)) {
+				#else
 				if (ImGui::BeginChild("##SubMeshList", ImVec2(0, MAXF(childH, 40.f)), true)) {
+				#endif
 					ImGuiListClipper clipper;
 					clipper.Begin(static_cast<int>(items.size()));
 					while (clipper.Step())
@@ -3043,8 +3112,6 @@ void UI::RecordLog(const String& msg)
 			cur = nl ? (nl + 1) : end;
 		}
 		++logVersion;
-		if (consoleAutoScroll)
-			consoleScrollToBottom = true;
 	}
 	Window::RequestRedraw();
 }
@@ -3061,10 +3128,13 @@ bool UI::NeedsPeriodicRedraw() const {
 	return showMainMenu || ImGui::IsAnyItemActive() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
 }
 
-bool UI::HasOpenOverlayOrDialog() const {
+bool UI::HasOpenOverlayOrDialog(const Scene& scene) const {
+	const Scene::Layer* activeLayer = scene.GetActiveLayer();
+	const bool pointConfidenceVisible = showPointConfidenceFilter && activeLayer != NULL && activeLayer->HasPointConfidence();
 	return showAboutDialog || showHelpDialog || showExportDialog || showSavePromptDialog ||
 		showSceneInfo || showCameraInfoDialog || showCameraControls || showSelectionDialog ||
 		showRenderSettings || showBoundingBoxControls || showLayersPanel || showPointObservations ||
+		pointConfidenceVisible ||
 		showEstimateROIWorkflow || showDensifyWorkflow || showReconstructWorkflow ||
 		showRefineWorkflow || showTextureWorkflow || showBatchWorkflow ||
 		showMainMenu || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
@@ -3073,18 +3143,29 @@ bool UI::HasOpenOverlayOrDialog() const {
 void UI::HandleGlobalKeys(Window& window) {
 	// Handle UI-specific escape behavior for closing dialogs and defocusing
 	if (ImGui::IsKeyReleased(ImGuiKey_Escape)) {
+		// Ignore Escape release if it was already consumed on press by camera/selection/bbox controls
+		if (window.ConsumeEscapeHandledOnPress())
+			return;
 		// If camera in view mode, exit camera view
 		if (window.GetCamera().IsCameraViewMode()) {
 			window.GetCamera().DisableCameraViewMode();
 			return;
 		}
-		// If any dialog is open, close it
+		// Close modal dialogs before non-modal panels
+		if (showSavePromptDialog) {
+			showSavePromptDialog = false;
+			return;
+		}
 		if (showAboutDialog) {
 			showAboutDialog = false;
 			return;
 		}
 		if (showHelpDialog) {
 			showHelpDialog = false;
+			return;
+		}
+		if (showSelectionDialog) {
+			showSelectionDialog = false;
 			return;
 		}
 		if (showExportDialog) {
@@ -3101,10 +3182,6 @@ void UI::HandleGlobalKeys(Window& window) {
 		}
 		if (showCameraControls) {
 			showCameraControls = false;
-			return;
-		}
-		if (showSelectionDialog) {
-			showSelectionDialog = false;
 			return;
 		}
 		if (showRenderSettings) {
@@ -3149,16 +3226,6 @@ void UI::HandleGlobalKeys(Window& window) {
 		}
 		if (showPointObservations) {
 			showPointObservations = false;
-			return;
-		}
-		if (showSavePromptDialog) {
-			showSavePromptDialog = false;
-			return;
-		}
-
-		// If any popup is open, close it
-		if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) {
-			ImGui::CloseCurrentPopup();
 			return;
 		}
 
@@ -4016,15 +4083,15 @@ bool UI::ShowSaveImageDialog(String& filename) {
 String UI::GetUserConfigFolder() {
 	std::string base;
 	#ifdef _WIN32
-	if (const char* appData = std::getenv("APPDATA"))
+	if (const char* appData = std::getenv("APPDATA"); appData && *appData)
 		base = std::string(appData) + "\\OpenMVS\\";
 	#elif defined(__APPLE__)
-	if (const char* home = std::getenv("HOME"))
+	if (const char* home = std::getenv("HOME"); home && *home)
 		base = std::string(home) + "/Library/Application Support/OpenMVS/";
 	#else
-	if (const char* xdg = std::getenv("XDG_CONFIG_HOME"))
+	if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg)
 		base = std::string(xdg) + "/openMVS/";
-	else if (const char* home = std::getenv("HOME"))
+	else if (const char* home = std::getenv("HOME"); home && *home)
 		base = std::string(home) + "/.config/openMVS/";
 	#endif
 	if (base.empty())

@@ -12,9 +12,12 @@ uniform float nearPlane = 0.1;
 uniform float farPlane = 1000.0;
 uniform bool isOrtho = false;
 
+uniform vec2 uvMin = vec2(0.0);
+uniform vec2 uvMax = vec2(1.0);
+
 float LinearizeDepth(float depth) {
     if (isOrtho)
-        return mix(nearPlane, farPlane, depth);
+        return depth * max(farPlane - nearPlane, 1e-4) + 1e-3;
     float zNdc = depth * 2.0 - 1.0;
     return (2.0 * nearPlane * farPlane) / max(farPlane + nearPlane - zNdc * (farPlane - nearPlane), 1e-6);
 }
@@ -39,7 +42,7 @@ void main() {
     float response = 0.0;
     int validNeighbors = 0;
     for (int i = 0; i < 8; ++i) {
-        vec2 uv = vTexCoord + offsets[i] * texelSize * radius;
+        vec2 uv = clamp(vTexCoord + offsets[i] * texelSize * radius, uvMin, uvMax);
         float nd = texture(depthTex, uv).r;
         if (nd < 0.99999) {
             float nLog = log2(max(LinearizeDepth(nd), 1e-6));

@@ -95,11 +95,14 @@ private:
 	std::deque<String> logBuffer;
 	std::mutex logMutex;
 	uint64_t logVersion;
+	uint64_t consoleSyncedVersion;
+	std::vector<String> consoleLogLines;
 	uint64_t filteredLogVersion;
 	std::vector<size_t> filteredLogIndices;
 	ImGuiTextFilter consoleFilter;
 	bool consoleAutoScroll;
 	bool consoleScrollToBottom;
+	bool consoleWasAtBottom;
 
 	// Statistics
 	double deltaTime;
@@ -167,7 +170,7 @@ public:
 	bool WantCaptureMouse() const;
 	bool WantCaptureKeyboard() const;
 	bool NeedsPeriodicRedraw() const;
-	bool HasOpenOverlayOrDialog() const;
+	bool HasOpenOverlayOrDialog(const Scene& scene) const;
 	void HandleGlobalKeys(Window& window);
 
 	void UpdateFrameStats(double deltaTime, double renderTimeMs = 0.0);

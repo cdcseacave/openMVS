@@ -109,6 +109,7 @@ private:
 	int msaaSamples;
 	bool fpsMouseCaptured;
 	bool pendingLODRefine;
+	bool escapeConsumedOnPress;
 
 public:
 	// Selection state
@@ -165,7 +166,7 @@ public:
 	CompareMode compareMode;
 	float compareSplitPos; // divider position as a fraction of the window width (fixed at 0.5 in split mode)
 	bool compareSyncCameras; // move the cameras of both sides together
-	std::vector<bool> meshSubMeshVisible; // control visibility of individual sub-meshes (using unsigned char instead of bool for ImGui compatibility)
+	std::vector<bool> meshSubMeshVisible; // control visibility of individual sub-meshes
 	String pendingScreenshotPath;
 	bool pendingScreenshotIncludeUI;
 	bool pendingScreenshotQuit; // close the window once the pending screenshot has been saved
@@ -239,6 +240,7 @@ public:
 	void SetVSync(bool enable);
 	void SetFPSMouseCapture(bool capture);
 	bool IsInteracting() const;
+	bool ConsumeEscapeHandledOnPress() { const bool v = escapeConsumedOnPress; escapeConsumedOnPress = false; return v; }
 	int GetMSAASamples() const { return msaaSamples; }
 	void ConfirmClose(); // close without another unsaved-changes prompt
 	void RequestAttention(); // request window attention (flash in taskbar)

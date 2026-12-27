@@ -39,6 +39,8 @@ Camera::Camera()
 	: position(0, 0, 5)
 	, target(0, 0, 0)
 	, up(0, 1, 0)
+	, sceneCenter(0.f, 0.f, 0.f)
+	, sceneSize(1.f, 1.f, 1.f)
 	, sceneDistance(1.f)
 	, size(800, 600)
 	, fov(45.0)
@@ -80,12 +82,18 @@ void Camera::UpdateNearFar(const AABB3f& visibleBounds) {
 	}
 	const double sceneDiag = MAXF(static_cast<double>((bMax - bMin).norm()), 1e-3);
 	const double distToTarget = MAXF((target - position).norm(), sceneDiag * 1e-3);
+	if (orthographic) {
+		// Allow negative nearPlane in orthographic mode so close-ups inside bounds are not sliced
+		nearPlane = minZ - sceneDiag * 0.05;
+		farPlane = MAXF(maxZ + sceneDiag * 0.05, nearPlane + 1e-3);
+		return;
+	}
 	if (maxZ <= 0.0)
 		return; // Scene is entirely behind camera; leave planes unchanged
 
 	const double newFar = MAXF(maxZ + sceneDiag * 0.05, distToTarget * 2.0);
-	// Keep near tight when outside bounds, or safely clamped when inside/close
-	double newNear = minZ > sceneDiag * 1e-4 ? minZ * 0.9 : MAXF(distToTarget * 1e-3, sceneDiag * 1e-4);
+	// Keep near tight when outside bounds, and always <= 0.1 * distToTarget so zooming in never stalls
+	double newNear = MINF(minZ > sceneDiag * 1e-4 ? minZ * 0.8 : distToTarget * 1e-3, distToTarget * 0.1);
 	// Guarantee bounded depth ratio (<= 10000:1) to prevent Z-fighting in 24-bit depth buffers
 	newNear = MAXF(newNear, newFar * 1e-4);
 	newNear = MAXF(newNear, 1e-5);
@@ -101,14 +109,19 @@ void Camera::SetOrthographic(bool ortho) {
 }
 
 Eigen::Matrix3d Camera::GetRotationMatrix() const {
-	// Create camera rotation matrix
+	// Create camera rotation matrix with collinear-up fallback
 	Eigen::Vector3d viewDir = (target - position).normalized();
-	Eigen::Vector3d right = viewDir.cross(up).normalized();
-	Eigen::Vector3d up = right.cross(viewDir).normalized();
+	Eigen::Vector3d right = viewDir.cross(up);
+	if (right.squaredNorm() < 1e-12) {
+		const Eigen::Vector3d fallback = std::abs(viewDir.y()) < 0.9 ? Eigen::Vector3d::UnitY() : Eigen::Vector3d::UnitX();
+		right = viewDir.cross(fallback);
+	}
+	right.normalize();
+	Eigen::Vector3d orthoUp = right.cross(viewDir).normalized();
 
 	Eigen::Matrix3d rotation;
 	rotation.col(0) = right;
-	rotation.col(1) = up;
+	rotation.col(1) = orthoUp;
 	rotation.col(2) = -viewDir; // negative because OpenGL convention
 	return rotation;
 }
@@ -118,6 +131,7 @@ Eigen::Matrix4d Camera::GetViewMatrix() const {
 }
 
 Eigen::Matrix4d Camera::GetProjectionMatrix() const {
+	ASSERT(size.width > 0 && size.height > 0);
 	double aspect = static_cast<double>(size.width) / static_cast<double>(size.height);
 	if (orthographic) {
 		// Calculate orthographic bounds based on distance to target

@@ -48,11 +48,17 @@ inline uint32_t PackNormal_2_10_10_10_REV(const Point3f& n) {
 	return quant(n.x * inv) | (quant(n.y * inv) << 10) | (quant(n.z * inv) << 20);
 }
 
+inline Point3f ShiftPoint(const Point3& p, const Eigen::Vector3d& origin) {
+	if (origin.isZero(0.0))
+		return Point3f(p);
+	const Eigen::Vector3d shifted = Eigen::Vector3d(p) - origin;
+	return Point3f(shifted.cast<float>().eval());
+}
+
 inline Point3f ShiftPoint(const Point3f& p, const Eigen::Vector3d& origin) {
 	if (origin.isZero(0.0))
 		return p;
-	const Eigen::Vector3d shifted = Eigen::Vector3d(Point3(p)) - origin;
-	return Point3f(shifted.cast<float>().eval());
+	return ShiftPoint(Point3(p), origin);
 }
 
 // Compute vertex normals without cloning the mesh when only normals are missing.
@@ -98,14 +104,14 @@ Eigen::Matrix4d ComputeShiftedLookAt(const Camera& camera, const Eigen::Vector3d
 	return m;
 }
 
-std::array<Point3f, 4> ComputeCameraFrustumCorners(const MVS::Image& imageData, float depth) {
+std::array<Point3, 4> ComputeCameraFrustumCorners(const MVS::Image& imageData, float depth) {
 	Point3 imageCorners[4] = {
 		Point3(0, 0, depth),
 		Point3(imageData.width, 0, depth),
 		Point3(imageData.width, imageData.height, depth),
 		Point3(0, imageData.height, depth)
 	};
-	std::array<Point3f, 4> worldCorners;
+	std::array<Point3, 4> worldCorners;
 	for (int i = 0; i < 4; ++i)
 		worldCorners[i] = imageData.camera.TransformPointI2W(imageCorners[i]);
 	return worldCorners;
@@ -113,8 +119,8 @@ std::array<Point3f, 4> ComputeCameraFrustumCorners(const MVS::Image& imageData, 
 
 void AppendCameraGlyphLines(const MVS::Image& imageData, float depth, const Eigen::Vector3d& origin, std::vector<Point3f>& lines) {
 	if (!imageData.IsSpherical()) {
-		const Point3f center = ShiftPoint(Point3f(imageData.camera.C), origin);
-		const std::array<Point3f, 4> corners = ComputeCameraFrustumCorners(imageData, depth);
+		const Point3f center = ShiftPoint(imageData.camera.C, origin);
+		const std::array<Point3, 4> corners = ComputeCameraFrustumCorners(imageData, depth);
 		for (int j = 0; j < 4; ++j) {
 			lines.push_back(center);
 			lines.push_back(ShiftPoint(corners[j], origin));
@@ -132,8 +138,8 @@ void AppendCameraGlyphLines(const MVS::Image& imageData, float depth, const Eige
 		for (int k = 0; k <= SEGMENTS; ++k) {
 			const REAL angle = REAL(TWO_PI) * k / SEGMENTS;
 			const REAL s = SIN(angle) * radius, c = COS(angle) * radius;
-			const Point3f X = ShiftPoint(Point3f(Cast<float>(imageData.camera.TransformPointC2W(
-				circle == 0 ? Point3(s, 0, c) : (circle == 1 ? Point3(0, s, c) : Point3(c, s, 0))))), origin);
+			const Point3f X = ShiftPoint(imageData.camera.TransformPointC2W(
+				circle == 0 ? Point3(s, 0, c) : (circle == 1 ? Point3(0, s, c) : Point3(c, s, 0))), origin);
 			if (k > 0) {
 				lines.push_back(prev);
 				lines.push_back(X);
@@ -156,9 +162,9 @@ uint32_t CreateCameraFrustumGeometry(
 	size_t baseIndex)
 {
 	ASSERT(baseIndex == vertices.size() / 3);
-	const Point3f center = ShiftPoint(Point3f(imageData.camera.C), origin);
+	const Point3f center = ShiftPoint(imageData.camera.C, origin);
 	vertices.insert(vertices.end(), { center.x, center.y, center.z });
-	colors.insert(colors.end(), { centerColor.c2, centerColor.c1, centerColor.c0 });
+	colors.insert(colors.end(), { centerColor.r, centerColor.g, centerColor.b });
 
 	uint32_t numIndices = 0;
 	if (imageData.IsSpherical()) {
@@ -167,14 +173,14 @@ uint32_t CreateCameraFrustumGeometry(
 		for (const Point3f& X : lines) {
 			indices.push_back(static_cast<uint32_t>(vertices.size() / 3));
 			vertices.insert(vertices.end(), { X.x, X.y, X.z });
-			colors.insert(colors.end(), { frustumColor.c2, frustumColor.c1, frustumColor.c0 });
+			colors.insert(colors.end(), { frustumColor.r, frustumColor.g, frustumColor.b });
 		}
 		numIndices += static_cast<uint32_t>(lines.size());
 	} else {
-		for (const Point3f& wc : ComputeCameraFrustumCorners(imageData, depth)) {
+		for (const Point3& wc : ComputeCameraFrustumCorners(imageData, depth)) {
 			const Point3f s = ShiftPoint(wc, origin);
 			vertices.insert(vertices.end(), { s.x, s.y, s.z });
-			colors.insert(colors.end(), { frustumColor.c2, frustumColor.c1, frustumColor.c0 });
+			colors.insert(colors.end(), { frustumColor.r, frustumColor.g, frustumColor.b });
 		}
 		for (int j = 0; j < 4; ++j) {
 			indices.push_back(static_cast<uint32_t>(baseIndex));
@@ -191,11 +197,11 @@ uint32_t CreateCameraFrustumGeometry(
 
 	const uint32_t lookAtIndex = static_cast<uint32_t>(vertices.size() / 3);
 	const Point2 pp = imageData.camera.GetPrincipalPoint();
-	const Point3f worldPP = ShiftPoint(Point3f(imageData.camera.TransformPointI2W(Point3(pp.x, pp.y, depth))), origin);
+	const Point3f worldPP = ShiftPoint(imageData.camera.TransformPointI2W(Point3(pp.x, pp.y, depth)), origin);
 	vertices.insert(vertices.end(), { worldPP.x, worldPP.y, worldPP.z });
 	colors.insert(colors.end(), { 0.f, 1.f, 0.f });
 
-	const Point3f worldUp = ShiftPoint(Point3f(imageData.camera.TransformPointI2W(Point3(pp.x, pp.y - imageData.height * 0.25f, depth))), origin);
+	const Point3f worldUp = ShiftPoint(imageData.camera.TransformPointI2W(Point3(pp.x, pp.y - imageData.height * 0.25f, depth)), origin);
 	vertices.insert(vertices.end(), { worldUp.x, worldUp.y, worldUp.z });
 	colors.insert(colors.end(), { 0.f, 0.f, 1.f });
 
@@ -262,6 +268,7 @@ Renderer::Renderer() {
 }
 
 Renderer::~Renderer() {
+	Release();
 }
 
 bool Renderer::Initialize() {
@@ -331,9 +338,12 @@ void Renderer::Reset() {
 		selectedFacesEBO->AllocateBuffer(0);
 }
 
-bool Renderer::HasPointCloud() const {
+bool Renderer::HasVisiblePointCloud(const Scene& sceneController) const {
 	for (uint32_t id : layerOrder) {
-		auto it = layerResources.find(id);
+		const Scene::Layer* layer = sceneController.GetLayerByID(id);
+		if (!layer || !layer->visible)
+			continue;
+		const auto it = layerResources.find(id);
 		if (it != layerResources.end() && it->second.pointCount > 0)
 			return true;
 	}
@@ -396,11 +406,22 @@ void Renderer::UploadLayerPoints(LayerGPUResources& res, const MVS::PointCloud& 
 
 	// Build spatial grid chunks for large clouds so frustum culling and interactive LOD stay fast
 	const bool useChunks = numPoints > POINT_CHUNK_THRESHOLD;
+	const bool shiftPositions = !sceneOrigin.isZero(0.0);
+	std::vector<Point3f> shiftedPoints;
+	if (useChunks || shiftPositions) {
+		shiftedPoints.resize(numPoints);
+		for (size_t i = 0; i < numPoints; ++i)
+			shiftedPoints[i] = ShiftPoint(pointcloud.points[i], sceneOrigin);
+	}
+	const auto getShiftedPoint = [&](size_t idx) -> const Point3f& {
+		return shiftedPoints.empty() ? pointcloud.points[idx] : shiftedPoints[idx];
+	};
+
 	std::vector<uint32_t> order;
 	if (useChunks) {
 		AABB3f fullBounds(true);
-		for (const Point3f& p : pointcloud.points)
-			fullBounds.InsertFull(ShiftPoint(p, sceneOrigin));
+		for (size_t i = 0; i < numPoints; ++i)
+			fullBounds.InsertFull(shiftedPoints[i]);
 		const Point3f ext = fullBounds.GetSize();
 		const float maxExt = MAXF(MAXF(ext.x, ext.y), MAXF(ext.z, 1e-6f));
 		const int targetChunks = CLAMP(static_cast<int>(numPoints / 49152) + 1, 8, 512);
@@ -411,7 +432,7 @@ void Renderer::UploadLayerPoints(LayerGPUResources& res, const MVS::PointCloud& 
 		std::unordered_map<uint32_t, std::vector<uint32_t>> cells;
 		cells.reserve(static_cast<size_t>(gridDim * gridDim * gridDim));
 		for (size_t i = 0; i < numPoints; ++i) {
-			const Point3f sp = ShiftPoint(pointcloud.points[i], sceneOrigin);
+			const Point3f& sp = shiftedPoints[i];
 			const int ix = CLAMP(static_cast<int>((sp.x - fullBounds.ptMin.x()) * invCell), 0, gridDim - 1);
 			const int iy = CLAMP(static_cast<int>((sp.y - fullBounds.ptMin.y()) * invCell), 0, gridDim - 1);
 			const int iz = CLAMP(static_cast<int>((sp.z - fullBounds.ptMin.z()) * invCell), 0, gridDim - 1);
@@ -437,8 +458,7 @@ void Renderer::UploadLayerPoints(LayerGPUResources& res, const MVS::PointCloud& 
 			chunk.offset = order.size();
 			chunk.count = indices.size();
 			for (uint32_t origIdx : indices) {
-				const Point3f sp = ShiftPoint(pointcloud.points[origIdx], sceneOrigin);
-				chunk.bounds.InsertFull(sp);
+				chunk.bounds.InsertFull(shiftedPoints[origIdx]);
 				res.originalToChunkPoint[origIdx] = static_cast<uint32_t>(order.size());
 				order.push_back(origIdx);
 			}
@@ -449,23 +469,24 @@ void Renderer::UploadLayerPoints(LayerGPUResources& res, const MVS::PointCloud& 
 		PointChunk chunk;
 		chunk.offset = 0;
 		chunk.count = numPoints;
-		for (const Point3f& p : pointcloud.points)
-			chunk.bounds.InsertFull(ShiftPoint(p, sceneOrigin));
+		for (size_t i = 0; i < numPoints; ++i)
+			chunk.bounds.InsertFull(getShiftedPoint(i));
 		res.pointChunks.push_back(chunk);
 	}
 
-	// Upload positions (subtract sceneOrigin in double precision only when needed)
+	// Upload positions (reusing single shift pass above)
 	res.pointPosVBO = std::make_unique<VBO>(GL_ARRAY_BUFFER);
-	if (useChunks || !sceneOrigin.isZero(0.0)) {
+	if (useChunks) {
 		std::vector<float> posBuf(numPoints * 3);
 		for (size_t bi = 0; bi < numPoints; ++bi) {
-			const size_t src = useChunks ? order[bi] : bi;
-			const Point3f sp = ShiftPoint(pointcloud.points[src], sceneOrigin);
+			const Point3f& sp = shiftedPoints[order[bi]];
 			posBuf[bi * 3 + 0] = sp.x;
 			posBuf[bi * 3 + 1] = sp.y;
 			posBuf[bi * 3 + 2] = sp.z;
 		}
 		res.pointPosVBO->SetData(posBuf);
+	} else if (shiftPositions) {
+		res.pointPosVBO->SetData(shiftedPoints[0].ptr(), numPoints * 3);
 	} else {
 		res.pointPosVBO->SetData(pointcloud.points[0].ptr(), numPoints * 3);
 	}
@@ -744,13 +765,13 @@ void Renderer::UploadLayerCameras(LayerGPUResources& res, const MVS::Scene& scen
 			: layerColor;
 		if (displayDots) {
 			const uint32_t baseIdx = static_cast<uint32_t>(baseIndex);
-			const Point3f c = ShiftPoint(Point3f(img.camera.C), sceneOrigin);
+			const Point3f c = ShiftPoint(img.camera.C, sceneOrigin);
 			vertices.insert(vertices.end(), { c.x, c.y, c.z });
-			colors.insert(colors.end(), { camColor.c2, camColor.c1, camColor.c0 });
+			colors.insert(colors.end(), { camColor.r, camColor.g, camColor.b });
 			pointIndices.push_back(baseIdx);
 			if (showLookAt) {
 				const Point2 pp = img.camera.GetPrincipalPoint();
-				const Point3f wp = ShiftPoint(Point3f(img.camera.TransformPointI2W(Point3(pp.x, pp.y, depth))), sceneOrigin);
+				const Point3f wp = ShiftPoint(img.camera.TransformPointI2W(Point3(pp.x, pp.y, depth)), sceneOrigin);
 				vertices.insert(vertices.end(), { wp.x, wp.y, wp.z });
 				colors.insert(colors.end(), { 0.f, 1.f, 0.f });
 				lineIndices.push_back(baseIdx);
@@ -791,18 +812,23 @@ void Renderer::UploadLayerCameras(LayerGPUResources& res, const MVS::Scene& scen
 }
 
 void Renderer::SyncLayers(const Scene& sceneController, const Window& window, bool forceRebuild) {
-	// Establish a double-precision scene origin for georeferenced scenes (UTM/ECEF)
+	// Establish or update the double-precision scene origin for georeferenced scenes (UTM/ECEF)
 	AABB3f totalBounds(true);
 	for (const Scene::Layer& layer : sceneController.GetLayers()) {
-		if (!layer.bounds.IsEmpty())
-			totalBounds.Insert(layer.bounds);
+		if (!layer.renderBounds.IsEmpty())
+			totalBounds.Insert(layer.renderBounds);
 	}
-	if (forceRebuild || layerResources.empty()) {
-		Eigen::Vector3d center(0.0, 0.0, 0.0);
-		if (!totalBounds.IsEmpty())
-			center = totalBounds.GetCenter().cast<double>();
-		sceneOrigin = center.norm() > 1e3 ? center : Eigen::Vector3d::Zero();
+	const Eigen::Vector3d prevOrigin = sceneOrigin;
+	Eigen::Vector3d center(0.0, 0.0, 0.0);
+	if (!totalBounds.IsEmpty())
+		center = totalBounds.GetCenter().cast<double>();
+	const Eigen::Vector3d desiredOrigin = center.norm() > 1e3 ? center : Eigen::Vector3d::Zero();
+	if (forceRebuild || layerResources.empty() ||
+		(desiredOrigin.isZero(0.0) && !sceneOrigin.isZero(0.0)) ||
+		(!desiredOrigin.isZero(0.0) && (desiredOrigin - sceneOrigin).norm() > 1e3)) {
+		sceneOrigin = desiredOrigin;
 	}
+	const bool originChanged = !(sceneOrigin - prevOrigin).isZero(1e-6);
 
 	// Remove GPU resources for deleted layers
 	std::unordered_set<uint32_t> aliveIDs;
@@ -854,15 +880,10 @@ void Renderer::SyncLayers(const Scene& sceneController, const Window& window, bo
 	}
 
 	RebuildFlatSubMeshList();
-}
-
-void Renderer::UploadPointClouds(const Scene& sceneController, float /*normalLength*/) {
-	// Point normals are now instanced with a uniform length; sync layers if geometry changed
-	for (const Scene::Layer& layer : sceneController.GetLayers()) {
-		auto it = layerResources.find(layer.id);
-		if (it == layerResources.end())
-			continue;
-		it->second.confidenceWindow = layer.pointConfidence.ShaderWindow();
+	if (originChanged) {
+		if (const Scene::Layer* active = sceneController.GetActiveLayer())
+			UploadBounds(active->scene);
+		UploadSelection(window);
 	}
 }
 
@@ -997,6 +1018,7 @@ void Renderer::CreateBuffers() {
 	SetupGizmoBuffers();
 	selectedPointsEBO = std::make_unique<VBO>(GL_ELEMENT_ARRAY_BUFFER);
 	selectedFacesEBO = std::make_unique<VBO>(GL_ELEMENT_ARRAY_BUFFER);
+	GL_CHECK(glGenVertexArrays(1, &edlEmptyVAO));
 }
 
 void Renderer::SetupSelectionBuffers() {
@@ -1009,7 +1031,6 @@ void Renderer::SetupSelectionBuffers() {
 	selectionVAO->EnableAttribute(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
 	selectionVAO->SetAttributeDivisor(1, 1);
 	selectionVAO->Unbind();
-	GL_CHECK(glGenVertexArrays(1, &edlEmptyVAO));
 }
 
 void Renderer::SetupSelectionOverlayBuffers() {
@@ -1168,7 +1189,7 @@ void Renderer::UploadSelection(const Window& window) {
 			ASSERT(viewIdx < scene.images.size());
 			const MVS::Image& imageData = scene.images[viewIdx];
 			ASSERT(imageData.IsValid());
-			const Point3f c = ShiftPoint(Point3f(imageData.camera.C), sceneOrigin);
+			const Point3f c = ShiftPoint(imageData.camera.C, sceneOrigin);
 			selectionVertices.insert(selectionVertices.end(), { c.x, c.y, c.z, sp.x, sp.y, sp.z });
 		}
 	} else if (window.selectionType == Window::SEL_TRIANGLE) {
@@ -1254,6 +1275,7 @@ void Renderer::UploadBounds(const MVS::Scene& scene) {
 }
 
 void Renderer::BeginFrame(const Camera& camera, const Eigen::Vector4f& clearColor) {
+	lastFrameUsedLOD = false;
 	currentViewport = cv::Rect(0, 0, camera.GetSize().width, camera.GetSize().height);
 	GL_CHECK(glClearColor(clearColor.x(), clearColor.y(), clearColor.z(), clearColor.w()));
 	GL_CHECK(glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT));
@@ -1287,7 +1309,6 @@ void Renderer::SetLighting(const Eigen::Vector3f& direction, float intensity, co
 }
 
 void Renderer::RenderPointCloud(const Window& window) {
-	lastFrameUsedLOD = false;
 	const Scene& sceneController = window.GetScene();
 
 	// Gather frustum-visible chunks across visible layers in this pass
@@ -1352,15 +1373,27 @@ void Renderer::RenderPointCloudNormals(const Window& window) {
 		if (it == layerResources.end() || !it->second.hasPointNormals || !it->second.pointNormalsVAO)
 			continue;
 		const LayerGPUResources& res = it->second;
+		bool anyChunkVisible = res.pointChunks.empty();
+		for (const PointChunk& chunk : res.pointChunks) {
+			if (currentFrustum.Intersects(chunk.bounds)) {
+				anyChunkVisible = true;
+				break;
+			}
+		}
+		if (!anyChunkVisible)
+			continue;
 		if (!shaderBound) {
 			pointCloudNormalsShader->Use();
 			pointCloudNormalsShader->SetVector3("normalColor", Eigen::Vector3f(0.f, 1.f, 1.f));
 			pointCloudNormalsShader->SetFloat("normalLength", window.pointNormalLength);
 			shaderBound = true;
 		}
+		GLsizei instanceCount = static_cast<GLsizei>(res.pointCount);
+		if (window.IsInteracting() && res.pointCount > POINT_LOD_BUDGET)
+			instanceCount = static_cast<GLsizei>(POINT_LOD_BUDGET);
 		pointCloudNormalsShader->SetVector2("confidenceWindow", res.confidenceWindow);
 		res.pointNormalsVAO->Bind();
-		GL_CHECK(glDrawArraysInstanced(GL_LINES, 0, 2, static_cast<GLsizei>(res.pointCount)));
+		GL_CHECK(glDrawArraysInstanced(GL_LINES, 0, 2, instanceCount));
 		res.pointNormalsVAO->Unbind();
 	}
 }
@@ -1564,14 +1597,17 @@ void Renderer::RenderImageOverlays(const Window& window, bool bActiveLayerPass) 
 }
 
 void Renderer::RenderSelection(const Window& window) {
+	const float dpr = static_cast<float>(MAXF(window.GetDevicePixelRatio().x(), 1.0));
 	const Scene::Layer* activeLayer = window.GetScene().GetActiveLayer();
-	if (window.showPointCloud && window.selectionType == Window::SEL_POINT && activeLayer != nullptr && window.HasSelectionIds()) {
+	if (window.showPointCloud && window.selectionType == Window::SEL_POINT && activeLayer != nullptr && activeLayer->visible && window.HasSelectionIds()) {
 		const auto it = layerResources.find(activeLayer->id);
 		if (it != layerResources.end() && it->second.pointCount > 0 && it->second.pointVAO) {
 			const LayerGPUResources& res = it->second;
-			const float dpr = static_cast<float>(MAXF(window.GetDevicePixelRatio().x(), 1.0));
+			GL_CHECK(glEnable(GL_BLEND));
+			GL_CHECK(glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 			geometrySelectionShader->Use();
 			geometrySelectionShader->SetBool("useHighlight", true);
+			geometrySelectionShader->SetBool("useConfidenceFilter", true);
 			geometrySelectionShader->SetFloat("highlightOpacity", 0.8f);
 			geometrySelectionShader->SetVector3("highlightColor", Eigen::Vector3f(1.f, 0.f, 0.f));
 			geometrySelectionShader->SetFloat("pointSize", window.pointSize * 3.f * dpr);
@@ -1583,6 +1619,7 @@ void Renderer::RenderSelection(const Window& window) {
 					GL_CHECK(glDrawArrays(GL_POINTS, static_cast<GLint>(bufIdx), 1));
 			}
 			res.pointVAO->Unbind();
+			GL_CHECK(glDisable(GL_BLEND));
 		}
 	}
 
@@ -1595,16 +1632,16 @@ void Renderer::RenderSelection(const Window& window) {
 	selectionVAO->Bind();
 
 	if (window.selectionType == Window::SEL_POINT) {
-		selectionShader->SetFloat("lineWidth", MAXF(window.pointSize * 0.5f, 1.f));
+		selectionShader->SetFloat("lineWidth", MAXF(window.pointSize * 0.5f, 1.f) * dpr);
 		selectionShader->SetVector3("selectionColor", Eigen::Vector3f(1.f, 0.f, 0.f));
 	} else if (window.selectionType == Window::SEL_TRIANGLE) {
-		selectionShader->SetFloat("lineWidth", 2.f);
+		selectionShader->SetFloat("lineWidth", 2.f * dpr);
 		selectionShader->SetVector3("selectionColor", Eigen::Vector3f(1.f, 0.f, 0.f));
 	} else if (window.selectionType == Window::SEL_CAMERA) {
-		selectionShader->SetFloat("lineWidth", 1.f);
+		selectionShader->SetFloat("lineWidth", 1.f * dpr);
 		selectionShader->SetVector3("selectionColor", Eigen::Vector3f(0.f, 1.f, 1.f));
 	} else {
-		selectionShader->SetFloat("lineWidth", 1.f);
+		selectionShader->SetFloat("lineWidth", 1.f * dpr);
 		selectionShader->SetVector3("selectionColor", Eigen::Vector3f(1.f, 1.f, 0.f));
 	}
 
@@ -1614,7 +1651,7 @@ void Renderer::RenderSelection(const Window& window) {
 
 	const GLsizei neighborSegments = static_cast<GLsizei>(neighborSelectionPrimitiveCount / 2);
 	if (window.selectedNeighborCamera != NO_ID && neighborSegments > 0) {
-		selectionShader->SetFloat("lineWidth", 1.f);
+		selectionShader->SetFloat("lineWidth", 1.f * dpr);
 		selectionShader->SetVector3("selectionColor", Eigen::Vector3f(1.f, 0.f, 1.f));
 		selectionVBO->Bind();
 		const size_t baseByteOffset = selectionPrimitiveCount * 3 * sizeof(float);
@@ -1756,14 +1793,9 @@ void Renderer::RenderArcballGizmos(const Camera& camera, const class ArcballCont
 		return;
 	const Eigen::Vector3d targetShifted = camera.GetTarget() - sceneOrigin;
 	const double distance = (camera.GetPosition() - camera.GetTarget()).norm();
-	float gizmoRadius;
-	if (camera.IsOrthographic()) {
-		gizmoRadius = MINF(camera.GetSize().width, camera.GetSize().height) * 0.67f * 0.5f;
-	} else {
-		const float fov = static_cast<float>(D2R(camera.GetFOV()));
-		const float minSide = static_cast<float>(MINF(camera.GetSize().width, camera.GetSize().height));
-		gizmoRadius = static_cast<float>(distance) * TAN(fov / 2.f) * 0.67f * minSide / static_cast<float>(camera.GetSize().height);
-	}
+	const float fov = static_cast<float>(D2R(camera.GetFOV()));
+	const float minSide = static_cast<float>(MINF(camera.GetSize().width, camera.GetSize().height));
+	const float gizmoRadius = static_cast<float>(distance) * TAN(fov / 2.f) * 0.67f * minSide / static_cast<float>(MAXF(camera.GetSize().height, 1));
 
 	const float opacity = controls.getGizmosActive() ? 1.f : 0.6f;
 	const Eigen::Vector3f colors[3] = {
@@ -1918,16 +1950,16 @@ void Renderer::RenderSelectedGeometry(const Window& window) {
 	if (!sc.hasSelection())
 		return;
 	const Scene::Layer* activeLayer = window.GetScene().GetActiveLayer();
-	if (!activeLayer)
+	if (!activeLayer || !activeLayer->visible)
 		return;
 	const auto it = layerResources.find(activeLayer->id);
 	if (it == layerResources.end())
 		return;
 	const LayerGPUResources& res = it->second;
 
-	size_t subMeshHash = 0;
+	size_t subMeshHash = window.meshSubMeshVisible.size();
 	for (bool vis : window.meshSubMeshVisible)
-		subMeshHash = subMeshHash * 131 + (vis ? 1u : 0u);
+		subMeshHash = subMeshHash * 131 + (vis ? 1u : 2u);
 	if (selectedGeomRevision != sc.getSelectionRevision() || selectedGeomLayerID != activeLayer->id || selectedSubMeshMaskHash != subMeshHash)
 		BuildSelectionEBOs(window, res, activeLayer->id, subMeshHash);
 
@@ -1940,16 +1972,19 @@ void Renderer::RenderSelectedGeometry(const Window& window) {
 
 	const float dpr = static_cast<float>(MAXF(window.GetDevicePixelRatio().x(), 1.0));
 	if (window.showPointCloud && selectedPointsDrawCount > 0 && res.pointVAO) {
+		geometrySelectionShader->SetBool("useConfidenceFilter", true);
 		geometrySelectionShader->SetFloat("pointSize", window.pointSize * 2.5f * dpr);
 		geometrySelectionShader->SetVector2("confidenceWindow", res.confidenceWindow);
 		res.pointVAO->Bind();
 		selectedPointsEBO->Bind();
 		GL_CHECK(glDrawElements(GL_POINTS, static_cast<GLsizei>(selectedPointsDrawCount), GL_UNSIGNED_INT, nullptr));
+		GL_CHECK(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0));
 		res.pointVAO->Unbind();
 	}
 
 	if (window.showMesh && selectedFacesIndexCount > 0 && res.meshVAO) {
-		geometrySelectionShader->SetVector2("confidenceWindow", PointConfidenceFilter().ShaderWindow());
+		// Mesh location 1 holds packed normals (not confidence); disable confidence filtering
+		geometrySelectionShader->SetBool("useConfidenceFilter", false);
 		GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_LINE));
 		GL_CHECK(glEnable(GL_POLYGON_OFFSET_LINE));
 		GL_CHECK(glPolygonOffset(-1.f, -1.f));
@@ -1980,6 +2015,11 @@ void Renderer::ReleaseEDLBuffers() {
 }
 
 void Renderer::EnsureEDLBuckets(int width, int height, int samples) {
+	if (samples > 1) {
+		GLint maxSamples = 0;
+		glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+		samples = MINF(samples, maxSamples > 1 ? maxSamples : 0);
+	}
 	if (edlFBO != 0 && edlFBOSize.width == width && edlFBOSize.height == height && edlFBOSamples == samples)
 		return;
 	ReleaseEDLBuffers();
@@ -2037,10 +2077,14 @@ void Renderer::BeginEDLPass(const cv::Size& vpSize, const Eigen::Vector4f& clear
 	GL_CHECK(glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT));
 }
 
-void Renderer::EndEDLPassAndComposite(const Camera& camera, float strength) {
+void Renderer::EndEDLPassAndComposite(const Camera& camera, float strength,
+	const cv::Rect& dstRect, const Eigen::Vector2f& uvMin, const Eigen::Vector2f& uvMax)
+{
 	if (!edlFBO || !edlShader || edlFBOSize.width <= 0 || edlFBOSize.height <= 0)
 		return;
-	if (edlMSAARFBO) {
+	const bool useScissor = dstRect.width > 0 && dstRect.height > 0;
+	// Resolve MSAA once before the first composite pass (uvMin == 0 && uvMax.x > 0)
+	if (edlMSAARFBO && (!useScissor || dstRect.x == 0)) {
 		GL_CHECK(glBindFramebuffer(GL_READ_FRAMEBUFFER, edlMSAARFBO));
 		GL_CHECK(glBindFramebuffer(GL_DRAW_FRAMEBUFFER, edlFBO));
 		GL_CHECK(glBlitFramebuffer(0, 0, edlFBOSize.width, edlFBOSize.height,
@@ -2051,11 +2095,17 @@ void Renderer::EndEDLPassAndComposite(const Camera& camera, float strength) {
 	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, 0));
 	GL_CHECK(glViewport(0, 0, edlFBOSize.width, edlFBOSize.height));
 	currentViewport = cv::Rect(0, 0, edlFBOSize.width, edlFBOSize.height);
+	if (useScissor) {
+		GL_CHECK(glEnable(GL_SCISSOR_TEST));
+		GL_CHECK(glScissor(dstRect.x, dstRect.y, dstRect.width, dstRect.height));
+	}
 	GL_CHECK(glDisable(GL_DEPTH_TEST));
 	GL_CHECK(glDisable(GL_BLEND));
 
 	edlShader->Use();
 	edlShader->SetVector2("texelSize", Eigen::Vector2f(1.f / edlFBOSize.width, 1.f / edlFBOSize.height));
+	edlShader->SetVector2("uvMin", uvMin);
+	edlShader->SetVector2("uvMax", uvMax);
 	edlShader->SetFloat("edlStrength", strength);
 	edlShader->SetFloat("nearPlane", static_cast<float>(camera.GetNearPlane()));
 	edlShader->SetFloat("farPlane", static_cast<float>(camera.GetFarPlane()));
@@ -2070,6 +2120,8 @@ void Renderer::EndEDLPassAndComposite(const Camera& camera, float strength) {
 	GL_CHECK(glDrawArrays(GL_TRIANGLES, 0, 3));
 	GL_CHECK(glBindVertexArray(0));
 
+	if (useScissor)
+		GL_CHECK(glDisable(GL_SCISSOR_TEST));
 	GL_CHECK(glActiveTexture(GL_TEXTURE0));
 	GL_CHECK(glEnable(GL_DEPTH_TEST));
 }
@@ -2152,6 +2204,20 @@ Renderer::PickResult Renderer::PickPrimitiveAt(const Point2f& screenPos, int rad
 
 	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, pickFBO));
 	GL_CHECK(glViewport(0, 0, winSize, winSize));
+	const bool swipeScissor = window.compareMode == Window::COMPARE_SWIPE;
+	if (swipeScissor) {
+		const int splitX = window.GetCompareSplitX();
+		const int minWinX = static_cast<int>(std::floor(glCursorX)) - half;
+		const int scX = cursorSide == 0 ? 0 : CLAMP(splitX - minWinX, 0, winSize);
+		const int scW = cursorSide == 0 ? CLAMP(splitX - minWinX, 0, winSize) : (winSize - scX);
+		if (scW <= 0) {
+			GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+			GL_CHECK(glViewport(0, 0, fullSize.width, fullSize.height));
+			return {};
+		}
+		GL_CHECK(glEnable(GL_SCISSOR_TEST));
+		GL_CHECK(glScissor(scX, 0, scW, winSize));
+	}
 	const GLuint clearID = NO_ID;
 	GL_CHECK(glClearBufferuiv(GL_COLOR, 0, &clearID));
 	GL_CHECK(glClear(GL_DEPTH_BUFFER_BIT));
@@ -2199,8 +2265,10 @@ Renderer::PickResult Renderer::PickPrimitiveAt(const Point2f& screenPos, int rad
 
 	if (window.showPointCloud) {
 		const float dpr = static_cast<float>(MAXF(window.GetDevicePixelRatio().x(), 1.0));
+		const float effectivePointSize = window.pointSize * dpr;
+		const bool cullPointChunks = effectivePointSize <= 2.f;
 		pickerPointsShader->Use();
-		pickerPointsShader->SetFloat("pointSize", window.pointSize * dpr);
+		pickerPointsShader->SetFloat("pointSize", effectivePointSize);
 		for (uint32_t id : layerOrder) {
 			const Scene::Layer* layer = scene.GetLayerByID(id);
 			if (!layer || !layer->visible)
@@ -2215,7 +2283,7 @@ Renderer::PickResult Renderer::PickPrimitiveAt(const Point2f& screenPos, int rad
 			pickerPointsShader->SetUInt("uBaseID", nextID);
 			res.pointVAO->Bind();
 			for (const PointChunk& chunk : res.pointChunks) {
-				if (!pickFrustum.Intersects(chunk.bounds))
+				if (cullPointChunks && !pickFrustum.Intersects(chunk.bounds))
 					continue;
 				GL_CHECK(glDrawArrays(GL_POINTS, static_cast<GLint>(chunk.offset), static_cast<GLsizei>(chunk.count)));
 			}
@@ -2233,6 +2301,8 @@ Renderer::PickResult Renderer::PickPrimitiveAt(const Point2f& screenPos, int rad
 	GL_CHECK(glReadPixels(0, 0, winSize, winSize, GL_RED_INTEGER, GL_UNSIGNED_INT, idBuf.data()));
 	GL_CHECK(glReadPixels(0, 0, winSize, winSize, GL_DEPTH_COMPONENT, GL_FLOAT, depthBuf.data()));
 
+	if (swipeScissor)
+		GL_CHECK(glDisable(GL_SCISSOR_TEST));
 	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, 0));
 	GL_CHECK(glViewport(0, 0, fullSize.width, fullSize.height));
 	UpdateViewProjection(window.GetCamera());

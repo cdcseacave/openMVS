@@ -26,7 +26,9 @@ void main() {
     }
 
     vec3 V = normalize(viewDir);
-    vec3 N = flatShading ? normalize(cross(dFdx(fragPos), dFdy(fragPos))) : normalize(normal);
+    vec3 rawN = flatShading ? cross(dFdx(fragPos), dFdy(fragPos)) : normal;
+    float nLen = length(rawN);
+    vec3 N = nLen > 1e-12 ? (rawN / nLen) : V;
 
     bool isBackFace = dot(N, V) < 0.0;
     if (isBackFace)
@@ -37,10 +39,8 @@ void main() {
     float diffScale = isBackFace ? 0.55 : 0.85;
     float specScale = isBackFace ? 0.0 : 0.18;
 
-    vec3 L = V; // Headlamp aligned with view direction for consistent inspection
-    vec3 H = normalize(L + V);
-    float diff = max(dot(N, L), 0.0);
-    float spec = pow(max(dot(N, H), 0.0), 32.0);
+    float diff = max(dot(N, V), 0.0);
+    float spec = pow(diff, 32.0);
 
     vec3 baseColor = isBackFace ? mix(meshColor, vec3(0.55, 0.62, 0.72), 0.35) : meshColor;
     vec3 ambient = ambScale * ambientColor;

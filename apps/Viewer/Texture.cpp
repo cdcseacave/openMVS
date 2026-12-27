@@ -110,6 +110,8 @@ bool Texture::Create(cv::InputArray img, bool genMipmaps, bool srgb) {
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, texID));
 
 	GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
+	if (!image.isContinuous() && (image.step % image.elemSize() != 0))
+		image = image.clone();
 	const int rowStrideElems = static_cast<int>(image.step / image.elemSize());
 	const bool nonContiguous = !image.isContinuous() && rowStrideElems != width;
 	if (nonContiguous)
@@ -122,26 +124,35 @@ bool Texture::Create(cv::InputArray img, bool genMipmaps, bool srgb) {
 		GL_CHECK(glGenerateMipmap(GL_TEXTURE_2D));
 		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR));
 		// Apply anisotropic filtering when supported (major sharpness gain at oblique angles)
+		#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+		#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+		#endif
+		#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+		#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+		#endif
 		static int s_anisoChecked = 0;
 		static float s_maxAniso = 0.f;
 		if (s_anisoChecked == 0) {
 			s_anisoChecked = 1;
+			#ifdef GLAD_GL_VERSION_4_6
 			if (GLAD_GL_VERSION_4_6) {
 				glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &s_maxAniso);
-			} else {
+			} else
+			#endif
+			{
 				GLint numExt = 0;
 				glGetIntegerv(GL_NUM_EXTENSIONS, &numExt);
 				for (GLint i = 0; i < numExt; ++i) {
 					const char* ext = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
 					if (ext && strcmp(ext, "GL_EXT_texture_filter_anisotropic") == 0) {
-						glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &s_maxAniso);
+						glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &s_maxAniso);
 						break;
 					}
 				}
 			}
 		}
 		if (s_maxAniso > 1.f)
-			GL_CHECK(glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, MINF(16.f, s_maxAniso)));
+			GL_CHECK(glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, MINF(16.f, s_maxAniso)));
 	} else {
 		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
 	}

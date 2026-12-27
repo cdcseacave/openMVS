@@ -39,17 +39,18 @@ void main() {
     float w1 = max(clip1.w, 1e-6);
     vec2 ndc0 = clip0.xy / w0;
     vec2 ndc1 = clip1.xy / w1;
-    vec2 segment = ndc1 - ndc0;
-    float segLen = length(segment);
-    if (segLen <= 1e-6 || viewportSize.x <= 0.0 || viewportSize.y <= 0.0) {
+    vec2 segPx = (ndc1 - ndc0) * (viewportSize * 0.5);
+    float segLen = length(segPx);
+    if (segLen <= 1e-4 || viewportSize.x <= 0.0 || viewportSize.y <= 0.0) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
     }
 
-    vec2 dir = segment / segLen;
-    vec2 perp = vec2(-dir.y, dir.x);
+    // Compute perpendicular offset in pixel space so thickness is uniform across aspect ratios
+    vec2 dirPx = segPx / segLen;
+    vec2 perpPx = vec2(-dirPx.y, dirPx.x);
     float halfWidth = max(0.5, lineWidth * 0.5);
-    vec2 ndcOffset = (perp * halfWidth / viewportSize) * 2.0;
+    vec2 ndcOffset = (perpPx * halfWidth * 2.0) / viewportSize;
 
     // Triangle strip vertices: 0=(start,+), 1=(start,-), 2=(end,+), 3=(end,-)
     bool isEnd = (gl_VertexID & 2) != 0;

@@ -364,7 +364,7 @@ bool SelectionController::BuildSelectionQuery(const Camera& camera, SelectionQue
 	if (vpSize.width <= 0 || vpSize.height <= 0)
 		return false;
 
-	query.viewProj = (camera.GetProjectionMatrix() * camera.GetViewMatrix()).cast<float>();
+	query.viewProj = camera.GetProjectionMatrix() * camera.GetViewMatrix();
 	query.mode = currentMode;
 	query.aspectRatio = static_cast<float>(vpSize.width) / static_cast<float>(vpSize.height);
 	query.circleCenter = selectionStart.cast<float>();
@@ -403,15 +403,16 @@ bool SelectionController::BuildSelectionQuery(const Camera& camera, SelectionQue
 }
 
 bool SelectionController::SelectionQuery::Contains(const Point3f& worldPoint) const {
-	// Transform to clip space and reject points behind the camera or outside the clip volume
-	const Eigen::Vector4f clip = viewProj * Eigen::Vector4f(worldPoint.x, worldPoint.y, worldPoint.z, 1.f);
-	if (clip.w() <= 1e-6f)
+	// Transform in double precision to preserve accuracy on georeferenced (UTM/ECEF) coordinates
+	const Eigen::Vector4d wp = Eigen::Vector3d(Point3(worldPoint)).homogeneous();
+	const Eigen::Vector4d clip = viewProj * wp;
+	if (clip.w() <= 1e-6)
 		return false;
 	if (ABS(clip.x()) > clip.w() || ABS(clip.y()) > clip.w() || ABS(clip.z()) > clip.w())
 		return false;
 
-	const float invW = 1.f / clip.w();
-	const Eigen::Vector2f ndc(clip.x() * invW, clip.y() * invW);
+	const double invW = 1.0 / clip.w();
+	const Eigen::Vector2f ndc(static_cast<float>(clip.x() * invW), static_cast<float>(clip.y() * invW));
 
 	switch (mode) {
 	case MODE_BOX:
@@ -509,7 +510,10 @@ void SelectionController::generateCircleVertices(const Eigen::Vector2d& center, 
 		return;
 
 	// Calculate aspect ratio to make circle appear round
-	const double aspectRatio = static_cast<double>(camera.GetSize().width) / static_cast<double>(camera.GetSize().height);
+	const cv::Size vpSize = camera.GetSize();
+	if (vpSize.width <= 0 || vpSize.height <= 0)
+		return;
+	const double aspectRatio = static_cast<double>(vpSize.width) / static_cast<double>(vpSize.height);
 
 	// Generate circle vertices
 	const int numSegments = 64; // Number of segments for the circle

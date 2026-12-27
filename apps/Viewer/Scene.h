@@ -52,7 +52,8 @@ public:
 		Point3f cameraColor{1.f, 1.f, 0.f};
 		MVS::Scene scene;
 		ImageArr images; // valid scene photos for this layer
-		AABB3f bounds{true};
+		AABB3f bounds{true}; // framing bounds (percentile-trimmed or ROI OBB)
+		AABB3f renderBounds{true}; // full non-percentile bounds (points, mesh, cameras, OBB) for near/far
 		Point3f sceneSize{0, 0, 0};
 		float sceneDistance{1.f};
 		PointConfidenceFilter pointConfidence; // range set by RefreshLayerState
@@ -195,8 +196,7 @@ public:
 		WF_DENSIFY,
 		WF_RECONSTRUCT,
 		WF_REFINE,
-		WF_TEXTURE,
-		WF_LOAD_LAYER
+		WF_TEXTURE
 	};
 	enum ExportGeometry {
 		EXPORT_ALL = 0,
@@ -211,6 +211,7 @@ public:
 	struct PendingLoadedLayer {
 		Layer layer;
 		bool makeActive{true};
+		bool ok{false};
 	};
 	SEACAVE::CriticalSection pendingLayersMutex;
 	std::vector<PendingLoadedLayer> pendingLoadedLayers;

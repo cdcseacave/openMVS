@@ -190,7 +190,7 @@ private:
 	// Precomputed selection query (hoists view-projection matrix & 2D bounds outside point/vertex loops)
 	struct SelectionQuery {
 		EIGEN_MAKE_ALIGNED_OPERATOR_NEW
-		Eigen::Matrix4f viewProj;
+		Eigen::Matrix4d viewProj;
 		SelectionMode mode;
 		Eigen::Vector2f boxMin, boxMax;
 		Eigen::Vector2f circleCenter;

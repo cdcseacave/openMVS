@@ -10,6 +10,7 @@ uniform vec3 highlightColor = vec3(1.0, 0.0, 0.0);
 uniform bool useHighlight = false;
 uniform float pointSize = 5.0;
 uniform vec2 confidenceWindow; // primitives with a confidence outside [x, y] are hidden
+uniform bool useConfidenceFilter = true;
 
 layout (std140) uniform ViewProjection {
     mat4 view;
@@ -19,7 +20,8 @@ layout (std140) uniform ViewProjection {
 };
 
 void main() {
-    gl_Position = aColor.a >= confidenceWindow.x && aColor.a <= confidenceWindow.y ? viewProjection * vec4(aPos, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
+    bool visible = !useConfidenceFilter || (aColor.a >= confidenceWindow.x && aColor.a <= confidenceWindow.y);
+    gl_Position = visible ? viewProjection * vec4(aPos, 1.0) : vec4(2.0, 2.0, 2.0, 1.0);
     FragColor = useHighlight ? highlightColor : aColor.rgb;
     gl_PointSize = pointSize;
 }
