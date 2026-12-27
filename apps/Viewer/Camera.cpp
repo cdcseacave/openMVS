@@ -81,22 +81,23 @@ void Camera::UpdateNearFar(const AABB3f& visibleBounds) {
 		maxZ = MAXF(maxZ, z);
 	}
 	const double sceneDiag = MAXF(static_cast<double>((bMax - bMin).norm()), 1e-3);
-	const double distToTarget = MAXF((target - position).norm(), sceneDiag * 1e-3);
+	// (the floor comes from the scene size without its outliers, which the full bounds contain)
+	const double distToTarget = MAXF((target - position).norm(), static_cast<double>(sceneSize.norm()) * 1e-3);
 	if (orthographic) {
 		// Allow negative nearPlane in orthographic mode so close-ups inside bounds are not sliced
-		nearPlane = minZ - sceneDiag * 0.05;
-		farPlane = MAXF(maxZ + sceneDiag * 0.05, nearPlane + 1e-3);
+		// (the range always holds the navigation gizmo around the target)
+		nearPlane = MINF(minZ - sceneDiag * 0.05, 0.0);
+		farPlane = MAXF(maxZ + sceneDiag * 0.05, distToTarget * 2.0);
 		return;
 	}
 	if (maxZ <= 0.0)
 		return; // Scene is entirely behind camera; leave planes unchanged
 
 	const double newFar = MAXF(maxZ + sceneDiag * 0.05, distToTarget * 2.0);
-	// Keep near tight when outside bounds, and always <= 0.1 * distToTarget so zooming in never stalls
-	double newNear = MINF(minZ > sceneDiag * 1e-4 ? minZ * 0.8 : distToTarget * 1e-3, distToTarget * 0.1);
-	// Guarantee bounded depth ratio (<= 10000:1) to prevent Z-fighting in 24-bit depth buffers
-	newNear = MAXF(newNear, newFar * 1e-4);
-	newNear = MAXF(newNear, 1e-5);
+	// Keep near tight when outside bounds, and the depth ratio <= 10000:1 against Z-fighting in 24-bit depth buffers
+	double newNear = MAXF(minZ > sceneDiag * 1e-4 ? minZ * 0.8 : distToTarget * 1e-3, newFar * 1e-4);
+	// but always <= 0.1 * distToTarget, so neither zooming in nor a far outlier point cuts the view target
+	newNear = MAXF(MINF(newNear, distToTarget * 0.1), 1e-5);
 	if (newNear < newFar) {
 		nearPlane = newNear;
 		farPlane = newFar;

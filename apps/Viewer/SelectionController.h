@@ -190,14 +190,14 @@ private:
 	// Precomputed selection query (hoists view-projection matrix & 2D bounds outside point/vertex loops)
 	struct SelectionQuery {
 		EIGEN_MAKE_ALIGNED_OPERATOR_NEW
-		Eigen::Matrix4d viewProj;
-		SelectionMode mode;
-		Eigen::Vector2f boxMin, boxMax;
-		Eigen::Vector2f circleCenter;
-		float circleRadiusSq;
-		float aspectRatio;
-		const std::vector<Eigen::Vector2d>* polygon;
-		Eigen::Vector2f polyMin, polyMax;
+		Eigen::Matrix4d viewProj{Eigen::Matrix4d::Identity()};
+		SelectionMode mode{MODE_BOX};
+		Eigen::Vector2f boxMin{0.f, 0.f}, boxMax{0.f, 0.f};
+		Eigen::Vector2f circleCenter{0.f, 0.f};
+		float circleRadiusSq{0.f};
+		float aspectRatio{1.f};
+		const std::vector<Eigen::Vector2d>* polygon{nullptr};
+		Eigen::Vector2f polyMin{0.f, 0.f}, polyMax{0.f, 0.f};
 
 		bool Contains(const Point3f& worldPoint) const;
 	};

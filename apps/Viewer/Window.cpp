@@ -583,8 +583,9 @@ void Window::Render() {
 			if (const Scene::Layer* active = GetScene().GetActiveLayer())
 				visibleBounds = active->renderBounds;
 		}
-		if (!camera.IsCameraViewMode())
-			camera.UpdateNearFar(visibleBounds);
+		// the frustums of the selected cameras are drawn enlarged and can leave the scene bounds
+		visibleBounds.Insert(renderer->GetSelectionBounds());
+		camera.UpdateNearFar(visibleBounds);
 		if (IsCompareEnabled() && !compareSyncCameras)
 			cameraB.UpdateNearFar(visibleBounds);
 	}

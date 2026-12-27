@@ -69,6 +69,7 @@ public:
 	bool Run(void*) {
 		const auto finish = [&](bool success) {
 			pScene->pendingImageLoads.fetch_sub(1);
+			glfwPostEmptyEvent(); // after the count: the woken main thread has to see this load finished
 			return success;
 		};
 		Scene::Layer* layer = pScene->GetLayerByID(layerID);
@@ -84,7 +85,6 @@ public:
 			return finish(false);
 		}
 		image.AssignImage(imageData.image);
-		glfwPostEmptyEvent();
 		return finish(true);
 	}
 	EVTLoadImage(Scene* _pScene, uint32_t _layerID, MVS::IIndex _idx, unsigned _nMaxResolution = 0) : Event(EVT_JOB), pScene(_pScene), layerID(_layerID), idx(_idx), nMaxResolution(_nMaxResolution) {}
@@ -1434,6 +1434,9 @@ void Scene::CheckWorkflowCompletion()
 
 void Scene::DrainPendingLoadedLayers()
 {
+	// Adding a layer moves the layer list, which an image load is still reading: the layers wait for it
+	if (HasPendingImageLoads())
+		return;
 	std::vector<PendingLoadedLayer> ready;
 	{
 		SEACAVE::Lock lock(pendingLayersMutex);
@@ -1756,7 +1759,7 @@ void Scene::ComputeTrackBasedNeighbors(const Layer& layer) const {
 		Point2fArr projs(0, 256);
 		const Point2f boundsA(refImage.GetSize());
 		FOREACH(view, scene.images) {
-			const TrackNeighborStats& stat = stats[view];
+			TrackNeighborStats& stat = stats[view];
 			if (stat.points == 0)
 				continue;
 			const MVS::Image& otherImage = scene.images[view];

@@ -526,15 +526,9 @@ void Renderer::UploadLayerPoints(LayerGPUResources& res, const MVS::PointCloud& 
 
 		res.pointNormalsVAO = std::make_unique<VAO>();
 		res.pointNormalsVAO->Bind();
-		res.pointPosVBO->Bind();
-		res.pointNormalsVAO->EnableAttribute(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
-		res.pointNormalsVAO->SetAttributeDivisor(0, 1);
-		res.pointColorVBO->Bind();
-		res.pointNormalsVAO->EnableAttribute(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4 * sizeof(uint8_t), (void*)0);
-		res.pointNormalsVAO->SetAttributeDivisor(1, 1);
-		res.pointNormalVBO->Bind();
-		res.pointNormalsVAO->EnableAttribute(2, 4, GL_INT_2_10_10_10_REV, GL_TRUE, sizeof(uint32_t), (void*)0);
-		res.pointNormalsVAO->SetAttributeDivisor(2, 1);
+		res.SetPointNormalsAttributes(0);
+		for (GLuint attribute = 0; attribute < 3; ++attribute)
+			res.pointNormalsVAO->SetAttributeDivisor(attribute, 1);
 		res.pointNormalsVAO->Unbind();
 	}
 }
@@ -1170,6 +1164,7 @@ void Renderer::SetupGizmoBuffers() {
 void Renderer::UploadSelection(const Window& window) {
 	selectionPrimitiveCount = 0;
 	neighborSelectionPrimitiveCount = 0;
+	selectionBounds.Reset();
 	if (!window.GetScene().IsOpen() || window.selectionType == Window::SEL_NA)
 		return;
 	const bool requiresSelectionIndex = window.selectionType == Window::SEL_POINT || window.selectionType == Window::SEL_CAMERA;
@@ -1249,6 +1244,8 @@ void Renderer::UploadSelection(const Window& window) {
 
 	if (!selectionVertices.empty())
 		selectionVBO->SetData(selectionVertices);
+	for (size_t i = 0; i < selectionVertices.size(); i += 3)
+		selectionBounds.InsertFull(Point3f(Point3(selectionVertices[i], selectionVertices[i+1], selectionVertices[i+2]) + Point3(sceneOrigin)));
 }
 
 void Renderer::UploadBounds(const MVS::Scene& scene) {
@@ -1308,10 +1305,24 @@ void Renderer::SetLighting(const Eigen::Vector3f& direction, float intensity, co
 	lightingUBO->Update(lightData);
 }
 
-void Renderer::RenderPointCloud(const Window& window) {
-	const Scene& sceneController = window.GetScene();
+// Point the instanced attributes of the normals VAO (bound) at the given point: OpenGL 3.3 has no
+// instanced draw with a first instance
+void Renderer::LayerGPUResources::SetPointNormalsAttributes(size_t firstPoint) const {
+	ASSERT(hasPointNormals && firstPoint < pointCount);
+	pointPosVBO->Bind();
+	pointNormalsVAO->EnableAttribute(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)(firstPoint * 3 * sizeof(float)));
+	pointColorVBO->Bind();
+	pointNormalsVAO->EnableAttribute(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4 * sizeof(uint8_t), (void*)(firstPoint * 4 * sizeof(uint8_t)));
+	pointNormalVBO->Bind();
+	pointNormalsVAO->EnableAttribute(2, 4, GL_INT_2_10_10_10_REV, GL_TRUE, sizeof(uint32_t), (void*)(firstPoint * sizeof(uint32_t)));
+}
 
-	// Gather frustum-visible chunks across visible layers in this pass
+// Fraction of every visible chunk to draw: below 1 only while interacting with more visible points
+// (over the visible layers of this pass) than the budget
+float Renderer::ComputePointLODFraction(const Window& window) const {
+	if (!window.IsInteracting())
+		return 1.f;
+	const Scene& sceneController = window.GetScene();
 	size_t totalVisiblePoints = 0;
 	for (uint32_t id : layerOrder) {
 		const Scene::Layer* layer = sceneController.GetLayerByID(id);
@@ -1324,14 +1335,15 @@ void Renderer::RenderPointCloud(const Window& window) {
 			if (currentFrustum.Intersects(chunk.bounds))
 				totalVisiblePoints += chunk.count;
 	}
-	if (totalVisiblePoints == 0)
-		return;
+	return totalVisiblePoints > POINT_LOD_BUDGET ?
+		static_cast<float>(POINT_LOD_BUDGET) / static_cast<float>(totalVisiblePoints) : 1.f;
+}
 
-	float lodFraction = 1.f;
-	if (window.IsInteracting() && totalVisiblePoints > POINT_LOD_BUDGET) {
-		lodFraction = static_cast<float>(POINT_LOD_BUDGET) / static_cast<float>(totalVisiblePoints);
+void Renderer::RenderPointCloud(const Window& window) {
+	const Scene& sceneController = window.GetScene();
+	const float lodFraction = ComputePointLODFraction(window);
+	if (lodFraction < 1.f)
 		lastFrameUsedLOD = true;
-	}
 
 	const float dpr = static_cast<float>(MAXF(window.GetDevicePixelRatio().x(), 1.0));
 	pointCloudShader->Use();
@@ -1353,10 +1365,7 @@ void Renderer::RenderPointCloud(const Window& window) {
 		for (const PointChunk& chunk : res.pointChunks) {
 			if (!currentFrustum.Intersects(chunk.bounds))
 				continue;
-			const GLsizei drawCount = lodFraction < 1.f
-				? MAXF(1, static_cast<GLsizei>(chunk.count * lodFraction))
-				: static_cast<GLsizei>(chunk.count);
-			GL_CHECK(glDrawArrays(GL_POINTS, static_cast<GLint>(chunk.offset), drawCount));
+			GL_CHECK(glDrawArrays(GL_POINTS, static_cast<GLint>(chunk.offset), chunk.GetDrawCount(lodFraction)));
 		}
 		res.pointVAO->Unbind();
 	}
@@ -1364,36 +1373,28 @@ void Renderer::RenderPointCloud(const Window& window) {
 
 void Renderer::RenderPointCloudNormals(const Window& window) {
 	const Scene& sceneController = window.GetScene();
-	bool shaderBound = false;
+	const float lodFraction = ComputePointLODFraction(window);
+	pointCloudNormalsShader->Use();
+	pointCloudNormalsShader->SetVector3("normalColor", Eigen::Vector3f(0.f, 1.f, 1.f));
+	pointCloudNormalsShader->SetFloat("normalLength", window.pointNormalLength);
 	for (uint32_t id : layerOrder) {
 		const Scene::Layer* layer = sceneController.GetLayerByID(id);
 		if (!layer || !layer->visible || !IsLayerInPass(id))
 			continue;
 		const auto it = layerResources.find(id);
-		if (it == layerResources.end() || !it->second.hasPointNormals || !it->second.pointNormalsVAO)
+		if (it == layerResources.end() || !it->second.hasPointNormals)
 			continue;
 		const LayerGPUResources& res = it->second;
-		bool anyChunkVisible = res.pointChunks.empty();
-		for (const PointChunk& chunk : res.pointChunks) {
-			if (currentFrustum.Intersects(chunk.bounds)) {
-				anyChunkVisible = true;
-				break;
-			}
-		}
-		if (!anyChunkVisible)
-			continue;
-		if (!shaderBound) {
-			pointCloudNormalsShader->Use();
-			pointCloudNormalsShader->SetVector3("normalColor", Eigen::Vector3f(0.f, 1.f, 1.f));
-			pointCloudNormalsShader->SetFloat("normalLength", window.pointNormalLength);
-			shaderBound = true;
-		}
-		GLsizei instanceCount = static_cast<GLsizei>(res.pointCount);
-		if (window.IsInteracting() && res.pointCount > POINT_LOD_BUDGET)
-			instanceCount = static_cast<GLsizei>(POINT_LOD_BUDGET);
 		pointCloudNormalsShader->SetVector2("confidenceWindow", res.confidenceWindow);
 		res.pointNormalsVAO->Bind();
-		GL_CHECK(glDrawArraysInstanced(GL_LINES, 0, 2, instanceCount));
+		for (const PointChunk& chunk : res.pointChunks) {
+			// the lines stick out of the bounds of their points
+			AABB3f lineBounds(chunk.bounds);
+			if (!currentFrustum.Intersects(lineBounds.Enlarge(window.pointNormalLength)))
+				continue;
+			res.SetPointNormalsAttributes(chunk.offset);
+			GL_CHECK(glDrawArraysInstanced(GL_LINES, 0, 2, chunk.GetDrawCount(lodFraction)));
+		}
 		res.pointNormalsVAO->Unbind();
 	}
 }
@@ -1588,7 +1589,7 @@ void Renderer::RenderImageOverlays(const Window& window, bool bActiveLayerPass) 
 			if (imageData.IsSpherical())
 				DrawPanorama(imageData, *pImage, MAXF(camera.GetNearPlane() * 2.0, camera.GetFarPlane() * 0.25));
 			else
-				DrawPhoto(imageData, *pImage, camera.GetSceneDistance() * window.cameraSize);
+				DrawPhoto(imageData, *pImage, MAXF(camera.GetNearPlane() * 2.0, double(camera.GetSceneDistance() * window.cameraSize)));
 			GL_CHECK(glEnable(GL_DEPTH_TEST));
 		}
 	}
@@ -2099,7 +2100,8 @@ void Renderer::EndEDLPassAndComposite(const Camera& camera, float strength,
 		GL_CHECK(glEnable(GL_SCISSOR_TEST));
 		GL_CHECK(glScissor(dstRect.x, dstRect.y, dstRect.width, dstRect.height));
 	}
-	GL_CHECK(glDisable(GL_DEPTH_TEST));
+	// the shader passes the scene depth on: what is drawn next (navigation gizmos) is hidden by the scene
+	GL_CHECK(glDepthFunc(GL_ALWAYS));
 	GL_CHECK(glDisable(GL_BLEND));
 
 	edlShader->Use();
@@ -2123,7 +2125,7 @@ void Renderer::EndEDLPassAndComposite(const Camera& camera, float strength,
 	if (useScissor)
 		GL_CHECK(glDisable(GL_SCISSOR_TEST));
 	GL_CHECK(glActiveTexture(GL_TEXTURE0));
-	GL_CHECK(glEnable(GL_DEPTH_TEST));
+	GL_CHECK(glDepthFunc(GL_LESS));
 }
 
 void Renderer::EndFrame() {

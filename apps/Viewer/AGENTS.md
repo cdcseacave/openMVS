@@ -50,13 +50,13 @@ main() [Viewer.cpp]
 Use `Window::RequestRedraw()` to post a GLFW event that wakes the wait-for-events loop.
 
 ### Background Worker
-`Scene::thread` processes `Scene::events` for async workflow execution, image loading (`EVTLoadImage`), and interactive layer loading (`EVTLoadLayer`). Workflows are tied to a stable layer ID; results and newly loaded layers are finalized on the main thread via `CheckWorkflowCompletion()`. Layer-container mutation is disabled while background work holds layer/image references. An image load decodes into a copy of the `MVS::Image` and hands its pixels to the overlay: the scene image keeps its resolution, scale and camera, and the worker writes nothing the UI thread reads.
+`Scene::thread` processes `Scene::events` for async workflow execution, image loading (`EVTLoadImage`), and interactive layer loading (`EVTLoadLayer`). Workflows are tied to a stable layer ID; results and newly loaded layers are finalized on the main thread via `CheckWorkflowCompletion()`. Layer-container mutation is disabled while background work holds layer/image references; loaded layers are merged only once no image load is pending. An image load decodes into a copy of the `MVS::Image` and hands its pixels to the overlay: the scene image keeps its resolution, scale and camera, and the worker writes nothing the UI thread reads.
 
 ## Rendering Pipeline
 
 ### Per-Layer GPU Resources & Upload (CPU → GPU)
 `Renderer::SyncLayers(Scene, Window)` manages independent `LayerGPUResources` keyed by `Layer::id`, uploading only new or revision-changed layers and deleting removed ones:
-- **Points**: optional spatial-grid chunking (`> 65536` points) with per-chunk `AABB3f` frustum culling, deterministic intra-chunk shuffling for uniform interactive LOD prefixes (`~2M` point budget while dragging/animating), per-layer `useSolidColor`/`solidColor` uniforms, and optional packed normals (`GL_INT_2_10_10_10_REV`, 4 bytes/point) rendered via `glDrawArraysInstanced(GL_LINES, 0, 2, count)` with uniform `normalLength`
+- **Points**: optional spatial-grid chunking (`> 65536` points) with per-chunk `AABB3f` frustum culling, deterministic intra-chunk shuffling for uniform interactive LOD prefixes (`~2M` point budget while dragging/animating), per-layer `useSolidColor`/`solidColor` uniforms, and optional packed normals (`GL_INT_2_10_10_10_REV`, 4 bytes/point) rendered per visible chunk, with the LOD fraction of the points, via `glDrawArraysInstanced(GL_LINES, 0, 2, count)` with uniform `normalLength` (the instanced attributes are re-pointed at each chunk)
 - **Meshes**: packed normals (`GL_INT_2_10_10_10_REV`, 4 bytes/vertex), optional texcoord VBO allocated only when the layer has textures, un-shifted indices drawn with `glDrawElementsBaseVertex`, per-submesh `AABB3f` frustum culling, and `localToGlobalFace`/`globalFaceToLocal` maps; missing vertex normals are computed into a standalone buffer without cloning `MVS::Mesh`
 - **Cameras**: per-layer VAO/VBO/colorVBO/EBO rebuilt only when camera display settings change
 - **Large-coordinate precision**: double-precision `sceneOrigin` is subtracted during uploads and from view/gizmo/overlay transforms when the scene center exceeds `1e3`
@@ -65,7 +65,7 @@ Use `Window::RequestRedraw()` to post a GLFW event that wakes the wait-for-event
 
 ### Frame Cycle
 ```
-Camera::UpdateNearFar(visibleBounds) — tight dynamic depth range
+Camera::UpdateNearFar(visibleBounds) — tight dynamic depth range over layers + selection, in every camera mode
 BeginFrame(camera, clearColor)       — upload ViewProjection UBO (pre-allocated, glBufferSubData)
 BeginEDLPass() (when enabled)        — offscreen MSAA color + DEPTH_COMPONENT32F
 RenderPointCloud()                   — circular GL_POINTS, DPR-scaled size, frustum culled + LOD
@@ -76,7 +76,7 @@ RenderImageOverlays()                — camera-view photo and loaded panorama g
 RenderSelection()                    — instanced screen-space quad lines (clip-space near-plane clipped)
 RenderSelectedGeometry()             — batched selection EBO highlights
 RenderBounds() / RenderBoundingBoxGizmos()
-EndEDLPassAndComposite()             — MSAA resolve + log-depth Eye-Dome Lighting pass
+EndEDLPassAndComposite()             — MSAA resolve + log-depth Eye-Dome Lighting pass, scene depth passed on
 RenderSelectionOverlay()             — 2D screen-space selection UI
 RenderCoordinateAxes() / RenderArcballGizmos()
 EndFrame()

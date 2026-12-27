@@ -87,6 +87,10 @@ private:
 		size_t offset{0};
 		size_t count{0};
 		AABB3f bounds{true}; // shifted by sceneOrigin
+		// (the points of a spatial chunk are shuffled: any prefix is a uniform sample of it)
+		GLsizei GetDrawCount(float lodFraction) const {
+			return lodFraction < 1.f ? MAXF(1, static_cast<GLsizei>(count * lodFraction)) : static_cast<GLsizei>(count);
+		}
 	};
 
 	// One drawable sub-mesh belonging to a layer
@@ -144,6 +148,7 @@ private:
 		Point3f uploadedCameraColor{0.f, 0.f, 0.f};
 		bool uploadedCameraDots{false};
 
+		void SetPointNormalsAttributes(size_t firstPoint) const;
 		uint32_t MapPointToBuffer(uint32_t originalIdx) const {
 			return originalToChunkPoint.empty() ? originalIdx : (originalIdx < originalToChunkPoint.size() ? originalToChunkPoint[originalIdx] : NO_ID);
 		}
@@ -214,6 +219,7 @@ private:
 	std::unique_ptr<VAO> selectionVAO;
 	std::unique_ptr<VBO> selectionVBO;
 	size_t selectionPrimitiveCount = 0;
+	AABB3f selectionBounds{true}; // of the selection lines, in world coordinates
 	size_t neighborSelectionPrimitiveCount = 0;
 
 	// Selection overlay rendering (2D screen space)
@@ -299,6 +305,7 @@ public:
 		const Eigen::Vector2f& uvMax = Eigen::Vector2f(1.f, 1.f));
 	bool HasVisiblePointCloud(const Scene& sceneController) const;
 	bool DidUseLODLastFrame() const { return lastFrameUsedLOD; }
+	const AABB3f& GetSelectionBounds() const { return selectionBounds; }
 
 	PickResult PickPrimitiveAt(const Point2f& screenPos, int radius, const Window& window);
 
@@ -323,6 +330,7 @@ public:
 	}
 
 private:
+	float ComputePointLODFraction(const Window& window) const;
 	void CreateShaders();
 	void CreateBuffers();
 	void RebuildFlatSubMeshList();

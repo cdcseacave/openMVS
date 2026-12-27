@@ -25,6 +25,7 @@ float LinearizeDepth(float depth) {
 void main() {
     vec4 baseColor = texture(colorTex, vTexCoord);
     float centerDepth = texture(depthTex, vTexCoord).r;
+    gl_FragDepth = centerDepth;
     if (centerDepth >= 0.99999 || edlStrength <= 0.0) {
         FragColor = baseColor;
         return;
