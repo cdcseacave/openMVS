@@ -137,6 +137,7 @@ public:
 	void RequestSavePrompt() { showSavePromptDialog = true; }
 	void SetSelectionControls(bool v) { showSelectionControls = v; }
 	void SetUserFontScale(float scale);
+	void UpdateScale(const Window& window);
 
 	// Dialogs
 	void ShowAboutDialog();

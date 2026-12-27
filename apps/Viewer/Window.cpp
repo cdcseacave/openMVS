@@ -54,6 +54,7 @@ Window::Window()
 	, hIconSmall(nullptr)
 	#endif
 	, devicePixelRatio(1.0, 1.0)
+	, displayScale(1.f)
 	, currentControlMode(CONTROL_ARCBALL)
 	, lastMousePos(0, 0)
 	, compareDragSide(-1)
@@ -120,6 +121,9 @@ bool Window::Initialize(const cv::Size& size, const String& windowTitle, Scene& 
 	glfwWindowHint(GLFW_RESIZABLE, GL_TRUE);
 	glfwWindowHint(GLFW_DOUBLEBUFFER, GL_TRUE);
 	glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE); // Create window initially hidden
+	#ifdef GLFW_SCALE_TO_MONITOR
+	glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
+	#endif
 	#if 0
 	glfwWindowHint(GLFW_SAMPLES, 4); // 4x MSAA
 	#endif
@@ -173,6 +177,9 @@ bool Window::Initialize(const cv::Size& size, const String& windowTitle, Scene& 
 
 	// Set GLFW callbacks
 	glfwSetFramebufferSizeCallback(window, FramebufferSizeCallback);
+	#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
+	glfwSetWindowContentScaleCallback(window, ContentScaleCallback);
+	#endif
 	glfwSetCursorPosCallback(window, MouseCallback);
 	glfwSetMouseButtonCallback(window, MouseButtonCallback);
 	glfwSetScrollCallback(window, ScrollCallback);
@@ -788,6 +795,13 @@ void Window::FramebufferSizeCallback(GLFWwindow* window, int width, int height) 
 	GetScene(window).GetWindow().UpdateDevicePixelRatio();
 }
 
+#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
+void Window::ContentScaleCallback(GLFWwindow* window, float /*xscale*/, float /*yscale*/) {
+	GetScene(window).GetWindow().UpdateDevicePixelRatio();
+	RequestRedraw();
+}
+#endif
+
 void Window::MouseCallback(GLFWwindow* window, double xpos, double ypos) {
 	GetScene(window).GetWindow().HandleMouseMove(xpos, ypos);
 }
@@ -1198,6 +1212,7 @@ double Window::UpdateTiming() {
 void Window::UpdateDevicePixelRatio() {
 	if (!window) {
 		devicePixelRatio = Eigen::Vector2d(1.0, 1.0);
+		displayScale = 1.f;
 		return;
 	}
 
@@ -1210,6 +1225,24 @@ void Window::UpdateDevicePixelRatio() {
 	devicePixelRatio.x() = (logicalSize.width > 0 ? static_cast<double>(windowSize.width) / static_cast<double>(logicalSize.width) : 1.0);
 	devicePixelRatio.y() = (logicalSize.height > 0 ? static_cast<double>(windowSize.height) / static_cast<double>(logicalSize.height) : 1.0);
 
+	// Calculate OS display scale to apply to UI sizes and fonts
+	float newDisplayScale = 1.f;
+	#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
+	float xscale = 1.f, yscale = 1.f;
+	glfwGetWindowContentScale(window, &xscale, &yscale);
+	const float contentScale = MAXF(xscale, yscale);
+	const float dpr = static_cast<float>(MAXF(devicePixelRatio.x(), devicePixelRatio.y()));
+	if (contentScale > 0.f && dpr > 0.f) {
+		// On macOS Retina and native Wayland, GLFW/ImGui already scale coordinates by
+		// devicePixelRatio (DisplayFramebufferScale), so divide out dpr to avoid
+		// double-scaling; on Windows and X11/XWayland dpr is 1.0 and contentScale applies.
+		newDisplayScale = CLAMP(contentScale / dpr, 0.5f, 4.f);
+	}
+	#endif
+	displayScale = newDisplayScale;
+	if (ui)
+		ui->UpdateScale(*this);
+
 	// Set initial viewport to match framebuffer size
 	GL_CHECK(glViewport(0, 0, windowSize.width, windowSize.height));
 
@@ -1218,8 +1251,8 @@ void Window::UpdateDevicePixelRatio() {
 	camera.SetSize(windowSize);
 	cameraB.SetSize(windowSize);
 
-	DEBUG("Framebuffer size changed: %dx%d (window size: %dx%d)",
-		windowSize.width, windowSize.height, logicalSize.width, logicalSize.height);
+	DEBUG("Framebuffer size changed: %dx%d (window size: %dx%d, display scale: %.2f)",
+		windowSize.width, windowSize.height, logicalSize.width, logicalSize.height, displayScale);
 }
 
 // Normalize a mouse position to [-1, 1] inside the given compare side's viewport
