@@ -61,6 +61,40 @@ void Camera::SetNearFar(double _nearPlane, double _farPlane) {
 	farPlane = _farPlane;
 }
 
+void Camera::UpdateNearFar(const AABB3f& visibleBounds) {
+	if (visibleBounds.IsEmpty())
+		return;
+	const Eigen::Vector3d forward = (target - position).normalized();
+	const Eigen::Vector3d bMin = visibleBounds.ptMin.cast<double>();
+	const Eigen::Vector3d bMax = visibleBounds.ptMax.cast<double>();
+	double minZ = DBL_MAX;
+	double maxZ = -DBL_MAX;
+	for (int i = 0; i < 8; ++i) {
+		const Eigen::Vector3d corner(
+			(i & 1) ? bMax.x() : bMin.x(),
+			(i & 2) ? bMax.y() : bMin.y(),
+			(i & 4) ? bMax.z() : bMin.z());
+		const double z = (corner - position).dot(forward);
+		minZ = MINF(minZ, z);
+		maxZ = MAXF(maxZ, z);
+	}
+	const double sceneDiag = MAXF(static_cast<double>((bMax - bMin).norm()), 1e-3);
+	const double distToTarget = MAXF((target - position).norm(), sceneDiag * 1e-3);
+	if (maxZ <= 0.0)
+		return; // Scene is entirely behind camera; leave planes unchanged
+
+	const double newFar = MAXF(maxZ + sceneDiag * 0.05, distToTarget * 2.0);
+	// Keep near tight when outside bounds, or safely clamped when inside/close
+	double newNear = minZ > sceneDiag * 1e-4 ? minZ * 0.9 : MAXF(distToTarget * 1e-3, sceneDiag * 1e-4);
+	// Guarantee bounded depth ratio (<= 10000:1) to prevent Z-fighting in 24-bit depth buffers
+	newNear = MAXF(newNear, newFar * 1e-4);
+	newNear = MAXF(newNear, 1e-5);
+	if (newNear < newFar) {
+		nearPlane = newNear;
+		farPlane = newFar;
+	}
+}
+
 void Camera::SetOrthographic(bool ortho) {
 	orthographic = ortho;
 	Window::RequestRedraw();

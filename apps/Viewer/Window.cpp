@@ -68,6 +68,8 @@ Window::Window()
 	, windowedY(0)
 	, windowedWidth(1280)
 	, windowedHeight(720)
+	, msaaSamples(0)
+	, fpsMouseCaptured(false)
 	, selectionType(SEL_NA)
 	, selectedNeighborCamera(NO_ID)
 	, clearColor(0.3f, 0.4f, 0.5f, 1.f)
@@ -88,6 +90,10 @@ Window::Window()
 	, showMesh(true)
 	, showMeshWireframe(false)
 	, showMeshTextured(true)
+	, showMeshFlatShading(false)
+	, shadeTexturedMesh(false)
+	, enableEDL(true)
+	, edlStrength(1.0f)
 	, showBounds(true)
 	, compareMode(COMPARE_DISABLED)
 	, compareSplitPos(0.5f)
@@ -140,12 +146,29 @@ bool Window::Initialize(const cv::Size& size, const String& windowTitle, Scene& 
 	#ifdef GLFW_SCALE_TO_MONITOR
 	glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
 	#endif
-	#if 0
-	glfwWindowHint(GLFW_SAMPLES, 4); // 4x MSAA
+	#ifdef GLFW_SCALE_FRAMEBUFFER
+	glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_TRUE);
+	#endif
+	#ifdef GLFW_WAYLAND_APP_ID
+	glfwWindowHintString(GLFW_WAYLAND_APP_ID, "openMVS-Viewer");
+	#endif
+	#ifdef GLFW_X11_CLASS_NAME
+	glfwWindowHintString(GLFW_X11_CLASS_NAME, "openMVS-Viewer");
+	#endif
+	#ifdef GLFW_X11_INSTANCE_NAME
+	glfwWindowHintString(GLFW_X11_INSTANCE_NAME, "openMVS-Viewer");
 	#endif
 
-	// Create window
+	// Request 4x MSAA, falling back to non-MSAA if the driver rejects it
+	glfwWindowHint(GLFW_SAMPLES, 4);
 	window = glfwCreateWindow(size.width, size.height, title, nullptr, nullptr);
+	if (window) {
+		msaaSamples = 4;
+	} else {
+		glfwWindowHint(GLFW_SAMPLES, 0);
+		window = glfwCreateWindow(size.width, size.height, title, nullptr, nullptr);
+		msaaSamples = 0;
+	}
 	if (!window) {
 		DEBUG("Failed to create GLFW window");
 		glfwTerminate();
@@ -429,6 +452,21 @@ void Window::SetVSync(bool enable) {
 		glfwSwapInterval(vsync ? 1 : 0);
 }
 
+void Window::SetFPSMouseCapture(bool capture) {
+	if (!window || fpsMouseCaptured == capture)
+		return;
+	fpsMouseCaptured = capture;
+	if (capture) {
+		glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+		if (glfwRawMouseMotionSupported())
+			glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
+	} else {
+		if (glfwRawMouseMotionSupported())
+			glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
+		glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+	}
+}
+
 bool Window::ShouldClose() const {
 	return window ? glfwWindowShouldClose(window) : true;
 }
@@ -478,6 +516,22 @@ void Window::Render() {
 	// of the picture): tested once, before drawing, so a load finishing during the frame waits for the next
 	const bool bScreenshotReady(!pendingScreenshotPath.empty() && !GetScene().HasPendingImageLoads());
 
+	// Dynamically tighten near/far planes from visible scene bounds to maximize depth precision
+	{
+		AABB3f visibleBounds(true);
+		for (const Scene::Layer& layer : GetScene().GetLayers())
+			if (layer.visible && !layer.bounds.IsEmpty())
+				visibleBounds.Insert(layer.bounds);
+		if (visibleBounds.IsEmpty()) {
+			if (const Scene::Layer* active = GetScene().GetActiveLayer())
+				visibleBounds = active->bounds;
+		}
+		if (!camera.IsCameraViewMode())
+			camera.UpdateNearFar(visibleBounds);
+		if (IsCompareEnabled() && !compareSyncCameras)
+			cameraB.UpdateNearFar(visibleBounds);
+	}
+
 	// Enable depth testing
 	GL_CHECK(glEnable(GL_DEPTH_TEST));
 	GL_CHECK(glDepthFunc(GL_LESS));
@@ -502,6 +556,10 @@ void Window::Render() {
 
 	Scene& scene = GetScene();
 	if (scene.IsOpen()) {
+		const bool useEDL = enableEDL && edlStrength > 0.f && showPointCloud && renderer->HasPointCloud();
+		if (useEDL)
+			renderer->BeginEDLPass(windowSize, clearColor, msaaSamples);
+
 		// One 3D scene pass; active-layer extras (selection, bounds, gizmos, image overlay)
 		// are drawn only in the pass that shows the active layer.
 		const auto renderScenePass = [this](bool renderActiveLayerExtras) {
@@ -568,6 +626,9 @@ void Window::Render() {
 		} else {
 			renderScenePass(true);
 		}
+
+		if (useEDL)
+			renderer->EndEDLPassAndComposite(camera, edlStrength);
 
 		// Render 2D selection overlay (after all 3D rendering, before UI)
 		withMainCameraViewport([&] { renderer->RenderSelectionOverlay(*this); });
@@ -808,6 +869,8 @@ Window& Window::GetCurrentWindow()
 void Window::SetControlMode(ControlMode mode) {
 	if (currentControlMode == mode)
 		return;
+	if (fpsMouseCaptured)
+		SetFPSMouseCapture(false);
 	// Leaving bounding-box edit mode mid-drag: auto-commit the working OBB so
 	// the next mode change doesn't drop user edits. Esc during drag should
 	// revert instead - see HandleKeyboard which forwards Esc to the controller.
@@ -857,6 +920,7 @@ void Window::WindowRefreshCallback(GLFWwindow* window) {
 void Window::WindowFocusCallback(GLFWwindow* window, int focused) {
 	if (!focused) {
 		Window& win = GetScene(window).GetWindow();
+		win.SetFPSMouseCapture(false);
 		if (win.firstPersonControls)
 			win.firstPersonControls->clearInput();
 		win.compareDragSide = -1;
@@ -892,8 +956,8 @@ void Window::DropCallback(GLFWwindow* window, int count, const char** paths) {
 
 // Input Handling Methods
 void Window::HandleMouseMove(double xpos, double ypos) {
-	// Skip UI if it wants to capture mouse
-	if (ui->WantCaptureMouse())
+	// Skip UI if it wants to capture mouse (never drop raw FPS mouse look mid-drag)
+	if (!fpsMouseCaptured && ui->WantCaptureMouse())
 		return;
 
 	// While a drag is in progress the side latched at button-press keeps receiving
@@ -927,8 +991,8 @@ void Window::HandleMouseMove(double xpos, double ypos) {
 }
 
 void Window::HandleMouseButton(int button, int action, int mods) {
-	// Skip UI if it wants to capture mouse
-	if (ui->WantCaptureMouse())
+	// Skip UI if it wants to capture mouse (never drop raw FPS mouse look mid-drag)
+	if (!fpsMouseCaptured && ui->WantCaptureMouse())
 		return;
 
 	// Normalize current mouse position
@@ -958,6 +1022,8 @@ void Window::HandleMouseButton(int button, int action, int mods) {
 		GetSideArcballControls(side).handleMouseButton(button, action, normalizedPos);
 		break;
 	case CONTROL_FIRST_PERSON:
+		if (button == GLFW_MOUSE_BUTTON_LEFT)
+			SetFPSMouseCapture(action == GLFW_PRESS);
 		firstPersonControls->handleMouseButton(button, action, normalizedPos);
 		break;
 	case CONTROL_SELECTION:
@@ -979,8 +1045,8 @@ void Window::HandleMouseButton(int button, int action, int mods) {
 }
 
 void Window::HandleScroll(double yoffset) {
-	// Skip UI if it wants to capture mouse
-	if (ui->WantCaptureMouse())
+	// Skip UI if it wants to capture mouse (never drop raw FPS mouse look mid-drag)
+	if (!fpsMouseCaptured && ui->WantCaptureMouse())
 		return;
 
 	// Zoom the camera of the viewport under the cursor

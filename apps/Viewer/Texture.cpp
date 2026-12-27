@@ -70,9 +70,21 @@ bool Texture::Create(cv::InputArray img, bool genMipmaps, bool srgb) {
 
 	ASSERT(img.depth() == CV_8U, "Expect 8-bit images");
 	cv::Mat image(img.getMat());
+	channels = image.channels();
+
+	GLint maxTexSize = 0;
+	GL_CHECK(glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize));
+	if (maxTexSize > 0 && (image.cols > maxTexSize || image.rows > maxTexSize)) {
+		const double scale = static_cast<double>(maxTexSize) / static_cast<double>(MAXF(image.cols, image.rows));
+		const int newW = MAXF(1, static_cast<int>(image.cols * scale));
+		const int newH = MAXF(1, static_cast<int>(image.rows * scale));
+		DEBUG("Downscaling texture from %dx%d to %dx%d (GL_MAX_TEXTURE_SIZE=%d)", image.cols, image.rows, newW, newH, maxTexSize);
+		cv::Mat resized;
+		cv::resize(image, resized, cv::Size(newW, newH), 0.0, 0.0, cv::INTER_AREA);
+		image = resized;
+	}
 	width = image.cols;
 	height = image.rows;
-	channels = image.channels();
 
 	GLenum internalFormat = GL_RGB8;
 	GLenum pixelFormat = GL_BGR;
@@ -98,11 +110,38 @@ bool Texture::Create(cv::InputArray img, bool genMipmaps, bool srgb) {
 	GL_CHECK(glBindTexture(GL_TEXTURE_2D, texID));
 
 	GL_CHECK(glPixelStorei(GL_UNPACK_ALIGNMENT, 1));
+	const int rowStrideElems = static_cast<int>(image.step / image.elemSize());
+	const bool nonContiguous = !image.isContinuous() && rowStrideElems != width;
+	if (nonContiguous)
+		GL_CHECK(glPixelStorei(GL_UNPACK_ROW_LENGTH, rowStrideElems));
 	GL_CHECK(glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, pixelFormat, GL_UNSIGNED_BYTE, image.ptr<uint8_t>()));
+	if (nonContiguous)
+		GL_CHECK(glPixelStorei(GL_UNPACK_ROW_LENGTH, 0));
 
 	if (genMipmaps) {
 		GL_CHECK(glGenerateMipmap(GL_TEXTURE_2D));
 		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR));
+		// Apply anisotropic filtering when supported (major sharpness gain at oblique angles)
+		static int s_anisoChecked = 0;
+		static float s_maxAniso = 0.f;
+		if (s_anisoChecked == 0) {
+			s_anisoChecked = 1;
+			if (GLAD_GL_VERSION_4_6) {
+				glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &s_maxAniso);
+			} else {
+				GLint numExt = 0;
+				glGetIntegerv(GL_NUM_EXTENSIONS, &numExt);
+				for (GLint i = 0; i < numExt; ++i) {
+					const char* ext = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+					if (ext && strcmp(ext, "GL_EXT_texture_filter_anisotropic") == 0) {
+						glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &s_maxAniso);
+						break;
+					}
+				}
+			}
+		}
+		if (s_maxAniso > 1.f)
+			GL_CHECK(glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, MINF(16.f, s_maxAniso)));
 	} else {
 		GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
 	}

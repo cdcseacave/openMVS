@@ -88,6 +88,8 @@ private:
 
 	// Observations of the selected point (Point Observations panel)
 	PointObservations pointObservations;
+	ImGuiTextFilter subMeshFilter;
+	float performanceOverlayBottomY;
 
 	// Log console
 	std::deque<String> logBuffer;
@@ -190,6 +192,7 @@ private:
 
 	String FormatFileSize(size_t bytes);
 	String FormatDuration(double seconds);
+	static String GetUserConfigFolder();
 };
 /*----------------------------------------------------------------*/
 

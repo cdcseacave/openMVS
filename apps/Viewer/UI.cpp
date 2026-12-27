@@ -40,11 +40,18 @@
 #include <portable-file-dialogs.h>
 #include "EmptySceneIcon.h"
 #include "CrossSplat.h"
+#include <filesystem>
+#include <cstdlib>
 
 using namespace VIEWER;
 
 
 // D E F I N E S ///////////////////////////////////////////////////
+
+// Backward-compatibility alias for ImGui < 1.92.6
+#ifndef IM_COUNTOF
+#define IM_COUNTOF IM_ARRAYSIZE
+#endif
 
 constexpr float PAD = 10.f;
 constexpr size_t MAX_UI_LOG_LINES = 9000;
@@ -86,6 +93,7 @@ UI::UI()
 	, menuTriggerHeight(50.f)
 	, lastMenuInteraction(0.0)
 	, menuFadeOutDelay(2.f)
+	, performanceOverlayBottomY(0.f)
 	, logVersion(0)
 	, filteredLogVersion(UINT64_MAX)
 	, consoleAutoScroll(true)
@@ -109,28 +117,24 @@ bool UI::Initialize(Window& window, const String& glslVersion) {
 	ImGui::CreateContext();
 	ImGuiIO& io = ImGui::GetIO();
 	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-	iniPath = Util::getApplicationFolder() + "Viewer.ini";
+	iniPath = GetUserConfigFolder() + "Viewer.ini";
 	io.IniFilename = iniPath.c_str();
 
-	// Try to enable docking (available in ImGui 1.80+)
-	#if defined(ImGuiConfigFlags_DockingEnable)
-	try {
-		// Check if the flag exists by testing if it's defined
-		io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-		VERBOSE("Docking enabled");
-	} catch (...) {
-		VERBOSE("Docking feature not available");
-	}
+	// Load crisp vector default font on ImGui >= 1.92.6 (scales cleanly at any HiDPI factor)
+	#if IMGUI_VERSION_NUM >= 19260
+	io.Fonts->AddFontDefaultVector();
 	#endif
 
-	// Try to enable multi-viewport (available in ImGui 1.80+)
-	#if defined(ImGuiConfigFlags_ViewportsEnable)
-	try {
-		io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
-		VERBOSE("Multi-viewport enabled");
-	} catch (...) {
-		VERBOSE("Multi-viewport feature not available");
-	}
+	// Enable docking when compiled with Dear ImGui's docking branch
+	#ifdef IMGUI_HAS_DOCK
+	io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+	VERBOSE("Docking enabled");
+	#endif
+
+	// Enable multi-viewport when compiled with Dear ImGui's docking/viewport branch
+	#ifdef IMGUI_HAS_VIEWPORT
+	io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+	VERBOSE("Multi-viewport enabled");
 	#endif
 
 	// Setup Dear ImGui style
@@ -171,6 +175,11 @@ void UI::NewFrame(Window& window) {
 	ImGui_ImplOpenGL3_NewFrame();
 	ImGui_ImplGlfw_NewFrame();
 	ImGui::NewFrame();
+
+	#ifdef IMGUI_HAS_DOCK
+	if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_DockingEnable)
+		ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), ImGuiDockNodeFlags_PassthruCentralNode);
+	#endif
 
 	// Handle global keyboard shortcuts
 	HandleGlobalKeys(window);
@@ -502,8 +511,8 @@ void UI::ShowCameraControls(Window& window) {
 		// Navigation mode
 		const char* navModes[] = { "Arcball", "First Person", "Selection", "BBox Edit" };
 		int currentMode = (int)window.GetControlMode();
-		if (currentMode >= 0 && currentMode < (int)IM_ARRAYSIZE(navModes)) {
-			if (ImGui::Combo("Navigation Mode", &currentMode, navModes, IM_ARRAYSIZE(navModes)))
+		if (currentMode >= 0 && currentMode < (int)IM_COUNTOF(navModes)) {
+			if (ImGui::Combo("Navigation Mode", &currentMode, navModes, IM_COUNTOF(navModes)))
 				window.SetControlMode((Window::ControlMode)currentMode);
 		}
 
@@ -713,7 +722,7 @@ void UI::ShowSelectionControls(Window& window) {
 		ImGui::Separator();
 		const char* selectionModes[] = { "Box", "Lasso", "Circle" };
 		int selMode = (int)selectionController.getSelectionMode();
-		if (ImGui::Combo("Tool", &selMode, selectionModes, IM_ARRAYSIZE(selectionModes)))
+		if (ImGui::Combo("Tool", &selMode, selectionModes, IM_COUNTOF(selectionModes)))
 			selectionController.setSelectionMode((SelectionController::SelectionMode)selMode);
 
 		// Quick tool shortcuts
@@ -820,15 +829,15 @@ void UI::ShowSelectionControls(Window& window) {
 		// Controls help
 		ImGui::Separator();
 		ImGui::Text("Controls");
-		ImGui::Text("• G: Exit selection mode");
-		ImGui::Text("• B/L/C: Switch selection tools");
-		ImGui::Text("• Drag to select geometry");
-		ImGui::Text("• Hold Shift: Add to selection");
-		ImGui::Text("• Hold Ctrl: Remove from selection");
-		ImGui::Text("• I: Invert selection");
-		ImGui::Text("• R: Reset selection");
-		ImGui::Text("• O: Set ROI from selection");
-		ImGui::Text("• Delete: Delete selected elements");
+		ImGui::BulletText("G: Exit selection mode");
+		ImGui::BulletText("B/L/C: Switch selection tools");
+		ImGui::BulletText("Drag to select geometry");
+		ImGui::BulletText("Hold Shift: Add to selection");
+		ImGui::BulletText("Hold Ctrl: Remove from selection");
+		ImGui::BulletText("I: Invert selection");
+		ImGui::BulletText("R: Reset selection");
+		ImGui::BulletText("O: Set ROI from selection");
+		ImGui::BulletText("Delete: Delete selected elements");
 	}
 	ImGui::End();
 }
@@ -1206,7 +1215,7 @@ void UI::ShowLayersPanel(Window& window)
 			scene.OpenFiles(filenames, false);
 	}
 	ImGui::SameLine();
-	if (ImGui::Button("Show All", ImVec2(90, 0)))
+	if (ImGui::Button("Show All", ImVec2(90.f * window.GetUIScale(), 0)))
 		scene.SetAllLayersVisible();
 
 	if (!scene.IsOpen()) {
@@ -1324,13 +1333,14 @@ void UI::ShowLayersPanel(Window& window)
 	ImGui::Separator();
 	bool removedLayer = false;
 	const int layerColumns = window.compareMode ? 5 : 4;
+	const float btnColW = ImGui::GetFrameHeight() + ImGui::GetStyle().CellPadding.x * 2.f;
 	if (ImGui::BeginTable("##layer-list", layerColumns, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
-		ImGui::TableSetupColumn("Visible", ImGuiTableColumnFlags_WidthFixed, 24.f);
+		ImGui::TableSetupColumn("Visible", ImGuiTableColumnFlags_WidthFixed, btnColW);
 		ImGui::TableSetupColumn("Layer", ImGuiTableColumnFlags_WidthStretch);
 		if (window.compareMode)
-			ImGui::TableSetupColumn("Side", ImGuiTableColumnFlags_WidthFixed, 24.f);
-		ImGui::TableSetupColumn("Solo", ImGuiTableColumnFlags_WidthFixed, 24.f);
-		ImGui::TableSetupColumn("Remove", ImGuiTableColumnFlags_WidthFixed, 24.f);
+			ImGui::TableSetupColumn("Side", ImGuiTableColumnFlags_WidthFixed, btnColW);
+		ImGui::TableSetupColumn("Solo", ImGuiTableColumnFlags_WidthFixed, btnColW);
+		ImGui::TableSetupColumn("Remove", ImGuiTableColumnFlags_WidthFixed, btnColW);
 		for (size_t i = 0; i < scene.GetLayerCount(); ++i) {
 			Scene::Layer* layer = scene.GetLayer(i);
 			if (layer == nullptr)
@@ -1467,13 +1477,14 @@ void UI::ShowCompareDivider(Window& window)
 		ImGui::End();
 	}
 
+	const float uiScale = window.GetUIScale();
 	splitX = window.compareSplitPos * displayWidth;
 	ImDrawList* drawList = ImGui::GetForegroundDrawList();
 	const ImU32 lineColor = (hovered || held) ? IM_COL32(255, 210, 80, 255) : IM_COL32(230, 230, 230, 180);
-	drawList->AddLine(ImVec2(splitX, 0.f), ImVec2(splitX, displayHeight), lineColor, (hovered || held) ? 3.f : 2.f);
+	drawList->AddLine(ImVec2(splitX, 0.f), ImVec2(splitX, displayHeight), lineColor, ((hovered || held) ? 3.f : 2.f) * uiScale);
 	const ImU32 labelColor = IM_COL32(255, 255, 255, 220);
-	drawList->AddText(ImVec2(splitX - 20.f, 40.f), labelColor, "A");
-	drawList->AddText(ImVec2(splitX + 10.f, 40.f), labelColor, "B");
+	drawList->AddText(ImVec2(splitX - 20.f * uiScale, 40.f * uiScale), labelColor, "A");
+	drawList->AddText(ImVec2(splitX + 10.f * uiScale, 40.f * uiScale), labelColor, "B");
 }
 
 void UI::ShowConsoleOverlay(Window& window)
@@ -1489,7 +1500,8 @@ void UI::ShowConsoleOverlay(Window& window)
 	const ImVec2 work_pos = vp->WorkPos;
 	const ImVec2 work_size = vp->WorkSize;
 	const float uiScale = window.GetUIScale();
-	const ImVec2 window_pos(work_pos.x + work_size.x - PAD, work_pos.y + work_size.y - PAD);
+	const float pad = PAD * uiScale;
+	const ImVec2 window_pos(work_pos.x + work_size.x - pad, work_pos.y + work_size.y - pad);
 	const ImVec2 window_size(
 		MINF(work_size.x * 0.8f, 640.f * uiScale),
 		MINF(work_size.y * 0.4f, 180.f * uiScale));
@@ -1567,8 +1579,9 @@ void UI::ShowPerformanceOverlay(Window& window) {
 	ImVec2 work_size = viewport->WorkSize;
 	ImVec2 window_pos, window_pos_pivot;
 
-	window_pos.x = work_pos.x + work_size.x - PAD;
-	window_pos.y = work_pos.y + PAD;
+	const float pad = PAD * window.GetUIScale();
+	window_pos.x = work_pos.x + work_size.x - pad;
+	window_pos.y = work_pos.y + pad;
 	window_pos_pivot.x = 1.f;
 	window_pos_pivot.y = 0.f;
 
@@ -1594,6 +1607,7 @@ void UI::ShowPerformanceOverlay(Window& window) {
 			const auto& target = window.GetCamera().GetTarget();
 			ImGui::Text("Target: %.4g, %.4g, %.4g", target.x(), target.y(), target.z());
 		}
+		performanceOverlayBottomY = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
 	}
 	ImGui::End();
 }
@@ -1616,9 +1630,12 @@ void UI::ShowWorkflowOverlay(Window& window) {
 	ImVec2 work_size = viewport->WorkSize;
 	ImVec2 window_pos, window_pos_pivot;
 
-	// Position below performance overlay on the right
-	window_pos.x = work_pos.x + work_size.x - PAD;
-	window_pos.y = work_pos.y + PAD + 100.f; // Below performance overlay
+	// Position dynamically below performance overlay on the right (never overlaps at high DPI)
+	const float pad = PAD * window.GetUIScale();
+	window_pos.x = work_pos.x + work_size.x - pad;
+	window_pos.y = (showPerformanceOverlay && performanceOverlayBottomY > work_pos.y)
+		? (performanceOverlayBottomY + pad)
+		: (work_pos.y + pad);
 	window_pos_pivot.x = 1.f;
 	window_pos_pivot.y = 0.f;
 
@@ -1675,8 +1692,9 @@ void UI::ShowViewportOverlay(const Window& window) {
 	ImVec2 work_pos = vp->WorkPos;
 	ImVec2 window_pos;
 
-	window_pos.x = work_pos.x + PAD;
-	window_pos.y = work_pos.y + PAD;
+	const float pad = PAD * window.GetUIScale();
+	window_pos.x = work_pos.x + pad;
+	window_pos.y = work_pos.y + pad;
 
 	ImGui::SetNextWindowPos(window_pos, ImGuiCond_Always);
 	ImGui::SetNextWindowBgAlpha(0.35f);
@@ -1713,9 +1731,10 @@ void UI::ShowEmptySceneOverlay(const Window& window) {
 	// Layout parameters
 	const ImGuiViewport* vp = ImGui::GetMainViewport();
 	ImVec2 center(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f);
-	const float btn_w = 120.f, btn_h = 30.f;
-	const float pad_x = 24.f, pad_y = 12.f;
-	const float spacing_after_icon = 8.f;
+	const float uiScale = window.GetUIScale();
+	const float btn_w = 120.f * uiScale, btn_h = 30.f * uiScale;
+	const float pad_x = 24.f * uiScale, pad_y = 12.f * uiScale;
+	const float spacing_after_icon = 8.f * uiScale;
 	const float font_mult = 2.2f;
 	const float font_size = ImGui::GetFontSize() * font_mult;
 	const char* msg1 = "drag & drop";
@@ -1791,7 +1810,13 @@ void UI::ShowAboutDialog() {
 	if (ImGui::BeginPopupModal("About", &showAboutDialog, ImGuiWindowFlags_AlwaysAutoResize)) {
 		ImGui::Text("OpenMVS Viewer " OpenMVS_VERSION);
 		ImGui::Text("Author: SEACAVE");
+		#if IMGUI_VERSION_NUM >= 19100
+		ImGui::TextUnformatted("Website: ");
+		ImGui::SameLine(0.f, 0.f);
+		ImGui::TextLinkOpenURL("https://cdcseacave.github.io/openMVS");
+		#else
 		ImGui::Text("Website: https://cdcseacave.github.io");
+		#endif
 		ImGui::Separator();
 		ImGui::Text("Built with ImGui %s and", ImGui::GetVersion());
 		ImGui::Text("OpenGL %s", glGetString(GL_VERSION));
@@ -1956,16 +1981,16 @@ void UI::ShowHelpDialog() {
 
 		// Tips
 		ImGui::TextColored(ImVec4(1.f, 0.9f, 0.6f, 1.f), "Tips:");
-		ImGui::Text("  • Use the View menu to toggle overlays and panels");
-		ImGui::Text("  • Selection info appears in bottom-left corner");
-		ImGui::Text("  • Viewport info appears in top-left corner");
-		ImGui::Text("  • Performance stats appear in top-right corner");
-		ImGui::Text("  • Double-click selections to focus/navigate to them");
-		ImGui::Text("  • Selection tools work on both point clouds and meshes");
-		ImGui::Text("  • Use modifier keys to combine multiple selections");
+		ImGui::BulletText("Use the View menu to toggle overlays and panels");
+		ImGui::BulletText("Selection info appears in bottom-left corner");
+		ImGui::BulletText("Viewport info appears in top-left corner");
+		ImGui::BulletText("Performance stats appear in top-right corner");
+		ImGui::BulletText("Double-click selections to focus/navigate to them");
+		ImGui::BulletText("Selection tools work on both point clouds and meshes");
+		ImGui::BulletText("Use modifier keys to combine multiple selections");
 		if (isMacOS) {
-			ImGui::Text("  • Use trackpad gestures for smooth navigation");
-			ImGui::Text("  • Three-finger drag works as middle-click");
+			ImGui::BulletText("Use trackpad gestures for smooth navigation");
+			ImGui::BulletText("Three-finger drag works as middle-click");
 		}
 
 		ImGui::Separator();
@@ -1995,10 +2020,10 @@ void UI::ShowExportDialog(Scene& scene) {
 		static bool bExportViews = true;
 		const char* formatOptions[] = { "PLY Point Cloud", "GLTF Point Cloud", "PLY Mesh", "OBJ Mesh", "GLTF Mesh" };
 		const char* formatExt[] = { ".ply", ".glb", ".ply", ".obj", ".glb" };
-		ImGui::Combo("Export Format", &exportFormat, formatOptions, IM_ARRAYSIZE(formatOptions));
+		ImGui::Combo("Export Format", &exportFormat, formatOptions, IM_COUNTOF(formatOptions));
 		if (scene.GetLayerCount() > 1) {
 			const char* scopeOptions[] = {"Active Layer", "Visible Layers (Merged)"};
-			ImGui::Combo("Export Scope", &exportScope, scopeOptions, IM_ARRAYSIZE(scopeOptions));
+			ImGui::Combo("Export Scope", &exportScope, scopeOptions, IM_COUNTOF(scopeOptions));
 		} else {
 			exportScope = 0;
 		}
@@ -2027,12 +2052,12 @@ void UI::ShowExportDialog(Scene& scene) {
 			if (hasPointCloud) {
 				if (exportScope == 0) {
 					const MVS::Scene& mvs_scene = scene.GetScene();
-					ImGui::Text("✓ Point cloud: %zu points", mvs_scene.pointcloud.points.size());
+					ImGui::Text("[OK] Point cloud: %zu points", mvs_scene.pointcloud.points.size());
 				} else {
-					ImGui::Text("✓ Merged visible point clouds");
+					ImGui::Text("[OK] Merged visible point clouds");
 				}
 				if (exportScope == 0 && !scene.GetScene().pointcloud.pointViews.empty()) {
-					ImGui::Text("✓ Point views available");
+					ImGui::Text("[OK] Point views available");
 					ImGui::SameLine();
 					ImGui::Checkbox("Export", &bExportViews);
 				} else if (exportScope != 0) {
@@ -2040,13 +2065,13 @@ void UI::ShowExportDialog(Scene& scene) {
 					ImGui::TextDisabled("Point-view export is disabled for merged layers");
 				}
 				if (exportScope == 0 && !scene.GetScene().pointcloud.pointWeights.empty())
-					ImGui::Text("✓ Point weights available");
+					ImGui::Text("[OK] Point weights available");
 				if (exportScope == 0 && !scene.GetScene().pointcloud.colors.empty())
-					ImGui::Text("✓ Point colors available");
+					ImGui::Text("[OK] Point colors available");
 				if (exportScope == 0 && !scene.GetScene().pointcloud.normals.empty())
-					ImGui::Text("✓ Point normals available");
+					ImGui::Text("[OK] Point normals available");
 			} else {
-				ImGui::TextColored(ImVec4(1.f, 0.6f, 0.6f, 1.f), "⚠ No point cloud data to export");
+				ImGui::TextColored(ImVec4(1.f, 0.6f, 0.6f, 1.f), "[!] No point cloud data to export");
 			}
 			break;
 		case 2: // PLY Mesh
@@ -2055,17 +2080,17 @@ void UI::ShowExportDialog(Scene& scene) {
 			if (hasMesh) {
 				if (exportScope == 0) {
 					const MVS::Scene& mvs_scene = scene.GetScene();
-					ImGui::Text("✓ Mesh: %u vertices, %u faces", mvs_scene.mesh.vertices.size(), mvs_scene.mesh.faces.size());
+					ImGui::Text("[OK] Mesh: %u vertices, %u faces", mvs_scene.mesh.vertices.size(), mvs_scene.mesh.faces.size());
 				} else {
-					ImGui::Text("✓ Merged visible meshes");
+					ImGui::Text("[OK] Merged visible meshes");
 					ImGui::TextDisabled("Textures are omitted from merged export");
 				}
 				if (exportScope == 0 && !scene.GetScene().mesh.faceTexcoords.empty() && !scene.GetScene().mesh.texturesDiffuse.empty())
-					ImGui::Text("✓ Texture coordinates and textures available");
+					ImGui::Text("[OK] Texture coordinates and textures available");
 				if (exportScope == 0 && !scene.GetScene().mesh.vertexNormals.empty())
-					ImGui::Text("✓ Vertex normals available");
+					ImGui::Text("[OK] Vertex normals available");
 			} else {
-				ImGui::TextColored(ImVec4(1.f, 0.6f, 0.6f, 1.f), "⚠ No mesh data to export");
+				ImGui::TextColored(ImVec4(1.f, 0.6f, 0.6f, 1.f), "[!] No mesh data to export");
 			}
 			break;
 		}
@@ -2250,17 +2275,21 @@ void UI::ShowCameraInfoDialog(Window& window) {
 					R2D(eulerAngles.x), R2D(eulerAngles.y), R2D(eulerAngles.z));
 			}
 			if (neighborCount > 0) {
-				// Table headers
+				// Table headers (scaled, resizable, scrollable with frozen header)
+				const float uiScale = window.GetUIScale();
 				constexpr int columnCount = 6;
-				if (ImGui::BeginTable("NeighborsTable", columnCount, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_HighlightHoveredColumn)) {
-					ImGui::TableSetupColumn("Index/ID", ImGuiTableColumnFlags_WidthFixed, 45.f);
+				const ImGuiTableFlags tableFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+					ImGuiTableFlags_HighlightHoveredColumn | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY;
+				if (ImGui::BeginTable("NeighborsTable", columnCount, tableFlags, ImVec2(0.f, MINF(260.f * uiScale, ImGui::GetContentRegionAvail().y)))) {
+					ImGui::TableSetupScrollFreeze(0, 1);
+					ImGui::TableSetupColumn("Index/ID", ImGuiTableColumnFlags_WidthFixed, 56.f * uiScale);
 					if (useTrackBasedNeighbors)
-						ImGui::TableSetupColumn("Scale", ImGuiTableColumnFlags_WidthFixed, 50.f);
+						ImGui::TableSetupColumn("Scale", ImGuiTableColumnFlags_WidthFixed, 50.f * uiScale);
 					else
-						ImGui::TableSetupColumn("Score", ImGuiTableColumnFlags_WidthFixed, 50.f);
-					ImGui::TableSetupColumn("Angle", ImGuiTableColumnFlags_WidthFixed, 33.f);
-					ImGui::TableSetupColumn("Area", ImGuiTableColumnFlags_WidthFixed, 24.f);
-					ImGui::TableSetupColumn(useTrackBasedNeighbors ? "Tracks" : "Points", ImGuiTableColumnFlags_WidthFixed, 39.f);
+						ImGui::TableSetupColumn("Score", ImGuiTableColumnFlags_WidthFixed, 50.f * uiScale);
+					ImGui::TableSetupColumn("Angle", ImGuiTableColumnFlags_WidthFixed, 42.f * uiScale);
+					ImGui::TableSetupColumn("Area", ImGuiTableColumnFlags_WidthFixed, 34.f * uiScale);
+					ImGui::TableSetupColumn(useTrackBasedNeighbors ? "Tracks" : "Points", ImGuiTableColumnFlags_WidthFixed, 48.f * uiScale);
 					ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
 					ImGui::TableHeadersRow();
 					// Show neighbors in table format
@@ -2396,7 +2425,7 @@ void UI::ShowSelectionDialog(Window& window) {
 		IDXArr selectionIndices;
 		String selectionError;
 
-		ImGui::InputText("##selectionInput", selectionInputBuffer, sizeof(selectionInputBuffer), ImGuiInputTextFlags_None);
+		const bool enterPressed = ImGui::InputText("##selectionInput", selectionInputBuffer, sizeof(selectionInputBuffer), ImGuiInputTextFlags_EnterReturnsTrue);
 		ImGui::SameLine();
 		if (ImGui::Button("Paste")) {
 			const char* clipboard = ImGui::GetClipboardText();
@@ -2410,6 +2439,35 @@ void UI::ShowSelectionDialog(Window& window) {
 			selectionInputBuffer[0] = '\0';
 		if (selectionType < 3)
 			ImGui::TextDisabled("Use commas/spaces to separate IDs and '-' for ranges (e.g., 1 2 10-15).");
+
+		// Live filtered camera list when selecting Camera by Name
+		if (selectionType == 3 && !viewerImages.empty()) {
+			std::vector<std::pair<IDX, String>> matchingCams;
+			matchingCams.reserve(viewerImages.size());
+			FOREACH(i, viewerImages) {
+				if (viewerImages[i].idx >= mvs_scene.images.size())
+					continue;
+				const String fileName = Util::getFileNameExt(mvs_scene.images[viewerImages[i].idx].name);
+				if (selectionInputBuffer[0] == '\0' || fileName.find(selectionInputBuffer) != String::npos)
+					matchingCams.emplace_back(static_cast<IDX>(i), fileName);
+			}
+			const float listH = MINF(140.f * window.GetUIScale(), ImGui::GetTextLineHeightWithSpacing() * (matchingCams.size() + 1));
+			if (ImGui::BeginChild("##CameraMatchList", ImVec2(0.f, MAXF(listH, 36.f)), true)) {
+				ImGuiListClipper clipper;
+				clipper.Begin(static_cast<int>(matchingCams.size()));
+				while (clipper.Step()) {
+					for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+						const auto& entry = matchingCams[row];
+						const String label = String::FormatString("[%u] %s", (unsigned)entry.first, entry.second.c_str());
+						if (ImGui::Selectable(label.c_str(), false)) {
+							std::strncpy(selectionInputBuffer, entry.second.c_str(), sizeof(selectionInputBuffer) - 1);
+							selectionInputBuffer[sizeof(selectionInputBuffer) - 1] = '\0';
+						}
+					}
+				}
+			}
+			ImGui::EndChild();
+		}
 
 		if (strlen(selectionInputBuffer) > 0) {
 			switch (selectionType) {
@@ -2450,7 +2508,7 @@ void UI::ShowSelectionDialog(Window& window) {
 		// Buttons
 		const bool canSelect = selectionError.empty() && !selectionIndices.empty();
 		ImGui::BeginDisabled(!canSelect);
-		if (ImGui::Button("Select", ImVec2(120, 0))) {
+		if (ImGui::Button("Select", ImVec2(120.f * window.GetUIScale(), 0)) || (enterPressed && canSelect)) {
 			// Perform the selection based on the type
 			const IDX primarySelectionIdx = selectionIndices.front();
 			switch (selectionType) {
@@ -2626,6 +2684,16 @@ void UI::ShowRenderingControls(Window& window) {
 	if (ImGui::Checkbox("VSync", &vsync))
 		window.SetVSync(vsync);
 
+	// Eye-Dome Lighting (EDL) for crisp depth silhouettes on dense point clouds
+	if (ImGui::Checkbox("Eye-Dome Lighting (EDL)", &window.enableEDL))
+		window.RequestRedraw();
+	if (window.enableEDL) {
+		ImGui::Indent();
+		if (ImGui::SliderFloat("EDL Strength", &window.edlStrength, 0.f, 3.f, "%.2f"))
+			window.RequestRedraw();
+		ImGui::Unindent();
+	}
+
 	// Image overlay opacity (only show when in camera view mode)
 	if (window.GetCamera().IsCameraViewMode()) {
 		ImGui::Separator();
@@ -2708,17 +2776,23 @@ void UI::ShowMeshControls(Window& window) {
 		window.RequestRedraw();
 	if (window.showMesh) {
 		ImGui::Indent();
-		if (ImGui::Checkbox("Wireframe", &window.showMeshWireframe))
+		if (ImGui::Checkbox("Wireframe Overlay", &window.showMeshWireframe))
+			window.RequestRedraw();
+		if (ImGui::Checkbox("Flat Shading", &window.showMeshFlatShading))
 			window.RequestRedraw();
 		if (ImGui::Checkbox("Textured", &window.showMeshTextured))
 			window.RequestRedraw();
+		if (window.showMeshTextured) {
+			ImGui::SameLine();
+			if (ImGui::Checkbox("Shaded", &window.shadeTexturedMesh))
+				window.RequestRedraw();
+		}
 
-		// Sub-mesh controls
+		// Sub-mesh controls (filtered & clipped for large multi-atlas scenes)
 		if (!window.meshSubMeshVisible.empty()) {
 			ImGui::Separator();
 			ImGui::Text("Sub-meshes (%zu total)", window.meshSubMeshVisible.size());
 
-			// All/None buttons for convenience
 			ImGui::SameLine();
 			if (ImGui::SmallButton("All")) {
 				std::fill(window.meshSubMeshVisible.begin(), window.meshSubMeshVisible.end(), true);
@@ -2730,18 +2804,41 @@ void UI::ShowMeshControls(Window& window) {
 				window.RequestRedraw();
 			}
 
-			// Individual sub-mesh checkboxes
+			const bool useClip = window.meshSubMeshVisible.size() > 8;
+			if (useClip)
+				subMeshFilter.Draw("Filter##SubMesh", -FLT_MIN);
+
+			std::vector<std::pair<size_t, String>> items;
+			items.reserve(window.meshSubMeshVisible.size());
 			std::unordered_map<uint32_t, unsigned> layerSubmeshCounts;
 			FOREACH(i, window.meshSubMeshVisible) {
 				const uint32_t layerID(window.GetRenderer().GetMeshSubMeshLayerID(i));
 				const Scene::Layer* layer(window.GetScene().GetLayerByID(layerID));
 				const unsigned layerSubmeshIdx(layerSubmeshCounts[layerID]++);
-				const String label(layer == NULL ? String::FormatString("Sub-mesh %u", layerSubmeshIdx + 1) : String::FormatString("%s / mesh %u", layer->label.c_str(), layerSubmeshIdx + 1));
-				bool isVisible = window.meshSubMeshVisible[i];
+				String label(layer == NULL ? String::FormatString("Sub-mesh %u", layerSubmeshIdx + 1) : String::FormatString("%s / mesh %u", layer->label.c_str(), layerSubmeshIdx + 1));
+				if (!useClip || subMeshFilter.PassFilter(label.c_str()))
+					items.emplace_back(i, std::move(label));
+			}
+			const auto drawItem = [&](size_t idx, const String& label) {
+				bool isVisible = window.meshSubMeshVisible[idx];
 				if (ImGui::Checkbox(label, &isVisible)) {
-					window.meshSubMeshVisible[i] = isVisible;
+					window.meshSubMeshVisible[idx] = isVisible;
 					window.RequestRedraw();
 				}
+			};
+			if (useClip) {
+				const float childH = MINF(180.f * window.GetUIScale(), ImGui::GetTextLineHeightWithSpacing() * (items.size() + 1));
+				if (ImGui::BeginChild("##SubMeshList", ImVec2(0, MAXF(childH, 40.f)), true)) {
+					ImGuiListClipper clipper;
+					clipper.Begin(static_cast<int>(items.size()));
+					while (clipper.Step())
+						for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+							drawItem(items[row].first, items[row].second);
+				}
+				ImGui::EndChild();
+			} else {
+				for (const auto& it : items)
+					drawItem(it.first, it.second);
 			}
 		}
 		ImGui::Unindent();
@@ -2764,9 +2861,10 @@ void UI::ShowSelectionOverlay(const Window& window) {
 	ImVec2 work_size = vp->WorkSize;
 
 	// Position in bottom left corner
+	const float pad = PAD * window.GetUIScale();
 	ImVec2 window_pos;
-	window_pos.x = work_pos.x + PAD;
-	window_pos.y = work_pos.y + work_size.y - PAD;
+	window_pos.x = work_pos.x + pad;
+	window_pos.y = work_pos.y + work_size.y - pad;
 
 	ImGui::SetNextWindowPos(window_pos, ImGuiCond_Always, ImVec2(0.f, 1.f));
 	ImGui::SetNextWindowBgAlpha(0.35f);
@@ -3108,7 +3206,7 @@ void UI::ShowEstimateROIWorkflowWindow(Window& window) {
 
 	const char* axisLabels[] = { "Auto (-1)", "X (0)", "Y (1)", "Z (2)" };
 	int axisIndex = (opts.upAxis < 0) ? 0 : (opts.upAxis + 1);
-	if (ImGui::Combo("Up Axis", &axisIndex, axisLabels, IM_ARRAYSIZE(axisLabels))) {
+	if (ImGui::Combo("Up Axis", &axisIndex, axisLabels, IM_COUNTOF(axisLabels))) {
 		opts.upAxis = (axisIndex == 0) ? -1 : (axisIndex - 1);
 	}
 
@@ -3227,7 +3325,7 @@ void UI::ShowDensifyWorkflowWindow(Window& window) {
 
 	const char* fuseLabels[] = { "Merge only", "Fuse", "Dense fuse" };
 	int fuseFilter = (int)opts.fuseFilter;
-	if (ImGui::Combo("Fusion Filter", &fuseFilter, fuseLabels, IM_ARRAYSIZE(fuseLabels)))
+	if (ImGui::Combo("Fusion Filter", &fuseFilter, fuseLabels, IM_COUNTOF(fuseLabels)))
 		opts.fuseFilter = (unsigned)fuseFilter;
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Fusion quality level:\n- Merge only: Fast, just merge all points\n- Fuse: Standard fusion with outlier removal\n- Dense fuse: Slower but produces the densest, highest quality result,\n.  exploiting neighbor pixel estimates");
@@ -3240,9 +3338,9 @@ void UI::ShowDensifyWorkflowWindow(Window& window) {
 	};
 	const int fusionModeValues[] = { 0, 1, -1, -2 };
 	int fusionIndex = 0;
-	for (int i = 0; i < IM_ARRAYSIZE(fusionModeValues); ++i)
+	for (int i = 0; i < IM_COUNTOF(fusionModeValues); ++i)
 		if (fusionModeValues[i] == opts.fusionMode) { fusionIndex = i; break; }
-	if (ImGui::Combo("Fusion Mode", &fusionIndex, fusionModeLabels, IM_ARRAYSIZE(fusionModeLabels)))
+	if (ImGui::Combo("Fusion Mode", &fusionIndex, fusionModeLabels, IM_COUNTOF(fusionModeLabels)))
 		opts.fusionMode = fusionModeValues[fusionIndex];
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Processing mode:\n- Depth + Fusion: Complete pipeline (compute depth maps and fuse into point cloud)\n- Depth only: Only generate depth maps\n- Export depth: Save depth maps to disk without fusion\n- Fuse disparity: Fuse existing disparity maps into point cloud");
@@ -3453,7 +3551,7 @@ void UI::ShowRefineWorkflowWindow(Window& window) {
 		ImGui::SetTooltip("Resolution scaling factor between successive refinement scales.\nLower values create more gradual transitions between scales.");
 	const char* pairModes[] = { "Both references", "Alternate", "Left only", "Right only" };
 	int alternatePair = (int)opts.alternatePair;
-	if (ImGui::Combo("Reference Pair", &alternatePair, pairModes, IM_ARRAYSIZE(pairModes)))
+	if (ImGui::Combo("Reference Pair", &alternatePair, pairModes, IM_COUNTOF(pairModes)))
 		opts.alternatePair = (unsigned)alternatePair;
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Which image pairs to use as reference during multi-view refinement:\n- Both references: Use all paired views (most accurate)\n- Alternate: Switch between left/right (balanced)\n- Left/Right only: Use only one reference (faster, less accurate)");
@@ -3726,6 +3824,18 @@ void SettingsReadLine(ImGuiContext*, ImGuiSettingsHandler* handler, void* entry,
 	else if (sscanf(line, "ShowMeshTextured=%d", &intVal) == 1) {
 		window.showMeshTextured = (intVal != 0);
 	}
+	else if (sscanf(line, "ShowMeshFlatShading=%d", &intVal) == 1) {
+		window.showMeshFlatShading = (intVal != 0);
+	}
+	else if (sscanf(line, "ShadeTexturedMesh=%d", &intVal) == 1) {
+		window.shadeTexturedMesh = (intVal != 0);
+	}
+	else if (sscanf(line, "EnableEDL=%d", &intVal) == 1) {
+		window.enableEDL = (intVal != 0);
+	}
+	else if (sscanf(line, "EDLStrength=%f", &x) == 1) {
+		window.edlStrength = CLAMP(x, 0.f, 3.f);
+	}
 	else if (sscanf(line, "ShowBounds=%d", &intVal) == 1) {
 		window.showBounds = (intVal != 0);
 	}
@@ -3772,6 +3882,10 @@ void SettingsWriteAll(ImGuiContext*, ImGuiSettingsHandler* handler, ImGuiTextBuf
 	buf->appendf("ShowCameras=%d\n", window.showCameras ? 1 : 0);
 	buf->appendf("ShowMeshWireframe=%d\n", window.showMeshWireframe ? 1 : 0);
 	buf->appendf("ShowMeshTextured=%d\n", window.showMeshTextured ? 1 : 0);
+	buf->appendf("ShowMeshFlatShading=%d\n", window.showMeshFlatShading ? 1 : 0);
+	buf->appendf("ShadeTexturedMesh=%d\n", window.shadeTexturedMesh ? 1 : 0);
+	buf->appendf("EnableEDL=%d\n", window.enableEDL ? 1 : 0);
+	buf->appendf("EDLStrength=%f\n", window.edlStrength);
 	buf->appendf("ShowBounds=%d\n", window.showBounds ? 1 : 0);
 	buf->appendf("ImageOverlayOpacity=%f\n", window.imageOverlayOpacity);
 	buf->appendf("FontScale=%f\n", window.userFontScale);
@@ -3897,6 +4011,29 @@ bool UI::ShowSaveImageDialog(String& filename) {
 		DEBUG("File dialog error: %s", e.what());
 	}
 	return false;
+}
+
+String UI::GetUserConfigFolder() {
+	std::string base;
+	#ifdef _WIN32
+	if (const char* appData = std::getenv("APPDATA"))
+		base = std::string(appData) + "\\OpenMVS\\";
+	#elif defined(__APPLE__)
+	if (const char* home = std::getenv("HOME"))
+		base = std::string(home) + "/Library/Application Support/OpenMVS/";
+	#else
+	if (const char* xdg = std::getenv("XDG_CONFIG_HOME"))
+		base = std::string(xdg) + "/openMVS/";
+	else if (const char* home = std::getenv("HOME"))
+		base = std::string(home) + "/.config/openMVS/";
+	#endif
+	if (base.empty())
+		return Util::getApplicationFolder();
+	std::error_code ec;
+	std::filesystem::create_directories(base, ec);
+	if (ec)
+		return Util::getApplicationFolder();
+	return String(base.c_str());
 }
 
 void UI::SetupCustomSettings(Window& window) {

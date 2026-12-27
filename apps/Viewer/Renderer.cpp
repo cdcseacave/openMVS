@@ -81,8 +81,9 @@ bool Renderer::Initialize() {
 		// Set default lighting
 		SetLighting(Eigen::Vector3f(0.f, 0.f, 1.f), 1.f, Eigen::Vector3f(1.f, 1.f, 1.f));
 
-		// Enable point size and line width control
+		// Enable point size control and MSAA
 		GL_CHECK(glEnable(GL_PROGRAM_POINT_SIZE));
+		GL_CHECK(glEnable(GL_MULTISAMPLE));
 
 		// Enable depth testing
 		GL_CHECK(glEnable(GL_DEPTH_TEST));
@@ -105,6 +106,10 @@ bool Renderer::Initialize() {
 
 void Renderer::Release() {
 	Reset();
+	if (edlEmptyVAO) {
+		GL_CHECK(glDeleteVertexArrays(1, &edlEmptyVAO));
+		edlEmptyVAO = 0;
+	}
 }
 
 void Renderer::Reset() {
@@ -135,6 +140,7 @@ void Renderer::Reset() {
 
 	// Clear scene-dependent geometry buffers by allocating empty data
 	ReleasePickerBuffers();
+	ReleaseEDLBuffers();
 
 	if (pointCloudVBO)
 		pointCloudVBO->AllocateBuffer(0);
@@ -530,14 +536,22 @@ void Renderer::CreateShaders() {
 		#include "shaders/imageoverlay.frag"
 	);
 
-	// Selection shader (simple colored lines/points)
+	// Selection shader (instanced thick line expansion with clip-space near-plane clipping)
 	selectionShader = std::make_unique<Shader>(
 		#include "shaders/selection.vert"
 		,
 		#include "shaders/selection.frag"
-		,
-		#include "shaders/selection.geom"
 	);
+
+	// Eye-Dome Lighting post-process shader
+	edlShader = std::make_unique<Shader>(
+		#include "shaders/edl.vert"
+		,
+		#include "shaders/edl.frag"
+	);
+	edlShader->Use();
+	edlShader->SetInt("colorTex", 0);
+	edlShader->SetInt("depthTex", 1);
 
 	// 2D overlay shader for SelectionController
 	selectionOverlayShader = std::make_unique<Shader>(
@@ -692,11 +706,16 @@ void Renderer::SetupSelectionBuffers() {
 
 	selectionVAO->Bind();
 
-	// Position attribute (location 0)
+	// Instanced line segment attributes: each pair of vec3 vertices in selectionVBO
+	// feeds one quad instance via aStart (loc 0) and aEnd (loc 1).
 	selectionVBO->Bind();
-	selectionVAO->EnableAttribute(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+	selectionVAO->EnableAttribute(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+	selectionVAO->SetAttributeDivisor(0, 1);
+	selectionVAO->EnableAttribute(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
+	selectionVAO->SetAttributeDivisor(1, 1);
 
 	selectionVAO->Unbind();
+	GL_CHECK(glGenVertexArrays(1, &edlEmptyVAO));
 }
 
 void Renderer::SetupSelectionOverlayBuffers() {
@@ -1337,8 +1356,9 @@ void Renderer::RenderPointCloud(const Window& window) {
 	// Use the point cloud shader
 	pointCloudShader->Use();
 
-	// Set uniforms based on window settings
-	pointCloudShader->SetFloat("pointSize", window.pointSize);
+	// Set uniforms based on window settings (scale by DPR so points aren't tiny on HiDPI displays)
+	const float dpr = static_cast<float>(MAXF(window.GetDevicePixelRatio().x(), 1.0));
+	pointCloudShader->SetFloat("pointSize", window.pointSize * dpr);
 
 	pointCloudVAO->Bind();
 
@@ -1383,51 +1403,73 @@ void Renderer::RenderMesh(const Window& window) {
 	if (meshFaceCounts.empty())
 		return;
 
-	const bool isWireframe = window.showMeshWireframe;
+	const bool drawWireframe = window.showMeshWireframe;
 	const bool texturesEnabled = window.showMeshTextured;
-	if (isWireframe)
-		GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_LINE));
-	else
-		GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_FILL));
+	const bool flatShading = window.showMeshFlatShading;
+	const bool shadeTextured = window.shadeTexturedMesh;
 
 	meshVAO->Bind();
 	meshEBO->Bind();
 
-	// Render each sub-mesh
-	FOREACH(i, meshFaceCounts) {
-		// check if this sub-mesh should be rendered
-		if (!window.meshSubMeshVisible.empty() && !window.meshSubMeshVisible[i])
-			continue;
-		if (!IsLayerInPass(GetMeshSubMeshLayerID(i)))
-			continue;
-		const uint32_t textureIndex = i < meshTextureIndices.size() ? meshTextureIndices[i] : NO_ID;
-		const bool textureValid = textureIndex < meshTextures.size() && meshTextures[textureIndex].IsValid();
-		// check if this sub-mesh has a valid texture
-		const bool hasTexture = texturesEnabled && textureValid;
-		// select the appropriate shader based on texture availability for this sub-mesh
-		Shader* currentMeshShader = hasTexture ? meshTexturedShader.get() : meshShader.get();
-		currentMeshShader->Use();
-		// set uniforms
-		currentMeshShader->SetBool("wireframe", isWireframe);
-		if (hasTexture) {
-			GL_CHECK(glActiveTexture(GL_TEXTURE0));
-			GL_CHECK(glBindTexture(GL_TEXTURE_2D, meshTextures[textureIndex].GetID()));
-			currentMeshShader->SetInt("diffuseTexture", 0);
+	const auto drawSubMeshes = [&](bool wireframePass) {
+		if (wireframePass) {
+			GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_LINE));
+			GL_CHECK(glEnable(GL_POLYGON_OFFSET_LINE));
+			GL_CHECK(glPolygonOffset(-1.f, -1.f));
 		} else {
-			currentMeshShader->SetVector3("meshColor", Eigen::Vector3f(0.8f, 0.8f, 0.8f));
+			GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_FILL));
+			if (drawWireframe) {
+				GL_CHECK(glEnable(GL_POLYGON_OFFSET_FILL));
+				GL_CHECK(glPolygonOffset(1.f, 1.f));
+			}
 		}
-		// draw this sub-mesh
-		const MVS::Mesh::FIndex faceCountOffset = i > 0 ? meshFaceCounts[i - 1] : 0u;
-		const MVS::Mesh::FIndex faceCountTotal = meshFaceCounts[i];
-		const MVS::Mesh::FIndex faceCount = faceCountTotal - faceCountOffset;
-		const void* indexPtr = reinterpret_cast<const void*>(faceCountOffset * 3 * sizeof(uint32_t));
-		GL_CHECK(glDrawElements(GL_TRIANGLES, faceCount * 3, GL_UNSIGNED_INT, indexPtr));
-	}
+
+		Shader* activeShader = nullptr;
+		FOREACH(i, meshFaceCounts) {
+			if (!window.meshSubMeshVisible.empty() && !window.meshSubMeshVisible[i])
+				continue;
+			if (!IsLayerInPass(GetMeshSubMeshLayerID(i)))
+				continue;
+			const uint32_t textureIndex = i < meshTextureIndices.size() ? meshTextureIndices[i] : NO_ID;
+			const bool textureValid = textureIndex < meshTextures.size() && meshTextures[textureIndex].IsValid();
+			const bool hasTexture = !wireframePass && texturesEnabled && textureValid;
+			Shader* currentMeshShader = hasTexture ? meshTexturedShader.get() : meshShader.get();
+			if (currentMeshShader != activeShader) {
+				activeShader = currentMeshShader;
+				activeShader->Use();
+				activeShader->SetBool("wireframe", wireframePass);
+				if (hasTexture) {
+					activeShader->SetBool("applyShading", shadeTextured);
+					activeShader->SetInt("diffuseTexture", 0);
+				} else if (!wireframePass) {
+					activeShader->SetBool("flatShading", flatShading);
+					activeShader->SetVector3("meshColor", Eigen::Vector3f(0.8f, 0.8f, 0.8f));
+				}
+			}
+			if (hasTexture) {
+				GL_CHECK(glActiveTexture(GL_TEXTURE0));
+				GL_CHECK(glBindTexture(GL_TEXTURE_2D, meshTextures[textureIndex].GetID()));
+			}
+			const MVS::Mesh::FIndex faceCountOffset = i > 0 ? meshFaceCounts[i - 1] : 0u;
+			const MVS::Mesh::FIndex faceCount = meshFaceCounts[i] - faceCountOffset;
+			const void* indexPtr = reinterpret_cast<const void*>(faceCountOffset * 3 * sizeof(uint32_t));
+			GL_CHECK(glDrawElements(GL_TRIANGLES, faceCount * 3, GL_UNSIGNED_INT, indexPtr));
+		}
+
+		if (wireframePass) {
+			GL_CHECK(glDisable(GL_POLYGON_OFFSET_LINE));
+			GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_FILL));
+		} else if (drawWireframe) {
+			GL_CHECK(glDisable(GL_POLYGON_OFFSET_FILL));
+		}
+	};
+
+	// Shaded/textured fill pass, followed by optional wireframe overlay pass
+	drawSubMeshes(false);
+	if (drawWireframe)
+		drawSubMeshes(true);
 
 	meshVAO->Unbind();
-
-	// Reset polygon mode
-	GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_FILL));
 }
 
 void Renderer::RenderCameras(const Window& window) {
@@ -1634,15 +1676,24 @@ void Renderer::RenderSelection(const Window& window) {
 		selectionShader->SetVector3("selectionColor", Eigen::Vector3f(1.f, 1.f, 0.f)); // Yellow for other selections
 	}
 
-	// Render primary selection geometry as lines
-	GL_CHECK(glDrawArrays(GL_LINES, 0, selectionPrimitiveCount));
+	// Render primary selection geometry as instanced screen-space quads
+	const GLsizei primarySegments = static_cast<GLsizei>(selectionPrimitiveCount / 2);
+	if (primarySegments > 0)
+		GL_CHECK(glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, primarySegments));
 
 	// Render neighbor camera with different color
-	if (window.selectedNeighborCamera != NO_ID && neighborSelectionPrimitiveCount > 0) {
+	const GLsizei neighborSegments = static_cast<GLsizei>(neighborSelectionPrimitiveCount / 2);
+	if (window.selectedNeighborCamera != NO_ID && neighborSegments > 0) {
 		selectionShader->SetFloat("lineWidth", 1.f);
 		selectionShader->SetVector3("selectionColor", Eigen::Vector3f(1.f, 0.f, 1.f)); // Magenta for neighbor camera
-		// Render neighbor camera geometry as lines (starting after primary selection vertices)
-		GL_CHECK(glDrawArrays(GL_LINES, selectionPrimitiveCount, neighborSelectionPrimitiveCount));
+		// Note: OpenGL 3.3 Core lacks baseInstance, so offset attribute pointers temporarily
+		selectionVBO->Bind();
+		const size_t baseByteOffset = static_cast<size_t>(selectionPrimitiveCount) * 3 * sizeof(float);
+		selectionVAO->EnableAttribute(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)baseByteOffset);
+		selectionVAO->EnableAttribute(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(baseByteOffset + 3 * sizeof(float)));
+		GL_CHECK(glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, neighborSegments));
+		selectionVAO->EnableAttribute(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+		selectionVAO->EnableAttribute(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
 	}
 
 	selectionVAO->Unbind();
@@ -2123,11 +2174,12 @@ void Renderer::RenderSelectedGeometry(const Window& window) {
 			selectedFacesEBO->SetData(faceIdxBuf, GL_DYNAMIC_DRAW);
 	}
 
+	const float dpr = static_cast<float>(MAXF(window.GetDevicePixelRatio().x(), 1.0));
 	// Render selected points with a single batched draw call
 	if (window.showPointCloud && selectedPointsDrawCount > 0 && pointCount > 0) {
 		const LayerIndexRange* pointRange = FindPointLayerRange(activeLayer->id);
 		geometrySelectionShader->SetVector3("highlightColor", Eigen::Vector3f(1.f, 0.f, 0.f));
-		geometrySelectionShader->SetFloat("pointSize", window.pointSize * 2.5f);
+		geometrySelectionShader->SetFloat("pointSize", window.pointSize * 2.5f * dpr);
 		if (pointRange != nullptr)
 			geometrySelectionShader->SetVector2("confidenceWindow", pointRange->confidenceWindow);
 		pointCloudVAO->Bind();
@@ -2156,6 +2208,114 @@ void Renderer::RenderSelectedGeometry(const Window& window) {
 
 	// Restore OpenGL state
 	GL_CHECK(glDisable(GL_BLEND));
+}
+
+void Renderer::ReleaseEDLBuffers() {
+	if (edlColorTex) { GL_CHECK(glDeleteTextures(1, &edlColorTex)); edlColorTex = 0; }
+	if (edlDepthTex) { GL_CHECK(glDeleteTextures(1, &edlDepthTex)); edlDepthTex = 0; }
+	if (edlFBO) { GL_CHECK(glDeleteFramebuffers(1, &edlFBO)); edlFBO = 0; }
+	if (edlMSAAColorRBO) { GL_CHECK(glDeleteRenderbuffers(1, &edlMSAAColorRBO)); edlMSAAColorRBO = 0; }
+	if (edlMSAADepthRBO) { GL_CHECK(glDeleteRenderbuffers(1, &edlMSAADepthRBO)); edlMSAADepthRBO = 0; }
+	if (edlMSAARFBO) { GL_CHECK(glDeleteFramebuffers(1, &edlMSAARFBO)); edlMSAARFBO = 0; }
+	edlFBOSize = cv::Size(0, 0);
+	edlFBOSamples = 0;
+}
+
+void Renderer::EnsureEDLBuckets(int width, int height, int samples) {
+	if (edlFBO != 0 && edlFBOSize.width == width && edlFBOSize.height == height && edlFBOSamples == samples)
+		return;
+	ReleaseEDLBuffers();
+	edlFBOSize = cv::Size(width, height);
+	edlFBOSamples = samples;
+
+	// Single-sample resolve target (color + 32-bit float depth for artifact-free EDL)
+	GL_CHECK(glGenTextures(1, &edlColorTex));
+	GL_CHECK(glBindTexture(GL_TEXTURE_2D, edlColorTex));
+	GL_CHECK(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+
+	GL_CHECK(glGenTextures(1, &edlDepthTex));
+	GL_CHECK(glBindTexture(GL_TEXTURE_2D, edlDepthTex));
+	GL_CHECK(glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, width, height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+	GL_CHECK(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE));
+	GL_CHECK(glBindTexture(GL_TEXTURE_2D, 0));
+
+	GL_CHECK(glGenFramebuffers(1, &edlFBO));
+	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, edlFBO));
+	GL_CHECK(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, edlColorTex, 0));
+	GL_CHECK(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, edlDepthTex, 0));
+	ASSERT(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+
+	if (samples > 1) {
+		GL_CHECK(glGenRenderbuffers(1, &edlMSAAColorRBO));
+		GL_CHECK(glBindRenderbuffer(GL_RENDERBUFFER, edlMSAAColorRBO));
+		GL_CHECK(glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA8, width, height));
+
+		GL_CHECK(glGenRenderbuffers(1, &edlMSAADepthRBO));
+		GL_CHECK(glBindRenderbuffer(GL_RENDERBUFFER, edlMSAADepthRBO));
+		GL_CHECK(glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH_COMPONENT32F, width, height));
+		GL_CHECK(glBindRenderbuffer(GL_RENDERBUFFER, 0));
+
+		GL_CHECK(glGenFramebuffers(1, &edlMSAARFBO));
+		GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, edlMSAARFBO));
+		GL_CHECK(glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, edlMSAAColorRBO));
+		GL_CHECK(glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, edlMSAADepthRBO));
+		ASSERT(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+	}
+	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+}
+
+void Renderer::BeginEDLPass(const cv::Size& vpSize, const Eigen::Vector4f& clearColor, int msaaSamples) {
+	if (vpSize.width <= 0 || vpSize.height <= 0)
+		return;
+	EnsureEDLBuckets(vpSize.width, vpSize.height, msaaSamples);
+	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, edlMSAARFBO ? edlMSAARFBO : edlFBO));
+	GL_CHECK(glViewport(0, 0, vpSize.width, vpSize.height));
+	GL_CHECK(glClearColor(clearColor.x(), clearColor.y(), clearColor.z(), clearColor.w()));
+	GL_CHECK(glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT));
+}
+
+void Renderer::EndEDLPassAndComposite(const Camera& camera, float strength) {
+	if (!edlFBO || !edlShader || edlFBOSize.width <= 0 || edlFBOSize.height <= 0)
+		return;
+
+	if (edlMSAARFBO) {
+		GL_CHECK(glBindFramebuffer(GL_READ_FRAMEBUFFER, edlMSAARFBO));
+		GL_CHECK(glBindFramebuffer(GL_DRAW_FRAMEBUFFER, edlFBO));
+		GL_CHECK(glBlitFramebuffer(0, 0, edlFBOSize.width, edlFBOSize.height,
+			0, 0, edlFBOSize.width, edlFBOSize.height,
+			GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST));
+	}
+
+	GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, 0));
+	GL_CHECK(glViewport(0, 0, edlFBOSize.width, edlFBOSize.height));
+	GL_CHECK(glDisable(GL_DEPTH_TEST));
+	GL_CHECK(glDisable(GL_BLEND));
+
+	edlShader->Use();
+	edlShader->SetVector2("texelSize", Eigen::Vector2f(1.f / edlFBOSize.width, 1.f / edlFBOSize.height));
+	edlShader->SetFloat("edlStrength", strength);
+	edlShader->SetFloat("nearPlane", static_cast<float>(camera.GetNearPlane()));
+	edlShader->SetFloat("farPlane", static_cast<float>(camera.GetFarPlane()));
+	edlShader->SetBool("isOrtho", camera.IsOrthographic());
+
+	GL_CHECK(glActiveTexture(GL_TEXTURE0));
+	GL_CHECK(glBindTexture(GL_TEXTURE_2D, edlColorTex));
+	GL_CHECK(glActiveTexture(GL_TEXTURE1));
+	GL_CHECK(glBindTexture(GL_TEXTURE_2D, edlDepthTex));
+
+	GL_CHECK(glBindVertexArray(edlEmptyVAO));
+	GL_CHECK(glDrawArrays(GL_TRIANGLES, 0, 3));
+	GL_CHECK(glBindVertexArray(0));
+
+	GL_CHECK(glActiveTexture(GL_TEXTURE0));
+	GL_CHECK(glEnable(GL_DEPTH_TEST));
 }
 
 void Renderer::EndFrame() {
@@ -2275,7 +2435,7 @@ Renderer::PickResult Renderer::PickPrimitiveAt(const Point2f& screenPos, int rad
 	if (window.showPointCloud && pointCount > 0) {
 		pickerPointsShader->Use();
 		pickerPointsShader->SetUInt("uBaseID", baseFace);
-		pickerPointsShader->SetFloat("pointSize", window.pointSize);
+		pickerPointsShader->SetFloat("pointSize", window.pointSize * static_cast<float>(MAXF(window.GetDevicePixelRatio().x(), 1.0)));
 		pointCloudVAO->Bind();
 		for (const LayerIndexRange& range : pointLayerRanges) {
 			if (window.compareMode && !layerAtCursor(range.layerID))

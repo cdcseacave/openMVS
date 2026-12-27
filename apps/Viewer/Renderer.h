@@ -194,6 +194,18 @@ private:
 	GLuint pickDepthRBO; // depth renderbuffer
 	cv::Size pickFBOSize;
 
+	// Eye-Dome Lighting (EDL) offscreen pass (optional MSAA FBO resolved into single-sample textures)
+	std::unique_ptr<Shader> edlShader;
+	GLuint edlMSAARFBO = 0;
+	GLuint edlMSAAColorRBO = 0;
+	GLuint edlMSAADepthRBO = 0;
+	GLuint edlFBO = 0;
+	GLuint edlColorTex = 0;
+	GLuint edlDepthTex = 0;
+	GLuint edlEmptyVAO = 0;
+	cv::Size edlFBOSize{0, 0};
+	int edlFBOSamples = 0;
+
 public:
 	Renderer();
 	~Renderer();
@@ -247,6 +259,9 @@ public:
 	};
 	PickResult PickPrimitiveAt(const Point2f& screenPos, int radius, const Window& window);
 
+	void BeginEDLPass(const cv::Size& vpSize, const Eigen::Vector4f& clearColor, int msaaSamples);
+	void EndEDLPassAndComposite(const Camera& camera, float strength);
+	bool HasPointCloud() const { return pointCount > 0; }
 	void EndFrame();
 
 	// Getters
@@ -298,6 +313,8 @@ private:
 	void EnsurePickFBOSize(int width, int height);
 	// Release picker buffers (textures, renderbuffers, FBO)
 	void ReleasePickerBuffers();
+	void EnsureEDLBuckets(int width, int height, int samples);
+	void ReleaseEDLBuffers();
 
 	const LayerIndexRange* FindPointLayerRange(uint32_t layerID) const;
 	const LayerFaceMap* FindMeshLayerMap(uint32_t layerID) const;

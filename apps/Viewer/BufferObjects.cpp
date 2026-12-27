@@ -160,6 +160,10 @@ void VAO::EnableAttribute(GLuint index, GLint size, GLenum type, GLboolean norma
 	GL_CHECK(glVertexAttribPointer(index, size, type, normalized, stride, pointer));
 }
 
+void VAO::SetAttributeDivisor(GLuint index, GLuint divisor) {
+	GL_CHECK(glVertexAttribDivisor(index, divisor));
+}
+
 void VAO::DisableAttribute(GLuint index) {
 	GL_CHECK(glDisableVertexAttribArray(index));
 }
@@ -187,6 +191,17 @@ void UBO::BindToShader(const Shader& shader, const std::string& blockName) {
 	}
 }
 
+void UBO::Allocate(size_t size, GLenum usage) {
+	Bind();
+	GL_CHECK(glBufferData(GL_UNIFORM_BUFFER, size, nullptr, usage));
+}
+
+template<typename T>
+void UBO::Update(const T& data) {
+	GL_CHECK(glBindBuffer(GL_UNIFORM_BUFFER, id));
+	GL_CHECK(glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(T), &data));
+}
+
 template<typename T>
 void UBO::SetData(const T& data, GLenum usage) {
 	Bind();
@@ -199,6 +214,8 @@ void UBO::SetSubData(const void* data, size_t offset, size_t size) {
 }
 
 // Explicit template instantiations for common uniform buffer types
+template void UBO::Update<ViewProjectionData>(const ViewProjectionData&);
+template void UBO::Update<LightingData>(const LightingData&);
 template void UBO::SetData<ViewProjectionData>(const ViewProjectionData&, GLenum);
 template void UBO::SetData<LightingData>(const LightingData&, GLenum);
 /*----------------------------------------------------------------*/

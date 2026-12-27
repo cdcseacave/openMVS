@@ -120,6 +120,7 @@ public:
 	void Unbind() const;
 
 	void EnableAttribute(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void* pointer);
+	void SetAttributeDivisor(GLuint index, GLuint divisor);
 	void DisableAttribute(GLuint index);
 
 	GLuint GetID() const { return id; }
@@ -148,6 +149,10 @@ public:
 
 	void Bind() const;
 	void BindToShader(const Shader& shader, const std::string& blockName);
+
+	void Allocate(size_t size, GLenum usage = GL_DYNAMIC_DRAW);
+	template<typename T>
+	void Update(const T& data);
 
 	template<typename T>
 	void SetData(const T& data, GLenum usage = GL_DYNAMIC_DRAW);

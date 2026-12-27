@@ -106,6 +106,8 @@ private:
 	// Fullscreen state (replaces static locals in F11 handler)
 	bool isFullscreen;
 	int windowedX, windowedY, windowedWidth, windowedHeight;
+	int msaaSamples;
+	bool fpsMouseCaptured;
 
 public:
 	// Selection state
@@ -140,6 +142,10 @@ public:
 	bool showMesh;
 	bool showMeshWireframe;
 	bool showMeshTextured;
+	bool showMeshFlatShading;
+	bool shadeTexturedMesh;
+	bool enableEDL;
+	float edlStrength;
 	bool showBounds; // draw the scene oriented bounding-box wireframe
 	// Compare view (A|B): each layer renders only on its assigned side. Two flavors:
 	//  - swipe: both sides share the full-window projection and are separated by a
@@ -230,6 +236,8 @@ public:
 	void SetTitle(const String& title);
 	void SetVisible(bool visible);
 	void SetVSync(bool enable);
+	void SetFPSMouseCapture(bool capture);
+	int GetMSAASamples() const { return msaaSamples; }
 	void ConfirmClose(); // close without another unsaved-changes prompt
 	void RequestAttention(); // request window attention (flash in taskbar)
 	void Focus(); // bring window to front and give it focus
