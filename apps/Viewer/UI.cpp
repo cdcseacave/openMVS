@@ -86,7 +86,12 @@ UI::UI()
 	, menuTriggerHeight(50.f)
 	, lastMenuInteraction(0.0)
 	, menuFadeOutDelay(2.f)
+	, logVersion(0)
+	, filteredLogVersion(UINT64_MAX)
+	, consoleAutoScroll(true)
+	, consoleScrollToBottom(false)
 	, deltaTime(0.0)
+	, lastRenderMs(0.0)
 	, frameCount(0)
 	, fps(0.f)
 {
@@ -239,26 +244,20 @@ void UI::ShowMainMenuBar(Window& window) {
 			#else
 			if (ImGui::MenuItem("Open Scene...", "Ctrl+O", false, !backgroundWork)) {
 			#endif
-				// Open file dialog and load scene if file selected
-				window.SetVisible(false);
 				std::vector<String> filenames;
 				if (ShowOpenFileDialog(filenames) && ConfirmDiscardChanges(scene, "open another scene"))
 					scene.OpenFiles(filenames, true);
-				window.SetVisible(true);
 			}
 			if (ImGui::MenuItem("Add Layer...", nullptr, false, !backgroundWork)) {
-				window.SetVisible(false);
 				std::vector<String> filenames;
 				if (ShowOpenFileDialog(filenames))
 					scene.OpenFiles(filenames, false);
-				window.SetVisible(true);
 			}
 			#ifdef __APPLE__
 			if (ImGui::MenuItem("Save Scene", "Cmd+S", false, scene.IsOpen() && !backgroundWork)) {
 			#else
 			if (ImGui::MenuItem("Save Scene", "Ctrl+S", false, scene.IsOpen() && !backgroundWork)) {
 			#endif
-				// Save scene to current file
 				scene.Save();
 			}
 			#ifdef __APPLE__
@@ -266,40 +265,33 @@ void UI::ShowMainMenuBar(Window& window) {
 			#else
 			if (ImGui::MenuItem("Save Scene As...", "Ctrl+Shift+S", false, scene.IsOpen() && !backgroundWork)) {
 			#endif
-				// Always prompt for save location
-				window.SetVisible(false);
 				String filename;
 				if (ShowSaveFileDialog(filename))
 					scene.Save(filename);
-				window.SetVisible(true);
 			}
 			#ifdef __APPLE__
-			if (ImGui::MenuItem("Save Screenshot...", "Cmd+Shift+P", false, window.IsValid())) {
+			if (ImGui::MenuItem("Save Screenshot...", "Cmd+X", false, window.IsValid())) {
 			#else
 			if (ImGui::MenuItem("Save Screenshot", "Ctrl+X", false, window.IsValid())) {
 			#endif
-				window.SetVisible(false);
 				String filename = "screenshot.png";
 				if (ShowSaveImageDialog(filename)) {
 					if (Util::getFileExt(filename).empty())
 						filename += ".png";
 					window.RequestScreenshot(filename);
 				}
-				window.SetVisible(true);
 			}
 			#ifdef __APPLE__
-			if (ImGui::MenuItem("Save Screenshot (with UI)...", "Cmd+Opt+Shift+P", false, window.IsValid())) {
+			if (ImGui::MenuItem("Save Screenshot (with UI)...", "Cmd+Shift+X", false, window.IsValid())) {
 			#else
 			if (ImGui::MenuItem("Save Screenshot (with UI)", "Ctrl+Shift+X", false, window.IsValid())) {
 			#endif
-				window.SetVisible(false);
 				String filename = "screenshot.png";
 				if (ShowSaveImageDialog(filename)) {
 					if (Util::getFileExt(filename).empty())
 						filename += ".png";
 					window.RequestScreenshot(filename, true);
 				}
-				window.SetVisible(true);
 			}
 			#ifdef __APPLE__
 			if (ImGui::MenuItem("Close", "Cmd+W", false, scene.IsOpen() && !backgroundWork)) {
@@ -508,10 +500,12 @@ void UI::ShowCameraControls(Window& window) {
 		Camera& camera = window.GetCamera();
 
 		// Navigation mode
-		const char* navModes[] = { "Arcball", "First Person", "Selection" };
+		const char* navModes[] = { "Arcball", "First Person", "Selection", "BBox Edit" };
 		int currentMode = (int)window.GetControlMode();
-		if (ImGui::Combo("Navigation Mode", &currentMode, navModes, IM_ARRAYSIZE(navModes)))
-			window.SetControlMode((Window::ControlMode)currentMode);
+		if (currentMode >= 0 && currentMode < (int)IM_ARRAYSIZE(navModes)) {
+			if (ImGui::Combo("Navigation Mode", &currentMode, navModes, IM_ARRAYSIZE(navModes)))
+				window.SetControlMode((Window::ControlMode)currentMode);
+		}
 
 		// Projection mode
 		bool ortho = camera.IsOrthographic();
@@ -786,18 +780,13 @@ void UI::ShowSelectionControls(Window& window) {
 					MVS::Scene croppedScene = scene.CropToPoints(selectedPointIndices, static_cast<unsigned>(minPoints));
 					// Check if we got a valid cropped scene
 					if (!croppedScene.IsEmpty()) {
-						// Show save dialog and export the new scene
-						window.SetVisible(false);
 						String filename;
 						if (ShowSaveFileDialog(filename)) {
-							// Ensure .mvs extension
 							if (Util::getFileExt(filename).empty())
 								filename += ".mvs";
-							// Save the cropped scene directly
 							if (!croppedScene.Save(filename, scene.nArchiveType))
 								DEBUG("error: failed to save cropped scene to '%s'", filename.c_str());
 						}
-						window.SetVisible(true);
 						ImGui::CloseCurrentPopup();
 					} else {
 						ImGui::TextColored(ImVec4(1.f, 0.6f, 0.6f, 1.f),
@@ -1206,19 +1195,15 @@ void UI::ShowLayersPanel(Window& window)
 	}
 
 	if (ImGui::Button("Open...", ImVec2(90, 0))) {
-		window.SetVisible(false);
 		std::vector<String> filenames;
 		if (ShowOpenFileDialog(filenames) && ConfirmDiscardChanges(scene, "open another scene"))
 			scene.OpenFiles(filenames, true);
-		window.SetVisible(true);
 	}
 	ImGui::SameLine();
 	if (ImGui::Button("Add...", ImVec2(90, 0))) {
-		window.SetVisible(false);
 		std::vector<String> filenames;
 		if (ShowOpenFileDialog(filenames))
 			scene.OpenFiles(filenames, false);
-		window.SetVisible(true);
 	}
 	ImGui::SameLine();
 	if (ImGui::Button("Show All", ImVec2(90, 0)))
@@ -1496,83 +1481,75 @@ void UI::ShowConsoleOverlay(Window& window)
 	if (!showConsoleOverlay)
 		return;
 
-	ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-								   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-								   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_HorizontalScrollbar;
+	ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+								   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+								   ImGuiWindowFlags_NoMove;
 
 	const ImGuiViewport* vp = ImGui::GetMainViewport();
-	ImVec2 work_pos = vp->WorkPos;
-	ImVec2 work_size = vp->WorkSize;
-	ImVec2 window_pos, window_pos_pivot;
-
-	// bottom-right corner
-	window_pos.x = work_pos.x + work_size.x - PAD;
-	window_pos.y = work_pos.y + work_size.y - PAD;
-	window_pos_pivot.x = 1.f;
-	window_pos_pivot.y = 1.f;
-
-	ImGui::SetNextWindowPos(window_pos, ImGuiCond_Always, window_pos_pivot);
-	ImGui::SetNextWindowBgAlpha(0.35f);
+	const ImVec2 work_pos = vp->WorkPos;
+	const ImVec2 work_size = vp->WorkSize;
 	const float uiScale = window.GetUIScale();
-	ImGui::SetNextWindowSizeConstraints(
-		ImVec2(MINF(work_size.x * 0.8f, 400.f * uiScale), MINF(work_size.y * 0.4f, 100.f * uiScale)),
-		ImVec2(MINF(work_size.x * 0.8f, 800.f * uiScale), MINF(work_size.y * 0.4f, 200.f * uiScale)));
+	const ImVec2 window_pos(work_pos.x + work_size.x - PAD, work_pos.y + work_size.y - PAD);
+	const ImVec2 window_size(
+		MINF(work_size.x * 0.8f, 640.f * uiScale),
+		MINF(work_size.y * 0.4f, 180.f * uiScale));
+
+	ImGui::SetNextWindowPos(window_pos, ImGuiCond_Always, ImVec2(1.f, 1.f));
+	ImGui::SetNextWindowSize(window_size, ImGuiCond_Always);
+	ImGui::SetNextWindowBgAlpha(0.45f);
 
 	if (ImGui::Begin("Console", &showConsoleOverlay, window_flags)) {
-		// use the last item's rect (the child) in screen coordinates — this anchors the buttons
-		// to the child's outer rectangle so they don't move with the child's scroll.
-		ImVec2 child_min = ImGui::GetItemRectMin();
-		ImVec2 child_max = ImGui::GetItemRectMax();
-
-		// copy out-of-lock to avoid holding lock during ImGui calls
-		std::vector<String> copyLines; {
-			std::lock_guard<std::mutex> lock(logMutex);
-			copyLines.assign(logBuffer.begin(), logBuffer.end());
-		}
-		// copy lines to ImGui
-		for (const auto &line : copyLines)
-			ImGui::TextUnformatted(line.c_str());
-		// auto-scroll to bottom if already at bottom
-		if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
-			ImGui::SetScrollHereY(1.0f);
-		ImGui::SetNextItemAllowOverlap();
-
-		// render overlay buttons on top-right of the LogRegion (draw after child so they're on top)
-		const auto CalcButtonWidth = []() {
-			ImGuiStyle& style = ImGui::GetStyle();
-			const char* btnLabels[2] = { "Clear", "Copy" };
-			float totalButtonsWidth = 0.f;
-			for (int i = 0; i < 2; ++i) {
-				ImVec2 txtSize = ImGui::CalcTextSize(btnLabels[i]);
-				float btnW = txtSize.x + style.FramePadding.x * 2.f;
-				totalButtonsWidth += btnW;
-			}
-			totalButtonsWidth += style.ItemSpacing.x * 3.f; // spacing between 2 buttons
-			ImVec2 btn_width;
-			btn_width.x = -totalButtonsWidth;
-			btn_width.y = style.ItemSpacing.y * 2.f;
-			return btn_width;
-		};
-		const ImVec2 btn_width = CalcButtonWidth();
-
-		// move cursor to absolute screen position and render buttons (they will be drawn on top)
-		ImVec2 btn_pos;
-		btn_pos.x = child_max.x + btn_width.x;
-		btn_pos.y = child_min.y + btn_width.y;
-		ImGui::SetCursorScreenPos(btn_pos);
 		if (ImGui::SmallButton("Clear")) {
 			std::lock_guard<std::mutex> lock(logMutex);
 			logBuffer.clear();
+			++logVersion;
+			filteredLogIndices.clear();
 		}
 		ImGui::SameLine();
 		if (ImGui::SmallButton("Copy")) {
-			std::string all; {
+			std::string all;
+			{
 				std::lock_guard<std::mutex> lock(logMutex);
-				for (const auto &s : logBuffer)
+				for (const auto& s : logBuffer) {
 					all += s.c_str();
+					all += '\n';
+				}
 			}
 			ImGui::SetClipboardText(all.c_str());
 		}
+		ImGui::SameLine();
+		ImGui::Checkbox("Auto-scroll", &consoleAutoScroll);
+		ImGui::SameLine();
+		const bool filterChanged = consoleFilter.Draw("##ConsoleFilter", -FLT_MIN);
+		ImGui::Separator();
+
+		if (ImGui::BeginChild("##ConsoleScroll", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar)) {
+			std::lock_guard<std::mutex> lock(logMutex);
+			const bool hasFilter = consoleFilter.IsActive();
+			if (hasFilter && (filteredLogVersion != logVersion || filterChanged)) {
+				filteredLogIndices.clear();
+				filteredLogIndices.reserve(logBuffer.size());
+				for (size_t i = 0; i < logBuffer.size(); ++i) {
+					if (consoleFilter.PassFilter(logBuffer[i].c_str()))
+						filteredLogIndices.push_back(i);
+				}
+				filteredLogVersion = logVersion;
+			}
+			const int totalLines = static_cast<int>(hasFilter ? filteredLogIndices.size() : logBuffer.size());
+			ImGuiListClipper clipper;
+			clipper.Begin(totalLines);
+			while (clipper.Step()) {
+				for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+					const size_t idx = hasFilter ? filteredLogIndices[row] : static_cast<size_t>(row);
+					ImGui::TextUnformatted(logBuffer[idx].c_str());
+				}
+			}
+			if (consoleScrollToBottom || (consoleAutoScroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 2.f)) {
+				ImGui::SetScrollHereY(1.0f);
+				consoleScrollToBottom = false;
+			}
+		}
+		ImGui::EndChild();
 	}
 	ImGui::End();
 }
@@ -1600,10 +1577,13 @@ void UI::ShowPerformanceOverlay(Window& window) {
 
 	if (ImGui::Begin("Performance", &showPerformanceOverlay, window_flags)) {
 		if (window.renderOnlyOnChange) {
-			ImGui::Text("Frame Time: %.3f ms", deltaTime);
+			ImGui::Text("Frame Time: %.2f ms", lastRenderMs);
 		} else {
 			ImGui::Text("FPS: %.1f", fps);
-			ImGui::Text("Frame Time: %.3f ms", 1000.f / fps);
+			if (fps > 0.f)
+				ImGui::Text("Frame Time: %.2f ms", 1000.f / fps);
+			else
+				ImGui::Text("Frame Time: %.2f ms", lastRenderMs);
 		}
 		ImGui::Separator();
 		if (ImGui::IsMousePosValid())
@@ -1707,7 +1687,14 @@ void UI::ShowViewportOverlay(const Window& window) {
 		ImGui::Text("FOV: %.1f°", camera.GetFOV());
 		ImGui::Text("Mode: %s", camera.IsOrthographic() ? "Orthographic" : "Perspective");
 		// Navigation mode display
-		const char* modeText(window.GetControlMode() == Window::CONTROL_ARCBALL ? "Arcball" : window.GetControlMode() == Window::CONTROL_FIRST_PERSON ? "First Person" : "Selection");
+		const char* modeText = "Unknown";
+		switch (window.GetControlMode()) {
+		case Window::CONTROL_ARCBALL: modeText = "Arcball"; break;
+		case Window::CONTROL_FIRST_PERSON: modeText = "First Person"; break;
+		case Window::CONTROL_SELECTION: modeText = "Selection"; break;
+		case Window::CONTROL_BBOX_EDIT: modeText = "BBox Edit"; break;
+		default: break;
+		}
 		ImGui::Text("Navigation: %s", modeText);
 	}
 	ImGui::End();
@@ -2286,21 +2273,18 @@ void UI::ShowCameraInfoDialog(Window& window) {
 						ImGui::TableNextRow();
 						ImGui::TableSetColumnIndex(0);
 						// Highlight and make the entire row clickable by using Selectable
-						const bool isSelected(window.selectedNeighborCamera == neighbor.ID);
+						const MVS::IIndex neighborViewerIdx = scene.ImageIdxMVS2Viewer(neighbor.ID);
+						const bool isSelected(neighborViewerIdx != NO_ID && window.selectedNeighborCamera == neighborViewerIdx);
 						String rowLabel = String::FormatString("%u/%u##neighbor_%u", neighbor.ID, neighborImage.ID, neighbor.ID);
 						bool rowClicked = ImGui::Selectable(rowLabel.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
 						// Handle row click
-						if (rowClicked) {
-							// Deselect if already selected, or select it otherwise
-							const bool wasSelected = (window.selectedNeighborCamera == neighbor.ID);
-							window.selectedNeighborCamera = wasSelected ? NO_ID : scene.ImageIdxMVS2Viewer(neighbor.ID);
+						if (rowClicked && neighborViewerIdx != NO_ID) {
+							window.selectedNeighborCamera = isSelected ? NO_ID : neighborViewerIdx;
 							// Highlight shared points if using track-based neighbors and a neighbor is selected
-							if (useTrackBasedNeighbors && !wasSelected && !mvs_scene.pointcloud.IsEmpty()) {
-								// Get the shared points for this neighbor
+							if (useTrackBasedNeighbors && !isSelected && !mvs_scene.pointcloud.IsEmpty()) {
 								const auto& sharedPoints = scene.GetTrackBasedNeighbors()[selectedCameraIdx][i].sharedPoints;
 								window.GetSelectionController().setSelectedPoints(sharedPoints, mvs_scene.pointcloud.points.size());
-							} else if (wasSelected) {
-								// Clear selection when deselecting
+							} else if (isSelected) {
 								window.GetSelectionController().clearSelection();
 							}
 							window.GetRenderer().UploadSelection(window);
@@ -2561,12 +2545,14 @@ void UI::ShowSavePromptDialog(Window& window) {
 	}
 }
 
-void UI::UpdateFrameStats(double frameDeltaTime) {
+void UI::UpdateFrameStats(double frameDeltaTime, double renderTimeMs) {
 	constexpr float updateInterval = 0.5f; // Update every 500ms
+	if (renderTimeMs > 0.0)
+		lastRenderMs = renderTimeMs;
 	++frameCount;
 	deltaTime += frameDeltaTime;
 	if (deltaTime >= updateInterval) {
-		fps = static_cast<double>(frameCount) / deltaTime;
+		fps = static_cast<float>(static_cast<double>(frameCount) / deltaTime);
 		deltaTime = 0;
 		frameCount = 0;
 	}
@@ -2635,6 +2621,10 @@ void UI::ShowRenderingControls(Window& window) {
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Optimize performance by rendering only when scene changes\n"
 						  "Reduces CPU/GPU usage for static scenes");
+
+	bool vsync = window.vsync;
+	if (ImGui::Checkbox("VSync", &vsync))
+		window.SetVSync(vsync);
 
 	// Image overlay opacity (only show when in camera view mode)
 	if (window.GetCamera().IsCameraViewMode()) {
@@ -2936,12 +2926,27 @@ bool UI::IsMenuInUse() const {
 // Append log messages from the Log system (may be called from any thread)
 void UI::RecordLog(const String& msg)
 {
-	// Thread-safe append to buffer. We don't touch ImGui state here.
+	// Split on newlines and strip CR so every logBuffer entry is exactly one line
+	const char* cur = msg.c_str();
+	const char* end = cur + msg.length();
 	{
 		std::lock_guard<std::mutex> lock(logMutex);
-		logBuffer.push_back(msg);
-		while (logBuffer.size() > MAX_UI_LOG_LINES)
-			logBuffer.pop_front();
+		while (cur < end) {
+			const char* nl = static_cast<const char*>(memchr(cur, '\n', static_cast<size_t>(end - cur)));
+			const char* lineEnd = nl ? nl : end;
+			const char* trimmedEnd = lineEnd;
+			while (trimmedEnd > cur && trimmedEnd[-1] == '\r')
+				--trimmedEnd;
+			if (trimmedEnd > cur) {
+				logBuffer.emplace_back(std::string(cur, trimmedEnd).c_str());
+				while (logBuffer.size() > MAX_UI_LOG_LINES)
+					logBuffer.pop_front();
+			}
+			cur = nl ? (nl + 1) : end;
+		}
+		++logVersion;
+		if (consoleAutoScroll)
+			consoleScrollToBottom = true;
 	}
 	Window::RequestRedraw();
 }
@@ -2952,6 +2957,19 @@ bool UI::WantCaptureMouse() const {
 
 bool UI::WantCaptureKeyboard() const {
 	return ImGui::GetIO().WantCaptureKeyboard;
+}
+
+bool UI::NeedsPeriodicRedraw() const {
+	return showMainMenu || ImGui::IsAnyItemActive() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
+}
+
+bool UI::HasOpenOverlayOrDialog() const {
+	return showAboutDialog || showHelpDialog || showExportDialog || showSavePromptDialog ||
+		showSceneInfo || showCameraInfoDialog || showCameraControls || showSelectionDialog ||
+		showRenderSettings || showBoundingBoxControls || showLayersPanel || showPointObservations ||
+		showEstimateROIWorkflow || showDensifyWorkflow || showReconstructWorkflow ||
+		showRefineWorkflow || showTextureWorkflow || showBatchWorkflow ||
+		showMainMenu || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
 }
 
 void UI::HandleGlobalKeys(Window& window) {
@@ -3021,6 +3039,22 @@ void UI::HandleGlobalKeys(Window& window) {
 		}
 		if (showBatchWorkflow) {
 			showBatchWorkflow = false;
+			return;
+		}
+		if (showEstimateROIWorkflow) {
+			showEstimateROIWorkflow = false;
+			return;
+		}
+		if (showLayersPanel) {
+			showLayersPanel = false;
+			return;
+		}
+		if (showPointObservations) {
+			showPointObservations = false;
+			return;
+		}
+		if (showSavePromptDialog) {
+			showSavePromptDialog = false;
 			return;
 		}
 
@@ -3651,6 +3685,9 @@ void SettingsReadLine(ImGuiContext*, ImGuiSettingsHandler* handler, void* entry,
 	if (sscanf(line, "RenderOnlyOnChange=%d", &intVal) == 1) {
 		window.renderOnlyOnChange = (intVal != 0);
 	}
+	else if (sscanf(line, "VSync=%d", &intVal) == 1) {
+		window.SetVSync(intVal != 0);
+	}
 	else if (sscanf(line, "ClearColor=%f,%f,%f,%f", &x, &y, &z, &w) == 4) {
 		window.clearColor = Eigen::Vector4f(x, y, z, w);
 	}
@@ -3719,6 +3756,7 @@ void SettingsWriteAll(ImGuiContext*, ImGuiSettingsHandler* handler, ImGuiTextBuf
 	Window& window = *reinterpret_cast<Window*>(handler->UserData);
 	buf->appendf("[%s][Window]\n", handler->TypeName);
 	buf->appendf("RenderOnlyOnChange=%d\n", window.renderOnlyOnChange ? 1 : 0);
+	buf->appendf("VSync=%d\n", window.vsync ? 1 : 0);
 	buf->appendf("ClearColor=%f,%f,%f,%f\n",
 		window.clearColor[0], window.clearColor[1],
 		window.clearColor[2], window.clearColor[3]);

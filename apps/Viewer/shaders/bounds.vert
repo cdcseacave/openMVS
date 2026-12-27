@@ -10,7 +10,10 @@ layout (std140) uniform ViewProjection {
     vec3 cameraPos;
 };
 
+uniform float pointSize = 1.0;
+
 void main() {
     gl_Position = viewProjection * vec4(aPos, 1.0);
+    gl_PointSize = pointSize;
 }
 )glsl"

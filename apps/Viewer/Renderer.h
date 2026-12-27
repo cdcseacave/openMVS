@@ -113,6 +113,13 @@ private:
 
 	// Geometry selection highlighting (for SelectionController)
 	std::unique_ptr<Shader> geometrySelectionShader;
+	std::unique_ptr<VBO> selectedPointsEBO;
+	std::unique_ptr<VBO> selectedFacesEBO;
+	uint64_t selectedGeomRevision = 0;
+	uint32_t selectedGeomLayerID = NO_ID;
+	size_t selectedSubMeshMaskHash = 0;
+	uint32_t selectedPointsDrawCount = 0;
+	uint32_t selectedFacesIndexCount = 0;
 
 	// Camera frustum rendering
 	std::unique_ptr<Shader> cameraShader;

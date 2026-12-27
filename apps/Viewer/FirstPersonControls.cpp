@@ -125,6 +125,19 @@ void FirstPersonControls::update(double deltaTime) {
 	processMovement(deltaTime);
 }
 
+bool FirstPersonControls::isMoving() const {
+	return keys[GLFW_KEY_W] || keys[GLFW_KEY_S] ||
+		keys[GLFW_KEY_A] || keys[GLFW_KEY_D] ||
+		keys[GLFW_KEY_Q] || keys[GLFW_KEY_E];
+}
+
+void FirstPersonControls::clearInput() {
+	isDragging = false;
+	firstMouse = true;
+	for (int i = 0; i < 512; ++i)
+		keys[i] = false;
+}
+
 void FirstPersonControls::rotate(double deltaYaw, double deltaPitch) {
 	yaw += deltaYaw;
 	pitch += deltaPitch;
@@ -146,9 +159,11 @@ void FirstPersonControls::move(const Eigen::Vector3d& direction, double distance
 void FirstPersonControls::processMovement(double deltaTime) {
 	double speed = movementSpeed;
 
-	// Sprint modifier
+	// Speed modifiers: Shift sprints, Ctrl moves slowly for fine positioning
 	if (keys[GLFW_KEY_LEFT_SHIFT] || keys[GLFW_KEY_RIGHT_SHIFT])
 		speed *= sprintMultiplier;
+	else if (keys[GLFW_KEY_LEFT_CONTROL] || keys[GLFW_KEY_RIGHT_CONTROL])
+		speed *= 0.25;
 
 	double velocity = speed * deltaTime;
 

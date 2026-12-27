@@ -426,7 +426,6 @@ Scene::~Scene() {
 void Scene::Reset()
 {
 	window.Reset();
-	trackBasedNeighbors.Release();
 	batchWorkflowActive = false;
 	batchWorkflowQueue.clear();
 	ClearLayers();
@@ -444,7 +443,6 @@ void Scene::Release()
 	}
 	Reset();
 	window.Release();
-	glfwTerminate();
 }
 
 bool Scene::Initialize(const cv::Size& size, const String& windowName, const String& fileName, const String& geometryFileName) {
@@ -616,6 +614,28 @@ void Scene::RefreshLayerState(Layer& layer, bool rebuildImages)
 	}
 }
 
+void Scene::RefreshLayerBounds(Layer& layer)
+{
+	const MVS::Scene& scene(layer.scene);
+	AABB3f bounds(true);
+	if (scene.IsBounded()) {
+		bounds = scene.obb.GetAABB();
+	} else {
+		if (!scene.pointcloud.IsEmpty())
+			bounds = ComputeViewerBounds(scene.pointcloud, scene.pointcloud.points.size());
+		if (!scene.mesh.IsEmpty())
+			bounds.Insert(ComputeViewerBounds(scene.mesh, scene.mesh.vertices.size()));
+	}
+	if (bounds.IsEmpty() && !layer.images.empty()) {
+		for (const Image& image : layer.images)
+			bounds.InsertFull(Cast<float>(scene.images[image.idx].camera.C));
+		if (!bounds.IsEmpty())
+			bounds.Enlarge(0.5);
+	}
+	layer.bounds = bounds;
+	layer.sceneSize = bounds.IsEmpty() ? Point3f(1, 1, 1) : Point3f(bounds.GetSize().cast<float>());
+}
+
 float Scene::ComputeVisibleSceneDistance() const
 {
 	float sceneDistance = 1.f;
@@ -712,7 +732,6 @@ bool Scene::SetActiveLayer(size_t layerIndex, bool requestRedraw)
 	activeLayerIndex = (int)layerIndex;
 	const Layer& layer(layers[layerIndex]);
 	ActivateWorkingFolder(layer);
-	PrecomputeTrackBasedNeighbors();
 	window.GetCamera().SetMaxCamID(layer.images.size());
 	window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
 	window.GetCamera().DisableCameraViewMode();
@@ -1017,7 +1036,6 @@ bool Scene::AddLayer(const String& fileName, String geometryFileName, bool makeA
 		return false;
 	}
 	ASSERT(!fileName.empty());
-	window.SetVisible(false);
 	DEBUG_EXTRA("Loading layer: '%s'", Util::getFileNameExt(fileName).c_str());
 
 	Layer layer;
@@ -1026,7 +1044,6 @@ bool Scene::AddLayer(const String& fileName, String geometryFileName, bool makeA
 	if (!LoadLayer(layer, fileName, geometryFileName)) {
 		if (const Layer* activeLayer = GetActiveLayer())
 			ActivateWorkingFolder(*activeLayer);
-		window.SetVisible(true);
 		return false;
 	}
 	layer.label = MakeUniqueLayerLabel(layers, layer.label);
@@ -1036,14 +1053,11 @@ bool Scene::AddLayer(const String& fileName, String geometryFileName, bool makeA
 		activeLayerIndex = (int)layers.size() - 1;
 	const Layer& activeLayer(*GetActiveLayer());
 	ActivateWorkingFolder(activeLayer);
-	if (activeLayerChanged)
-		PrecomputeTrackBasedNeighbors();
 	window.GetCamera().SetMaxCamID(activeLayer.images.size());
 	window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
 	UpdateWindowSceneBounds(true);
 	UpdateWindowTitle();
 	window.UploadRenderData();
-	window.SetVisible(true);
 	return true;
 }
 
@@ -1353,8 +1367,6 @@ void Scene::FinalizeWorkflow(bool success)
 	Layer* layer = GetLayerByID(workflowLayerID);
 	if (layer != NULL) {
 		RefreshLayerState(*layer, false);
-		if (layer == GetActiveLayer())
-			PrecomputeTrackBasedNeighbors();
 		layer->dirty = true;
 		UpdateGeometryModifiedFlag();
 		window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
@@ -1509,18 +1521,36 @@ MVS::IIndex Scene::ImageIdxMVS2Viewer(MVS::IIndex idx) const {
 	return NO_ID;
 }
 
-void Scene::PrecomputeTrackBasedNeighbors() {
-	trackBasedNeighbors.clear();
-	Layer* layer = GetActiveLayer();
+const CLISTDEFIDX(Scene::ViewScoreWithPointsArr,uint32_t)& Scene::GetTrackBasedNeighbors() const {
+	static const CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t) s_empty;
+	const Layer* layer = GetActiveLayer();
 	if (layer == NULL)
-		return;
-	const ImageArr& images(layer->images);
-	const MVS::Scene& scene(layer->scene);
+		return s_empty;
+	if (layer->trackBasedNeighborsRevision != layer->revision)
+		ComputeTrackBasedNeighbors(*layer);
+	return layer->trackBasedNeighbors;
+}
+
+void Scene::ComputeTrackBasedNeighbors(const Layer& layer) const {
+	auto& trackBasedNeighbors = layer.trackBasedNeighbors;
+	trackBasedNeighbors.clear();
+	layer.trackBasedNeighborsRevision = layer.revision;
+	const ImageArr& images(layer.images);
+	const MVS::Scene& scene(layer.scene);
 	trackBasedNeighbors.resize(images.size());
 	if (!scene.IsValid() || !scene.pointcloud.IsValid() || images.empty())
 		return;
 
 	const MVS::PointCloud& pointcloud = scene.pointcloud;
+
+	// Build an inverted image -> observed points index in a single O(total observations) pass
+	std::vector<MVS::PointCloud::IndexArr> imagePoints(scene.images.size());
+	FOREACH(p, pointcloud.points) {
+		const MVS::PointCloud::ViewArr& views = pointcloud.pointViews[p];
+		for (const MVS::PointCloud::View& view : views)
+			if (view < imagePoints.size())
+				imagePoints[view].emplace_back(p);
+	}
 
 	struct TrackNeighborStats {
 		uint32_t points = 0;
@@ -1537,17 +1567,15 @@ void Scene::PrecomputeTrackBasedNeighbors() {
 	FOREACH(refViewerIdx, images) {
 	#endif
 		const MVS::IIndex refMVS = images[refViewerIdx].idx;
-		if (refMVS == NO_ID)
+		if (refMVS == NO_ID || refMVS >= imagePoints.size())
 			continue;
 		const MVS::Image& refImage = scene.images[refMVS];
 		if (!refImage.IsValid())
 			continue;
 
 		std::vector<TrackNeighborStats> stats(scene.images.size());
-		FOREACH(p, pointcloud.points) {
+		for (const MVS::PointCloud::Index p : imagePoints[refMVS]) {
 			const MVS::PointCloud::ViewArr& views = pointcloud.pointViews[p];
-			if (views.FindFirst(refMVS) == MVS::PointCloud::ViewArr::NO_INDEX)
-				continue;
 			const MVS::PointCloud::Point& point = pointcloud.points[p];
 			const float refDepth = (float)refImage.camera.PointDepth(Cast<REAL>(point));
 			if (refDepth <= 0)
@@ -1604,7 +1632,7 @@ void Scene::PrecomputeTrackBasedNeighbors() {
 			neighbor.score.angle = stat.sumCount > 0 ? stat.angleSum / stat.sumCount : 0.f;
 			neighbor.score.area = area;
 			neighbor.score.score = (float)stat.points*MAXF(area,0.01f);
-			neighbor.sharedPoints = stat.sharedPoints;
+			neighbor.sharedPoints = std::move(stat.sharedPoints);
 		}
 
 		neighbors.Sort([](const ViewScoreWithPoints& a, const ViewScoreWithPoints& b) {
@@ -2086,7 +2114,7 @@ void Scene::ClearBoundingBox() {
 	scene.obb = OBB3f(true); // zero-extent => IsValid() == false
 	SetGeometryModified(true);
 	window.GetRenderer().UploadBounds(scene);
-	RefreshLayerState(*layer, false);
+	RefreshLayerBounds(*layer);
 	window.RequestRedraw();
 }
 
@@ -2104,7 +2132,7 @@ void Scene::SetBoundingBox(const OBB3f& obb) {
 	scene.obb = obb;
 	SetGeometryModified(true);
 	window.GetRenderer().UploadBounds(scene);
-	RefreshLayerState(*layer, false);
+	RefreshLayerBounds(*layer);
 	window.RequestRedraw();
 }
 

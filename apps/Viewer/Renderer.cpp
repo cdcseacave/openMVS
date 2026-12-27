@@ -164,6 +164,15 @@ void Renderer::Reset() {
 
 	if (boundsVBO)
 		boundsVBO->AllocateBuffer(0);
+	if (selectedPointsEBO)
+		selectedPointsEBO->AllocateBuffer(0);
+	if (selectedFacesEBO)
+		selectedFacesEBO->AllocateBuffer(0);
+	selectedGeomRevision = 0;
+	selectedGeomLayerID = NO_ID;
+	selectedSubMeshMaskHash = 0;
+	selectedPointsDrawCount = 0;
+	selectedFacesIndexCount = 0;
 }
 
 const Renderer::LayerIndexRange* Renderer::FindPointLayerRange(uint32_t layerID) const
@@ -599,6 +608,8 @@ void Renderer::CreateBuffers() {
 	SetupBBoxHandleBuffers();
 	SetupAxesBuffers();
 	SetupGizmoBuffers();
+	selectedPointsEBO = std::make_unique<VBO>(GL_ELEMENT_ARRAY_BUFFER);
+	selectedFacesEBO = std::make_unique<VBO>(GL_ELEMENT_ARRAY_BUFFER);
 }
 
 void Renderer::SetupPointCloudBuffers() {
@@ -864,6 +875,8 @@ void Renderer::SetupGizmoBuffers() {
 	gizmoEBO = std::make_unique<VBO>(GL_ELEMENT_ARRAY_BUFFER);
 
 	gizmoVAO->Bind();
+	GL_CHECK(glEnable(GL_BLEND));
+	GL_CHECK(glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 
 	// Position attribute (location 0)
 	gizmoVBO->Bind();
@@ -905,6 +918,7 @@ void Renderer::SetupGizmoBuffers() {
 	gizmoEBO->SetData(indices);
 
 	gizmoVAO->Unbind();
+	GL_CHECK(glDisable(GL_BLEND));
 }
 
 // Helper function to compute camera frustum corners in world space
@@ -1697,6 +1711,8 @@ void Renderer::RenderBoundingBoxGizmos(const OBB3f& obb,
 	GLboolean depthWasEnabled;
 	GL_CHECK(glGetBooleanv(GL_DEPTH_TEST, &depthWasEnabled));
 	GL_CHECK(glDisable(GL_DEPTH_TEST));
+	GL_CHECK(glEnable(GL_BLEND));
+	GL_CHECK(glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 
 	boundsShader->Use();
 	bboxHandleVAO->Bind();
@@ -1708,12 +1724,12 @@ void Renderer::RenderBoundingBoxGizmos(const OBB3f& obb,
 		const float basePointSize  = 12.0f;
 		const float hoverPointSize = 18.0f;
 
-		GL_CHECK(glPointSize(basePointSize));
+		boundsShader->SetFloat("pointSize", basePointSize);
 		boundsShader->SetVector3("boundsColor", cornerColor);
 		GL_CHECK(glDrawArrays(GL_POINTS, 0, 8));
 
 		if (hoverCornerIdx >= 0 && hoverCornerIdx < 8) {
-			GL_CHECK(glPointSize(hoverPointSize));
+			boundsShader->SetFloat("pointSize", hoverPointSize);
 			boundsShader->SetVector3("boundsColor", hoverColor);
 			GL_CHECK(glDrawArrays(GL_POINTS, hoverCornerIdx, 1));
 		}
@@ -1726,24 +1742,25 @@ void Renderer::RenderBoundingBoxGizmos(const OBB3f& obb,
 		const float basePointSize  = 10.0f;
 		const float hoverPointSize = 16.0f;
 
-		GL_CHECK(glPointSize(basePointSize));
+		boundsShader->SetFloat("pointSize", basePointSize);
 		boundsShader->SetVector3("boundsColor", faceColor);
 		GL_CHECK(glDrawArrays(GL_POINTS, 8, 6));
 
 		if (hoverFaceIdx >= 0 && hoverFaceIdx < 6) {
-			GL_CHECK(glPointSize(hoverPointSize));
+			boundsShader->SetFloat("pointSize", hoverPointSize);
 			boundsShader->SetVector3("boundsColor", hoverColor);
 			GL_CHECK(glDrawArrays(GL_POINTS, 8 + hoverFaceIdx, 1));
 		}
 	}
 
 	bboxHandleVAO->Unbind();
-	GL_CHECK(glPointSize(1.0f));
 
 	// --- Rotation rings (3 per-axis circles) ---
 	// Reuse the arcball gizmo VAO/VBO which already holds a unit circle.
 	if (gizmoShader && gizmoVAO) {
 		gizmoVAO->Bind();
+	GL_CHECK(glEnable(GL_BLEND));
+	GL_CHECK(glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 		gizmoShader->Use();
 
 		const float ringRadius = BoxHandleInteraction::GetRotationRingRadius(obb);
@@ -1797,6 +1814,7 @@ void Renderer::RenderBoundingBoxGizmos(const OBB3f& obb,
 		gizmoVAO->Unbind();
 	}
 
+	GL_CHECK(glDisable(GL_BLEND));
 	if (depthWasEnabled)
 		GL_CHECK(glEnable(GL_DEPTH_TEST));
 }
@@ -1859,6 +1877,8 @@ void Renderer::RenderArcballGizmos(const Camera& camera, const class ArcballCont
 		return;
 
 	gizmoVAO->Bind();
+	GL_CHECK(glEnable(GL_BLEND));
+	GL_CHECK(glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 
 	// Get the trackball center (target) and radius from the controls
 	Eigen::Vector3d target = camera.GetTarget();
@@ -1950,6 +1970,7 @@ void Renderer::RenderArcballGizmos(const Camera& camera, const class ArcballCont
 	}
 
 	gizmoVAO->Unbind();
+	GL_CHECK(glDisable(GL_BLEND));
 }
 
 void Renderer::RenderSelectionOverlay(const Window& window) {
@@ -1963,8 +1984,10 @@ void Renderer::RenderSelectionOverlay(const Window& window) {
 	// Safety check: ensure all required objects are initialized
 	if (!selectionOverlayShader || !selectionOverlayVAO || !selectionOverlayVBO)
 		return;
-	// Disable depth testing for 2D overlay
+	// Disable depth testing and enable blending for 2D overlay
 	GL_CHECK(glDisable(GL_DEPTH_TEST));
+	GL_CHECK(glEnable(GL_BLEND));
+	GL_CHECK(glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
 
 	selectionOverlayShader->Use();
 	selectionOverlayShader->SetVector3("overlayColor", Eigen::Vector3f(1.f, 1.f, 0.f)); // Yellow
@@ -2015,6 +2038,7 @@ void Renderer::RenderSelectionOverlay(const Window& window) {
 	selectionOverlayVAO->Unbind();
 
 	// Restore OpenGL state
+	GL_CHECK(glDisable(GL_BLEND));
 	GL_CHECK(glEnable(GL_DEPTH_TEST));
 }
 
@@ -2036,60 +2060,93 @@ void Renderer::RenderSelectedGeometry(const Window& window) {
 	geometrySelectionShader->SetBool("useHighlight", true);
 	geometrySelectionShader->SetFloat("highlightOpacity", 0.8f);
 
-	// Render selected points with highlighting
-	const auto& selectedPointIndices = selectionController.getSelectedPointIndices();
-	if (window.showPointCloud && !selectedPointIndices.empty() && pointCount > 0) {
+	// Hash sub-mesh visibility mask so toggling a sub-mesh rebuilds selection EBOs
+	size_t subMeshHash = 0;
+	for (bool vis : window.meshSubMeshVisible)
+		subMeshHash = subMeshHash * 131 + (vis ? 1u : 0u);
+
+	const uint64_t selRev = selectionController.getSelectionRevision();
+	if (selectedGeomRevision != selRev || selectedGeomLayerID != activeLayer->id || selectedSubMeshMaskHash != subMeshHash) {
+		selectedGeomRevision = selRev;
+		selectedGeomLayerID = activeLayer->id;
+		selectedSubMeshMaskHash = subMeshHash;
+
+		// Build batched point index EBO once per selection change
+		const auto& selectedPointIndices = selectionController.getSelectedPointIndices();
+		std::vector<uint32_t> pointIdxBuf;
+		if (!selectedPointIndices.empty() && pointCount > 0) {
+			if (const LayerIndexRange* pointRange = FindPointLayerRange(activeLayer->id)) {
+				pointIdxBuf.reserve(selectedPointIndices.size());
+				for (const auto pointIdx : selectedPointIndices) {
+					if (pointIdx < pointRange->count)
+						pointIdxBuf.push_back(static_cast<uint32_t>(pointRange->offset + pointIdx));
+				}
+			}
+		}
+		selectedPointsDrawCount = static_cast<uint32_t>(pointIdxBuf.size());
+		if (!pointIdxBuf.empty())
+			selectedPointsEBO->SetData(pointIdxBuf, GL_DYNAMIC_DRAW);
+
+		// Build batched face triangle index EBO once per selection change
+		const auto& selectedFaceIndices = selectionController.getSelectedFaceIndices();
+		std::vector<uint32_t> faceIdxBuf;
+		if (!selectedFaceIndices.empty() && !meshFaceCounts.empty() && meshEBO) {
+			std::vector<uint32_t> globalFaceIndices;
+			globalFaceIndices.reserve(selectedFaceIndices.size());
+			for (const auto faceIdx : selectedFaceIndices) {
+				uint32_t globalFaceIdx;
+				if (!MapLocalFace(activeLayer->id, faceIdx, globalFaceIdx))
+					continue;
+				if (globalFaceIdx >= globalFaceSubMeshIndices.size())
+					continue;
+				const uint32_t submeshIdx = globalFaceSubMeshIndices[globalFaceIdx];
+				if (submeshIdx >= meshFaceCounts.size())
+					continue;
+				if (!window.meshSubMeshVisible.empty() && !window.meshSubMeshVisible[submeshIdx])
+					continue;
+				globalFaceIndices.push_back(globalFaceIdx);
+			}
+			if (!globalFaceIndices.empty()) {
+				std::vector<uint32_t> allMeshIndices(meshFaceCounts.back() * 3);
+				meshEBO->GetData(allMeshIndices);
+				faceIdxBuf.reserve(globalFaceIndices.size() * 3);
+				for (uint32_t gf : globalFaceIndices) {
+					const size_t base = static_cast<size_t>(gf) * 3;
+					faceIdxBuf.push_back(allMeshIndices[base + 0]);
+					faceIdxBuf.push_back(allMeshIndices[base + 1]);
+					faceIdxBuf.push_back(allMeshIndices[base + 2]);
+				}
+			}
+		}
+		selectedFacesIndexCount = static_cast<uint32_t>(faceIdxBuf.size());
+		if (!faceIdxBuf.empty())
+			selectedFacesEBO->SetData(faceIdxBuf, GL_DYNAMIC_DRAW);
+	}
+
+	// Render selected points with a single batched draw call
+	if (window.showPointCloud && selectedPointsDrawCount > 0 && pointCount > 0) {
 		const LayerIndexRange* pointRange = FindPointLayerRange(activeLayer->id);
-		// set highlight size and color for points (red)
 		geometrySelectionShader->SetVector3("highlightColor", Eigen::Vector3f(1.f, 0.f, 0.f));
 		geometrySelectionShader->SetFloat("pointSize", window.pointSize * 2.5f);
-		// a point hidden by the confidence filter stays hidden while selected
 		if (pointRange != nullptr)
 			geometrySelectionShader->SetVector2("confidenceWindow", pointRange->confidenceWindow);
-		// render each selected point individually using glDrawArrays with offset
 		pointCloudVAO->Bind();
-		for (const auto& pointIdx : selectedPointIndices) {
-			if (pointRange == nullptr || pointIdx >= pointRange->count)
-				continue;
-			GL_CHECK(glDrawArrays(GL_POINTS, pointRange->offset + pointIdx, 1));
-		}
+		selectedPointsEBO->Bind();
+		GL_CHECK(glDrawElements(GL_POINTS, static_cast<GLsizei>(selectedPointsDrawCount), GL_UNSIGNED_INT, nullptr));
 		pointCloudVAO->Unbind();
 	}
 
-	// Render selected faces with highlighting (wireframe overlay)
-	const auto& selectedFaceIndices = selectionController.getSelectedFaceIndices();
-	if (window.showMesh && !selectedFaceIndices.empty() && !meshFaceCounts.empty()) {
-		// set highlight color for faces (red)
+	// Render selected faces with a single batched draw call (wireframe overlay)
+	if (window.showMesh && selectedFacesIndexCount > 0 && !meshFaceCounts.empty()) {
 		geometrySelectionShader->SetVector3("highlightColor", Eigen::Vector3f(1.f, 0.f, 0.f));
-		// faces have no confidence: their attribute alpha is 1, inside the all-points window
 		geometrySelectionShader->SetVector2("confidenceWindow", PointConfidenceFilter().ShaderWindow());
-		// render as wireframe overlay to show selection
 		GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_LINE));
-		// enable polygon offset to render selection on top of existing mesh
 		GL_CHECK(glEnable(GL_POLYGON_OFFSET_LINE));
-		GL_CHECK(glPolygonOffset(-1.f, -1.f)); // more aggressive offset
+		GL_CHECK(glPolygonOffset(-1.f, -1.f));
 		meshVAO->Bind();
-		meshEBO->Bind();
-		for (const auto& faceIdx : selectedFaceIndices) {
-			uint32_t globalFaceIdx;
-			if (!MapLocalFace(activeLayer->id, faceIdx, globalFaceIdx))
-				continue;
-			if (globalFaceIdx >= globalFaceSubMeshIndices.size())
-				continue;
-			const uint32_t submeshIdx = globalFaceSubMeshIndices[globalFaceIdx];
-			if (submeshIdx >= meshFaceCounts.size())
-				continue;
-			// check if this submesh is visible
-			if (!window.meshSubMeshVisible.empty() && !window.meshSubMeshVisible[submeshIdx])
-				continue;
-			const MVS::Mesh::FIndex faceCountOffset = submeshIdx > 0 ? meshFaceCounts[submeshIdx - 1] : 0u;
-			const MVS::Mesh::FIndex faceIdxInSubmesh = globalFaceIdx - faceCountOffset;
-			const void* indexPtr = reinterpret_cast<const void*>((faceCountOffset + faceIdxInSubmesh) * 3 * sizeof(uint32_t));
-			// render this single face (3 indices)
-			GL_CHECK(glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, indexPtr));
-		}
+		selectedFacesEBO->Bind();
+		GL_CHECK(glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(selectedFacesIndexCount), GL_UNSIGNED_INT, nullptr));
 		meshVAO->Unbind();
-		// restore rendering state
 		GL_CHECK(glDisable(GL_POLYGON_OFFSET_LINE));
 		GL_CHECK(glPolygonMode(GL_FRONT_AND_BACK, GL_FILL));
 	}
@@ -2218,6 +2275,7 @@ Renderer::PickResult Renderer::PickPrimitiveAt(const Point2f& screenPos, int rad
 	if (window.showPointCloud && pointCount > 0) {
 		pickerPointsShader->Use();
 		pickerPointsShader->SetUInt("uBaseID", baseFace);
+		pickerPointsShader->SetFloat("pointSize", window.pointSize);
 		pointCloudVAO->Bind();
 		for (const LayerIndexRange& range : pointLayerRanges) {
 			if (window.compareMode && !layerAtCursor(range.layerID))

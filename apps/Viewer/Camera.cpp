@@ -145,26 +145,35 @@ void Camera::SetLookAt(const Eigen::Vector3d& eye, const Eigen::Vector3d& target
 
 Ray3d Camera::GetPickingRay(const Eigen::Vector2d& screenPos) const {
 	// screenPos is already normalized to [-1, 1] range from Window::NormalizeMousePos()
-	Eigen::Vector4d rayClip(screenPos.x(), screenPos.y(), -1.0, 1.0);
+	const Eigen::Matrix4d invProj = GetProjectionMatrix().inverse();
+	const Eigen::Matrix4d invView = GetViewMatrix().inverse();
 
-	// Transform to eye coordinates
-	Eigen::Matrix4d invProj = GetProjectionMatrix().inverse();
+	if (orthographic) {
+		// In orthographic mode, rays are parallel along the camera forward axis
+		const Eigen::Vector4d rayEye = invProj * Eigen::Vector4d(screenPos.x(), screenPos.y(), -1.0, 1.0);
+		const Eigen::Vector4d rayWorld = invView * rayEye;
+		const Eigen::Vector3d rayOrigin = rayWorld.head<3>() / rayWorld.w();
+		const Eigen::Vector3d rayDirection = (target - position).normalized();
+		return Ray3d(rayOrigin, rayDirection);
+	}
+
+	const Eigen::Vector4d rayClip(screenPos.x(), screenPos.y(), -1.0, 1.0);
 	Eigen::Vector4d rayEye = invProj * rayClip;
 	rayEye = Eigen::Vector4d(rayEye.x(), rayEye.y(), -1.0, 0.0);
-
-	// Transform to world coordinates
-	Eigen::Matrix4d invView = GetViewMatrix().inverse();
-	Eigen::Vector4d rayWorld = invView * rayEye;
-
-	Eigen::Vector3d rayDirection = rayWorld.head<3>().normalized();
-
-	return Ray3d(position, rayDirection);
+	const Eigen::Vector4d rayWorld = invView * rayEye;
+	return Ray3d(position, rayWorld.head<3>().normalized());
 }
 
 // Static helper function for computing LookAt matrix
 Eigen::Matrix4d Camera::ComputeLookAtMatrix(const Eigen::Vector3d& eye, const Eigen::Vector3d& center, const Eigen::Vector3d& up) {
-	const Eigen::Vector3d n((center-eye).normalized());
-	const Eigen::Vector3d s(n.cross(up));
+	const Eigen::Vector3d n((center - eye).normalized());
+	Eigen::Vector3d s(n.cross(up));
+	if (s.squaredNorm() < 1e-12) {
+		// Degenerate when view direction is nearly collinear with up: pick a stable orthogonal axis
+		const Eigen::Vector3d fallback = std::abs(n.y()) < 0.9 ? Eigen::Vector3d::UnitY() : Eigen::Vector3d::UnitX();
+		s = n.cross(fallback);
+	}
+	s.normalize();
 	const Eigen::Vector3d v(s.cross(n));
 
 	Eigen::Matrix4d m; m <<

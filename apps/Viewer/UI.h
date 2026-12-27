@@ -34,6 +34,7 @@
 #include "Camera.h"
 #include "Texture.h"
 #include "PointObservations.h"
+#include <imgui.h>
 
 namespace VIEWER {
 
@@ -91,9 +92,16 @@ private:
 	// Log console
 	std::deque<String> logBuffer;
 	std::mutex logMutex;
+	uint64_t logVersion;
+	uint64_t filteredLogVersion;
+	std::vector<size_t> filteredLogIndices;
+	ImGuiTextFilter consoleFilter;
+	bool consoleAutoScroll;
+	bool consoleScrollToBottom;
 
 	// Statistics
 	double deltaTime;
+	double lastRenderMs;
 	uint32_t frameCount;
 	float fps;
 
@@ -156,9 +164,11 @@ public:
 	void RecordLog(const String& msg);
 	bool WantCaptureMouse() const;
 	bool WantCaptureKeyboard() const;
+	bool NeedsPeriodicRedraw() const;
+	bool HasOpenOverlayOrDialog() const;
 	void HandleGlobalKeys(Window& window);
 
-	void UpdateFrameStats(double deltaTime);
+	void UpdateFrameStats(double deltaTime, double renderTimeMs = 0.0);
 
 private:
 	void SetupStyle();

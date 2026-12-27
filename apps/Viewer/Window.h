@@ -99,7 +99,13 @@ private:
 
 	// Timing
 	double lastFrame;
+	double lastFrameRenderMs;
 	bool closeConfirmed;
+	bool inRender;
+
+	// Fullscreen state (replaces static locals in F11 handler)
+	bool isFullscreen;
+	int windowedX, windowedY, windowedWidth, windowedHeight;
 
 public:
 	// Selection state
@@ -127,6 +133,7 @@ public:
 	float pointNormalLength;
 	float imageOverlayOpacity;
 	bool renderOnlyOnChange;
+	bool vsync;
 	bool showCameras;
 	bool showPointCloud;
 	bool showPointCloudNormals;
@@ -222,6 +229,7 @@ public:
 	// Utility
 	void SetTitle(const String& title);
 	void SetVisible(bool visible);
+	void SetVSync(bool enable);
 	void ConfirmClose(); // close without another unsaved-changes prompt
 	void RequestAttention(); // request window attention (flash in taskbar)
 	void Focus(); // bring window to front and give it focus
@@ -245,6 +253,8 @@ public:
 private:
 	// GLFW callbacks
 	static void FramebufferSizeCallback(GLFWwindow* window, int width, int height);
+	static void WindowRefreshCallback(GLFWwindow* window);
+	static void WindowFocusCallback(GLFWwindow* window, int focused);
 	#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
 	static void ContentScaleCallback(GLFWwindow* window, float xscale, float yscale);
 	#endif

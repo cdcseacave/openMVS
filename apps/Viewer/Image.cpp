@@ -58,15 +58,18 @@ Image::Image(Image &&other) noexcept
 	opacity(other.opacity),
 	pImage(other.pImage)
 {
+	other.pImage.ptr = IMG_NULL;
 }
 
 Image &Image::operator=(Image &&other) noexcept
 {
 	if (this != &other) {
+		ReleaseImage();
 		Texture::operator=(std::move(other));
 		idx = other.idx;
 		opacity = other.opacity;
 		pImage = other.pImage;
+		other.pImage.ptr = IMG_NULL;
 	}
 	return *this;
 }

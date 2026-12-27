@@ -60,7 +60,14 @@ Window::Window()
 	, compareDragSide(-1)
 	, compareActiveSide(-1)
 	, lastFrame(0.0)
+	, lastFrameRenderMs(0.0)
 	, closeConfirmed(false)
+	, inRender(false)
+	, isFullscreen(false)
+	, windowedX(0)
+	, windowedY(0)
+	, windowedWidth(1280)
+	, windowedHeight(720)
 	, selectionType(SEL_NA)
 	, selectedNeighborCamera(NO_ID)
 	, clearColor(0.3f, 0.4f, 0.5f, 1.f)
@@ -74,6 +81,7 @@ Window::Window()
 	, pointNormalLength(0.02f)
 	, imageOverlayOpacity(0.5f)
 	, renderOnlyOnChange(true)
+	, vsync(true)
 	, showCameras(true)
 	, showPointCloud(true)
 	, showPointCloudNormals(false)
@@ -105,6 +113,11 @@ bool Window::Initialize(const cv::Size& size, const String& windowTitle, Scene& 
 	OpenMVS_InstallFileHandler();
 	#endif
 
+	// Register error callback before glfwInit so failures log exact codes & descriptions
+	glfwSetErrorCallback([](int error, const char* description) {
+		DEBUG("GLFW error (%d): %s", error, description ? description : "(null)");
+	});
+
 	// Initialize GLFW
 	if (!glfwInit()) {
 		DEBUG("Failed to initialize GLFW");
@@ -116,6 +129,9 @@ bool Window::Initialize(const cv::Size& size, const String& windowTitle, Scene& 
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 	glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE); // Required on Mac
+	#ifdef OPENGL_DEBUG_ENABLE
+	glfwWindowHint(GLFW_CONTEXT_DEBUG, GLFW_TRUE);
+	#endif
 
 	// Additional window hints
 	glfwWindowHint(GLFW_RESIZABLE, GL_TRUE);
@@ -169,14 +185,16 @@ bool Window::Initialize(const cv::Size& size, const String& windowTitle, Scene& 
 	VERBOSE("OpenGL Version: %s", glGetString(GL_VERSION));
 	VERBOSE("GLSL Version: %s", glGetString(GL_SHADING_LANGUAGE_VERSION));
 
-	// Enable/disable VSyns
-	glfwSwapInterval(0);
+	// Apply VSync setting
+	glfwSwapInterval(vsync ? 1 : 0);
 
 	// Associate Scene with the window
 	glfwSetWindowUserPointer(window, &scene);
 
 	// Set GLFW callbacks
 	glfwSetFramebufferSizeCallback(window, FramebufferSizeCallback);
+	glfwSetWindowRefreshCallback(window, WindowRefreshCallback);
+	glfwSetWindowFocusCallback(window, WindowFocusCallback);
 	#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
 	glfwSetWindowContentScaleCallback(window, ContentScaleCallback);
 	#endif
@@ -323,8 +341,35 @@ void Window::Run() {
 				break;
 			}
 		}
-		// Update timing
-		const double deltaTime = UpdateTiming();
+
+		// Sleep without rendering while minimized or zero-sized
+		if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) || windowSize.width <= 0 || windowSize.height <= 0) {
+			glfwWaitEvents();
+			continue;
+		}
+
+		// Choose waiting strategy before updating timing so idle sleep never spikes deltaTime
+		const bool needsContinuous = !renderOnlyOnChange ||
+			!pendingScreenshotPath.empty() ||
+			arcballControls->getIsAnimating() ||
+			(IsCompareEnabled() && !compareSyncCameras && arcballControlsB->getIsAnimating()) ||
+			(currentControlMode == CONTROL_FIRST_PERSON && firstPersonControls->isMoving());
+		if (needsContinuous) {
+			glfwPollEvents();
+		} else if (GetScene().IsWorkflowRunning() || ui->NeedsPeriodicRedraw()) {
+			glfwWaitEventsTimeout(0.05);
+		} else {
+			glfwWaitEvents();
+		}
+
+		if (ShouldClose())
+			continue;
+		if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) || windowSize.width <= 0 || windowSize.height <= 0)
+			continue;
+
+		// Update timing (clamped for camera controls so waking from idle never teleports)
+		const double rawDeltaTime = UpdateTiming();
+		const double controlDeltaTime = MINF(rawDeltaTime, 0.1);
 
 		// Check for workflow completion
 		GetScene().CheckWorkflowCompletion();
@@ -332,18 +377,18 @@ void Window::Run() {
 		// Update active control system
 		switch (currentControlMode) {
 		case CONTROL_ARCBALL:
-			arcballControls->update(deltaTime);
+			arcballControls->update(controlDeltaTime);
 			if (IsCompareEnabled() && !compareSyncCameras)
-				arcballControlsB->update(deltaTime);
+				arcballControlsB->update(controlDeltaTime);
 			break;
 		case CONTROL_FIRST_PERSON:
-			firstPersonControls->update(deltaTime);
+			firstPersonControls->update(controlDeltaTime);
 			break;
 		case CONTROL_SELECTION:
-			selectionController->update(deltaTime);
+			selectionController->update(controlDeltaTime);
 			break;
 		case CONTROL_BBOX_EDIT:
-			bboxEditController->update(deltaTime);
+			bboxEditController->update(controlDeltaTime);
 			break;
 		}
 
@@ -365,21 +410,23 @@ void Window::Run() {
 		}
 		#endif
 
-		// Process events
-		if (renderOnlyOnChange)
-			glfwWaitEvents(); // wait for events
-		else
-			glfwPollEvents(); // poll events normally for continuous rendering
-
-		// Render frame
+		// Render frame and measure render time
+		const double renderStart = glfwGetTime();
 		Render();
+		lastFrameRenderMs = (glfwGetTime() - renderStart) * 1000.0;
 
 		// Swap buffers
 		glfwSwapBuffers(window);
 
 		// Update UI frame stats
-		ui->UpdateFrameStats(deltaTime);
+		ui->UpdateFrameStats(rawDeltaTime, lastFrameRenderMs);
 	}
+}
+
+void Window::SetVSync(bool enable) {
+	vsync = enable;
+	if (window)
+		glfwSwapInterval(vsync ? 1 : 0);
 }
 
 bool Window::ShouldClose() const {
@@ -410,6 +457,10 @@ void Window::UploadRenderData() {
 }
 
 void Window::Render() {
+	if (inRender || windowSize.width <= 0 || windowSize.height <= 0)
+		return;
+	inRender = true;
+	struct RenderGuard { bool& flag; ~RenderGuard() { flag = false; } } guard{inRender};
 	GL_DEBUG_SCOPE("Window::Render");
 	// Both compare-side arcballs use the same user-facing navigation settings.
 	arcballControlsB->setRadiusFactor(arcballControls->getRadiusFactor());
@@ -795,6 +846,23 @@ void Window::FramebufferSizeCallback(GLFWwindow* window, int width, int height) 
 	GetScene(window).GetWindow().UpdateDevicePixelRatio();
 }
 
+void Window::WindowRefreshCallback(GLFWwindow* window) {
+	Window& win = GetScene(window).GetWindow();
+	if (win.inRender || win.windowSize.width <= 0 || win.windowSize.height <= 0)
+		return;
+	win.Render();
+	glfwSwapBuffers(window);
+}
+
+void Window::WindowFocusCallback(GLFWwindow* window, int focused) {
+	if (!focused) {
+		Window& win = GetScene(window).GetWindow();
+		if (win.firstPersonControls)
+			win.firstPersonControls->clearInput();
+		win.compareDragSide = -1;
+	}
+}
+
 #if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
 void Window::ContentScaleCallback(GLFWwindow* window, float /*xscale*/, float /*yscale*/) {
 	GetScene(window).GetWindow().UpdateDevicePixelRatio();
@@ -935,6 +1003,10 @@ void Window::HandleScroll(double yoffset) {
 }
 
 void Window::HandleKeyboard(int key, int action, int mods) {
+	// Always respect ImGui keyboard capture first so typing in text fields never triggers shortcuts
+	if (ui->WantCaptureKeyboard())
+		return;
+
 	const int disallowedMods = GLFW_MOD_CONTROL | GLFW_MOD_ALT | GLFW_MOD_SUPER;
 	const bool shiftOnly = (mods & GLFW_MOD_SHIFT) && !(mods & disallowedMods);
 	if (action == GLFW_PRESS && shiftOnly) {
@@ -972,121 +1044,125 @@ void Window::HandleKeyboard(int key, int action, int mods) {
 		}
 	}
 
-	// Skip UI if it wants to capture keyboard
-	if (ui->WantCaptureKeyboard())
-		return;
+	#ifdef __APPLE__
+	const bool primaryMod = (mods & GLFW_MOD_SUPER) != 0;
+	#else
+	const bool primaryMod = (mods & GLFW_MOD_CONTROL) != 0;
+	#endif
 
 	// Handle special keys first
 	if (action == GLFW_RELEASE) {
 		switch (key) {
 			case GLFW_KEY_ESCAPE:
-				if (!camera.IsCameraViewMode() && currentControlMode != CONTROL_SELECTION) {
-					// Close the window
-					glfwSetWindowShouldClose(window, GLFW_TRUE);
-				}
+				// Let camera view mode, selection/bbox-edit controllers, and UI dialogs consume Esc first
+				if (camera.IsCameraViewMode() || currentControlMode == CONTROL_SELECTION || currentControlMode == CONTROL_BBOX_EDIT)
+					return;
+				if (ui->HasOpenOverlayOrDialog())
+					return;
+				glfwSetWindowShouldClose(window, GLFW_TRUE);
 				return;
 
 			case GLFW_KEY_F11:
-				// Toggle fullscreen
+				// Toggle fullscreen on the monitor with the largest overlap with the window
 				{
-					static bool isFullscreen = false;
-					static int windowedX, windowedY, windowedWidth, windowedHeight;
-
 					if (!isFullscreen) {
-						// Save windowed position and size
 						glfwGetWindowPos(window, &windowedX, &windowedY);
 						glfwGetWindowSize(window, &windowedWidth, &windowedHeight);
 
-						// Get primary monitor
-						GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-						const GLFWvidmode* mode = glfwGetVideoMode(monitor);
-
-						// Switch to fullscreen
-						glfwSetWindowMonitor(window, monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
+						int monitorCount = 0;
+						GLFWmonitor** monitors = glfwGetMonitors(&monitorCount);
+						GLFWmonitor* bestMonitor = glfwGetPrimaryMonitor();
+						int bestOverlap = -1;
+						for (int i = 0; i < monitorCount; ++i) {
+							int mx = 0, my = 0;
+							glfwGetMonitorPos(monitors[i], &mx, &my);
+							const GLFWvidmode* mode = glfwGetVideoMode(monitors[i]);
+							if (!mode)
+								continue;
+							const int ox = MAXF(0, MINF(windowedX + windowedWidth, mx + mode->width) - MAXF(windowedX, mx));
+							const int oy = MAXF(0, MINF(windowedY + windowedHeight, my + mode->height) - MAXF(windowedY, my));
+							const int overlap = ox * oy;
+							if (overlap > bestOverlap) {
+								bestOverlap = overlap;
+								bestMonitor = monitors[i];
+							}
+						}
+						if (const GLFWvidmode* mode = glfwGetVideoMode(bestMonitor))
+							glfwSetWindowMonitor(window, bestMonitor, 0, 0, mode->width, mode->height, mode->refreshRate);
 					} else {
-						// Switch back to windowed
 						glfwSetWindowMonitor(window, nullptr, windowedX, windowedY, windowedWidth, windowedHeight, GLFW_DONT_CARE);
 					}
-
 					isFullscreen = !isFullscreen;
 				}
 				return;
 
 			case GLFW_KEY_TAB:
-				// Tab key to switch between control modes
-				if (currentControlMode == CONTROL_ARCBALL)
-					SetControlMode(CONTROL_FIRST_PERSON);
-				else
-					SetControlMode(CONTROL_ARCBALL);
-				return;
+				if (mods == 0) {
+					if (currentControlMode == CONTROL_ARCBALL)
+						SetControlMode(CONTROL_FIRST_PERSON);
+					else
+						SetControlMode(CONTROL_ARCBALL);
+					return;
+				}
+				break;
 
 			case GLFW_KEY_O:
-				#ifdef __APPLE__
-				if (mods & GLFW_MOD_SUPER) {
-				#else
-				if (mods & GLFW_MOD_CONTROL) {
-					#endif
+				if (primaryMod) {
 					if (GetScene().HasBackgroundWork())
 						break;
-					// Ctrl+O - Open file
-					SetVisible(false);
 					std::vector<String> filenames;
 					if (ui->ShowOpenFileDialog(filenames) && ui->ConfirmDiscardChanges(GetScene(), "open another scene"))
 						GetScene().OpenFiles(filenames, true);
-					SetVisible(true);
+					return;
 				}
 				break;
 
 			case GLFW_KEY_S:
-				#ifdef __APPLE__
-				if (mods & GLFW_MOD_SUPER) {
-				#else
-				if (mods & GLFW_MOD_CONTROL) {
-					#endif
+				if (primaryMod) {
 					if (GetScene().HasBackgroundWork())
 						break;
 					if (mods & GLFW_MOD_SHIFT) {
-						// Ctrl+Shift+S - Save As
-						SetVisible(false);
 						String filename;
 						if (ui->ShowSaveFileDialog(filename))
 							GetScene().Save(filename, false);
-						SetVisible(true);
 					} else {
-						// Ctrl+S - Save
 						GetScene().Save("", false);
 					}
+					return;
 				}
 				break;
 
 			case GLFW_KEY_B:
-				#ifdef __APPLE__
-				if (mods & GLFW_MOD_SUPER) {
-				#else
-				if (mods & GLFW_MOD_CONTROL) {
-				#endif
-					// Ctrl+B - Estimate ROI with default parameters
+				if (primaryMod) {
 					GetScene().RunEstimateROIWorkflow(GetScene().GetEstimateROIWorkflowOptions());
+					return;
 				} else if (mods == 0 && currentControlMode != CONTROL_SELECTION) {
-					// Plain B toggles bounding-box visibility, but we reserve B
-					// for "Box selection mode" while the selection controller is active.
 					showBounds = !showBounds;
 					RequestRedraw();
+					return;
 				}
 				break;
 
 			case GLFW_KEY_LEFT:
-				camera.PreviousCamera();
+				if (mods == 0)
+					camera.PreviousCamera();
 				break;
 			case GLFW_KEY_RIGHT:
-				camera.NextCamera();
+				if (mods == 0)
+					camera.NextCamera();
 				break;
 			case GLFW_KEY_LEFT_BRACKET:
-				GetScene().ActivateNextLayer(-1);
-				return;
+				if (mods == 0) {
+					GetScene().ActivateNextLayer(-1);
+					return;
+				}
+				break;
 			case GLFW_KEY_RIGHT_BRACKET:
-				GetScene().ActivateNextLayer(1);
-				return;
+				if (mods == 0) {
+					GetScene().ActivateNextLayer(1);
+					return;
+				}
+				break;
 
 			// Help dialog
 			case GLFW_KEY_F1:
@@ -1095,11 +1171,7 @@ void Window::HandleKeyboard(int key, int action, int mods) {
 
 			// Screenshot
 			case GLFW_KEY_X:
-				#ifdef __APPLE__
-				if ((mods & GLFW_MOD_SUPER)) {
-				#else
-				if ((mods & GLFW_MOD_CONTROL)) {
-				#endif
+				if (primaryMod) {
 					String filename;
 					if (ui->ShowSaveImageDialog(filename)) {
 						if (Util::getFileExt(filename).empty())
@@ -1110,48 +1182,69 @@ void Window::HandleKeyboard(int key, int action, int mods) {
 				}
 				return;
 
-			// Rendering toggles
+			// Rendering toggles (require no modifiers so Ctrl+W etc. never toggle them)
 			case GLFW_KEY_P:
-				showPointCloud = !showPointCloud;
-				RequestRedraw();
-				return;
+				if (mods == 0) {
+					showPointCloud = !showPointCloud;
+					RequestRedraw();
+					return;
+				}
+				break;
 			case GLFW_KEY_M:
-				showMesh = !showMesh;
-				RequestRedraw();
-				return;
+				if (mods == 0) {
+					showMesh = !showMesh;
+					RequestRedraw();
+					return;
+				}
+				break;
 			case GLFW_KEY_C:
-				// Toggle camera rendering (only if not in first person mode to avoid conflict with movement)
-				if (currentControlMode != CONTROL_FIRST_PERSON) {
+				if (mods == 0 && currentControlMode != CONTROL_FIRST_PERSON) {
 					showCameras = !showCameras;
 					RequestRedraw();
+					return;
 				}
-				return;
+				break;
 			case GLFW_KEY_W:
-				if (currentControlMode == CONTROL_FIRST_PERSON)
-					break;
-				showMeshWireframe = !showMeshWireframe;
-				RequestRedraw();
-				return;
+				if (primaryMod) {
+					if (GetScene().IsOpen() && !GetScene().HasBackgroundWork()) {
+						const int activeIdx = GetScene().GetActiveLayerIndex();
+						if (activeIdx >= 0 && ui->ConfirmDiscardLayer(GetScene(), (size_t)activeIdx))
+							GetScene().RemoveLayer((size_t)activeIdx);
+					}
+					return;
+				}
+				if (mods == 0 && currentControlMode != CONTROL_FIRST_PERSON) {
+					showMeshWireframe = !showMeshWireframe;
+					RequestRedraw();
+					return;
+				}
+				break;
 			case GLFW_KEY_T:
-				showMeshTextured = !showMeshTextured;
-				RequestRedraw();
-				return;
+				if (mods == 0) {
+					showMeshTextured = !showMeshTextured;
+					RequestRedraw();
+					return;
+				}
+				break;
 
 			// Selection mode toggle
 			case GLFW_KEY_G:
-				if (currentControlMode == CONTROL_SELECTION) {
-					// Exit selection mode to arcball
-					SetControlMode(CONTROL_ARCBALL);
-				} else {
-					// Enter selection mode
-					SetControlMode(CONTROL_SELECTION);
+				if (mods == 0) {
+					if (currentControlMode == CONTROL_SELECTION)
+						SetControlMode(CONTROL_ARCBALL);
+					else
+						SetControlMode(CONTROL_SELECTION);
+					return;
 				}
-				return;
+				break;
 
 			// Camera reset
 			case GLFW_KEY_R:
-				ResetView();
-				return;
+				if (mods == 0) {
+					ResetView();
+					return;
+				}
+				break;
 		}
 	}
 

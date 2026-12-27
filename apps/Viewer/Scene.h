@@ -58,6 +58,15 @@ public:
 		PointConfidenceFilter pointConfidence; // range set by RefreshLayerState
 		bool hasSphericalImages{false}; // set by RefreshLayerState: the mesh workflows support pinhole cameras only
 
+		// Per-layer cached track-based neighbors (computed lazily on demand)
+		struct ViewScoreWithPoints {
+			MVS::ViewScore score{};
+			MVS::PointCloud::IndexArr sharedPoints; // indices of shared points in the pointcloud
+		};
+		typedef CLISTDEFIDX(ViewScoreWithPoints,uint32_t) ViewScoreWithPointsArr;
+		mutable CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t) trackBasedNeighbors;
+		mutable uint32_t trackBasedNeighborsRevision{NO_ID};
+
 		Layer() = default;
 		Layer(const Layer&) = delete;
 		Layer& operator=(const Layer&) = delete;
@@ -159,13 +168,9 @@ public:
 	uint32_t workflowLayerID;
 	Window window;
 
-	// Track-based neighbor information with shared point indices
-	struct ViewScoreWithPoints {
-		MVS::ViewScore score{};
-		MVS::PointCloud::IndexArr sharedPoints; // indices of shared points in the pointcloud
-	};
-	typedef CLISTDEFIDX(ViewScoreWithPoints,uint32_t) ViewScoreWithPointsArr;
-	CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t) trackBasedNeighbors; // per-viewer image neighbors from shared tracks
+	// Track-based neighbor aliases (stored per layer, computed lazily)
+	using ViewScoreWithPoints = Layer::ViewScoreWithPoints;
+	using ViewScoreWithPointsArr = Layer::ViewScoreWithPointsArr;
 
 	EstimateROIWorkflowOptions estimateROIOptions;
 	DensifyWorkflowOptions densifyOptions;
@@ -268,8 +273,8 @@ public:
 	void SetBoundingBox(const OBB3f& obb);
 	MVS::Scene CropToPoints(const MVS::PointCloud::IndexArr& selectedPointIndices, unsigned minPoints = 20) const;
 
-	// Accessors
-	const CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t)& GetTrackBasedNeighbors() const { return trackBasedNeighbors; }
+	// Accessors (lazily computes and caches track-based neighbors for the active layer)
+	const CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t)& GetTrackBasedNeighbors() const;
 
 	// Getters
 	EstimateROIWorkflowOptions& GetEstimateROIWorkflowOptions() { return estimateROIOptions; }
@@ -340,6 +345,7 @@ public:
 private:
 	bool LoadLayer(Layer& layer, const String& fileName, String geometryFileName = {});
 	void RefreshLayerState(Layer& layer, bool rebuildImages = true);
+	void RefreshLayerBounds(Layer& layer);
 	void UpdateWindowTitle();
 	void UpdateWindowSceneBounds(bool resetView = true);
 	void RefreshVisibleLayers();
@@ -351,7 +357,7 @@ private:
 
 	void CropToBounds();
 	void TogleSceneBox();
-	void PrecomputeTrackBasedNeighbors();
+	void ComputeTrackBasedNeighbors(const Layer& layer) const;
 	bool StartWorkflow(WorkflowType type, Layer& layer, SEACAVE::Event* event);
 	bool StartNextBatchWorkflow();
 	bool batchWorkflowActive{false};

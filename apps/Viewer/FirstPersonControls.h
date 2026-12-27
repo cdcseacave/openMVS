@@ -62,6 +62,8 @@ public:
 
 	// Update
 	void update(double deltaTime);
+	bool isMoving() const;
+	void clearInput();
 
 	// Settings
 	void setMouseSensitivity(double sensitivity) { mouseSensitivity = sensitivity; }
