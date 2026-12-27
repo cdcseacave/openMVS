@@ -87,6 +87,7 @@ public:
 	void SetSize(const cv::Size& newSize) { size = newSize; }
 	void SetFOV(double fov);
 	void SetNearFar(double nearPlane, double farPlane);
+	void UpdateNearFar(const AABB3f& visibleBounds);
 	void SetOrthographic(bool ortho);
 
 	// Matrix generation

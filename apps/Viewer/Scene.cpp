@@ -69,6 +69,7 @@ public:
 	bool Run(void*) {
 		const auto finish = [&](bool success) {
 			pScene->pendingImageLoads.fetch_sub(1);
+			glfwPostEmptyEvent(); // after the count: the woken main thread has to see this load finished
 			return success;
 		};
 		Scene::Layer* layer = pScene->GetLayerByID(layerID);
@@ -84,10 +85,38 @@ public:
 			return finish(false);
 		}
 		image.AssignImage(imageData.image);
-		glfwPostEmptyEvent();
 		return finish(true);
 	}
 	EVTLoadImage(Scene* _pScene, uint32_t _layerID, MVS::IIndex _idx, unsigned _nMaxResolution = 0) : Event(EVT_JOB), pScene(_pScene), layerID(_layerID), idx(_idx), nMaxResolution(_nMaxResolution) {}
+};
+
+class EVTLoadLayer : public Event
+{
+public:
+	Scene* pScene;
+	uint32_t layerID;
+	String fileName;
+	String geometryFileName;
+	bool makeActive;
+	bool useCameraJetColor;
+	EVTLoadLayer(Scene* _pScene, uint32_t _layerID, String _fileName, String _geometryFileName, bool _makeActive, bool _useCameraJetColor)
+		: Event(EVT_JOB), pScene(_pScene), layerID(_layerID), fileName(std::move(_fileName)),
+		  geometryFileName(std::move(_geometryFileName)), makeActive(_makeActive), useCameraJetColor(_useCameraJetColor) {}
+
+	bool Run(void*) override {
+		Scene::Layer layer;
+		layer.id = layerID;
+		layer.useCameraJetColor = useCameraJetColor;
+		const bool ok = pScene->LoadLayer(layer, fileName, geometryFileName);
+		{
+			SEACAVE::Lock lock(pScene->pendingLayersMutex);
+			pScene->pendingLoadedLayers.push_back({ std::move(layer), makeActive, ok });
+		}
+		// pendingLayerLoads is decremented on the main thread inside DrainPendingLoadedLayers()
+		// so HasPendingLayerLoads() remains true until the layer is merged or discarded.
+		glfwPostEmptyEvent();
+		return ok;
+	}
 };
 
 // Base class for workflow events
@@ -426,9 +455,12 @@ Scene::~Scene() {
 void Scene::Reset()
 {
 	window.Reset();
-	trackBasedNeighbors.Release();
 	batchWorkflowActive = false;
 	batchWorkflowQueue.clear();
+	{
+		SEACAVE::Lock lock(pendingLayersMutex);
+		pendingLoadedLayers.clear();
+	}
 	ClearLayers();
 	geometryModified.store(false);
 	UpdateWindowTitle();
@@ -444,7 +476,6 @@ void Scene::Release()
 	}
 	Reset();
 	window.Release();
-	glfwTerminate();
 }
 
 bool Scene::Initialize(const cv::Size& size, const String& windowName, const String& fileName, const String& geometryFileName) {
@@ -462,12 +493,10 @@ bool Scene::Initialize(const cv::Size& size, const String& windowName, const Str
 	// init working thread
 	thread.start(ThreadWorker);
 
-	// open scene or init empty scene
+	// open scene or init empty scene (Viewer.cpp shows the window unless running off-screen screenshot mode)
 	if (!fileName.empty()) {
 		if (!Open(fileName, geometryFileName))
 			return false;
-	} else {
-		window.SetVisible(true);
 	}
 	return true;
 }
@@ -514,6 +543,8 @@ bool Scene::SetViewFromCamera(unsigned camIndex, bool bCameraViewMode) {
 void Scene::ClearLayers()
 {
 	ASSERT(!HasPendingImageLoads());
+	ASSERT(!HasPendingLayerLoads());
+	ASSERT(workflowState.load() == WF_STATE_IDLE);
 	layers.clear();
 	activeLayerIndex = -1;
 	// nextLayerID keeps counting: a layer ID names one layer for the whole session, so the state kept
@@ -565,6 +596,25 @@ bool Scene::HasVisibleLayers() const
 	return false;
 }
 
+namespace {
+AABB3f ComputeFullRenderBounds(const Scene::Layer& layer)
+{
+	const MVS::Scene& scene(layer.scene);
+	AABB3f full(true);
+	for (const Point3f& p : scene.pointcloud.points)
+		full.InsertFull(p);
+	for (const Point3f& v : scene.mesh.vertices)
+		full.InsertFull(v);
+	for (const Image& image : layer.images) {
+		if (image.idx < scene.images.size())
+			full.InsertFull(Cast<float>(scene.images[image.idx].camera.C));
+	}
+	if (scene.IsBounded())
+		full.Insert(scene.obb.GetAABB());
+	return full;
+}
+} // namespace
+
 void Scene::RefreshLayerState(Layer& layer, bool rebuildImages)
 {
 	MVS::Scene& scene(layer.scene);
@@ -604,6 +654,7 @@ void Scene::RefreshLayerState(Layer& layer, bool rebuildImages)
 	}
 
 	layer.bounds = bounds;
+	layer.renderBounds = ComputeFullRenderBounds(layer);
 	if (bounds.IsEmpty())
 		layer.sceneSize = Point3f(1, 1, 1);
 	else
@@ -614,6 +665,29 @@ void Scene::RefreshLayerState(Layer& layer, bool rebuildImages)
 	if (layer.label.empty()) {
 		layer.label = Util::getFileNameExt(layer.sceneName);
 	}
+}
+
+void Scene::RefreshLayerBounds(Layer& layer)
+{
+	const MVS::Scene& scene(layer.scene);
+	AABB3f bounds(true);
+	if (scene.IsBounded()) {
+		bounds = scene.obb.GetAABB();
+	} else {
+		if (!scene.pointcloud.IsEmpty())
+			bounds = ComputeViewerBounds(scene.pointcloud, scene.pointcloud.points.size());
+		if (!scene.mesh.IsEmpty())
+			bounds.Insert(ComputeViewerBounds(scene.mesh, scene.mesh.vertices.size()));
+	}
+	if (bounds.IsEmpty() && !layer.images.empty()) {
+		for (const Image& image : layer.images)
+			bounds.InsertFull(Cast<float>(scene.images[image.idx].camera.C));
+		if (!bounds.IsEmpty())
+			bounds.Enlarge(0.5);
+	}
+	layer.bounds = bounds;
+	layer.renderBounds = ComputeFullRenderBounds(layer);
+	layer.sceneSize = bounds.IsEmpty() ? Point3f(1, 1, 1) : Point3f(bounds.GetSize().cast<float>());
 }
 
 float Scene::ComputeVisibleSceneDistance() const
@@ -657,8 +731,14 @@ void Scene::UpdateWindowSceneBounds(bool resetView)
 
 void Scene::RefreshVisibleLayers()
 {
-	window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
-	window.UploadRenderData();
+	// Per-layer GPU buffers skip invisible layers at draw time: O(1) visibility toggle, zero geometry re-upload.
+	// Rebuild camera frustums only if the visible scene distance changed meaningfully.
+	const float oldDist = window.GetCamera().GetSceneDistance();
+	const float newDist = ComputeVisibleSceneDistance();
+	window.GetCamera().SetSceneDistance(newDist);
+	if (ABS(newDist - oldDist) > oldDist * 1e-3f)
+		window.GetRenderer().UploadCameras(window);
+	window.RequestRedraw();
 }
 
 void Scene::UpdateWindowTitle()
@@ -712,7 +792,6 @@ bool Scene::SetActiveLayer(size_t layerIndex, bool requestRedraw)
 	activeLayerIndex = (int)layerIndex;
 	const Layer& layer(layers[layerIndex]);
 	ActivateWorkingFolder(layer);
-	PrecomputeTrackBasedNeighbors();
 	window.GetCamera().SetMaxCamID(layer.images.size());
 	window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
 	window.GetCamera().DisableCameraViewMode();
@@ -722,6 +801,12 @@ bool Scene::SetActiveLayer(size_t layerIndex, bool requestRedraw)
 	window.selectedNeighborCamera = NO_ID;
 	window.GetRenderer().UploadSelection(window);
 	window.GetRenderer().UploadBounds(layer.scene);
+	if (window.GetControlMode() == Window::CONTROL_BBOX_EDIT) {
+		if (layer.scene.obb.IsValid())
+			window.GetBBoxEditController().setOBB(layer.scene.obb);
+		else
+			window.SetControlMode(Window::CONTROL_ARCBALL);
+	}
 	UpdateWindowTitle();
 	if (requestRedraw)
 		window.RequestRedraw();
@@ -973,6 +1058,22 @@ bool Scene::Open(const String& fileName, String geometryFileName)
 	return AddLayer(fileName, geometryFileName, true);
 }
 
+bool Scene::QueueLayerLoad(const String& fileName, String geometryFileName, bool makeActive)
+{
+	ASSERT(!fileName.empty());
+	// Resolve absolute paths on the main thread before enqueueing so worker-thread
+	// ActivateWorkingFolder() calls can never corrupt relative paths.
+	const String sceneFileName(MAKE_PATH_FULL(WORKING_FOLDER_FULL, fileName));
+	if (!geometryFileName.empty())
+		geometryFileName = MAKE_PATH_FULL(Util::getFilePath(sceneFileName), geometryFileName);
+	if (!thread.isRunning())
+		return AddLayer(sceneFileName, std::move(geometryFileName), makeActive);
+	const uint32_t layerID = nextLayerID++;
+	pendingLayerLoads.fetch_add(1);
+	events.AddEvent(new EVTLoadLayer(this, layerID, sceneFileName, std::move(geometryFileName), makeActive, window.useCameraJetColor));
+	return true;
+}
+
 bool Scene::OpenFiles(const std::vector<String>& fileNames, bool replaceExisting)
 {
 	if (HasBackgroundWork()) {
@@ -984,7 +1085,14 @@ bool Scene::OpenFiles(const std::vector<String>& fileNames, bool replaceExisting
 	if (replaceExisting)
 		Reset();
 
-	bool loadedAny = false;
+	// Resolve all candidate paths on the main thread before enqueueing any worker event
+	struct LoadRequest {
+		String sceneFile;
+		String geometryFile;
+		bool makeActive;
+	};
+	std::vector<LoadRequest> requests;
+	const String baseFolder(WORKING_FOLDER_FULL);
 	if (fileNames.size() == 2) {
 		const String& firstFile(fileNames.front());
 		const String& secondFile(fileNames.back());
@@ -993,21 +1101,25 @@ bool Scene::OpenFiles(const std::vector<String>& fileNames, bool replaceExisting
 		const bool firstIsGeometry(IsGeometryFile(firstFile));
 		const bool secondIsGeometry(IsGeometryFile(secondFile));
 		if (firstIsScene && secondIsGeometry && !secondIsScene) {
-			loadedAny = AddLayer(firstFile, secondFile, true);
+			const String sceneFull(MAKE_PATH_FULL(baseFolder, firstFile));
+			requests.push_back({ sceneFull, MAKE_PATH_FULL(Util::getFilePath(sceneFull), secondFile), true });
 		} else if (secondIsScene && firstIsGeometry && !firstIsScene) {
-			loadedAny = AddLayer(secondFile, firstFile, true);
+			const String sceneFull(MAKE_PATH_FULL(baseFolder, secondFile));
+			requests.push_back({ sceneFull, MAKE_PATH_FULL(Util::getFilePath(sceneFull), firstFile), true });
 		}
 	}
-	if (!loadedAny) {
+	if (requests.empty()) {
+		bool first = true;
 		for (const String& fileName : fileNames) {
 			if (!IsSceneProjectFile(fileName) && !IsGeometryFile(fileName))
 				continue;
-			loadedAny = AddLayer(fileName, String(), !loadedAny) || loadedAny;
+			requests.push_back({ MAKE_PATH_FULL(baseFolder, fileName), String(), first });
+			first = false;
 		}
 	}
-	if (!loadedAny && replaceExisting)
-		window.SetVisible(true);
-	return loadedAny;
+	for (LoadRequest& req : requests)
+		QueueLayerLoad(req.sceneFile, std::move(req.geometryFile), req.makeActive);
+	return !requests.empty();
 }
 
 bool Scene::AddLayer(const String& fileName, String geometryFileName, bool makeActive)
@@ -1017,7 +1129,6 @@ bool Scene::AddLayer(const String& fileName, String geometryFileName, bool makeA
 		return false;
 	}
 	ASSERT(!fileName.empty());
-	window.SetVisible(false);
 	DEBUG_EXTRA("Loading layer: '%s'", Util::getFileNameExt(fileName).c_str());
 
 	Layer layer;
@@ -1026,7 +1137,6 @@ bool Scene::AddLayer(const String& fileName, String geometryFileName, bool makeA
 	if (!LoadLayer(layer, fileName, geometryFileName)) {
 		if (const Layer* activeLayer = GetActiveLayer())
 			ActivateWorkingFolder(*activeLayer);
-		window.SetVisible(true);
 		return false;
 	}
 	layer.label = MakeUniqueLayerLabel(layers, layer.label);
@@ -1036,14 +1146,11 @@ bool Scene::AddLayer(const String& fileName, String geometryFileName, bool makeA
 		activeLayerIndex = (int)layers.size() - 1;
 	const Layer& activeLayer(*GetActiveLayer());
 	ActivateWorkingFolder(activeLayer);
-	if (activeLayerChanged)
-		PrecomputeTrackBasedNeighbors();
 	window.GetCamera().SetMaxCamID(activeLayer.images.size());
 	window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
 	UpdateWindowSceneBounds(true);
 	UpdateWindowTitle();
 	window.UploadRenderData();
-	window.SetVisible(true);
 	return true;
 }
 
@@ -1316,11 +1423,67 @@ const char* Scene::GetWorkflowName(WorkflowType type, bool shortName)
 
 void Scene::CheckWorkflowCompletion()
 {
+	DrainPendingLoadedLayers();
 	const WorkflowState state = workflowState.load();
 	if (state == WF_STATE_COMPLETED || state == WF_STATE_FAILED) {
 		// Workflow completed, finalize it on the main thread
 		const bool success = (state == WF_STATE_COMPLETED);
 		FinalizeWorkflow(success);
+	}
+}
+
+void Scene::DrainPendingLoadedLayers()
+{
+	// Adding a layer moves the layer list, which an image load is still reading: the layers wait for it
+	if (HasPendingImageLoads())
+		return;
+	std::vector<PendingLoadedLayer> ready;
+	{
+		SEACAVE::Lock lock(pendingLayersMutex);
+		if (pendingLoadedLayers.empty())
+			return;
+		ready.swap(pendingLoadedLayers);
+	}
+	const unsigned completedCount = static_cast<unsigned>(ready.size());
+	ASSERT(pendingLayerLoads.load() >= completedCount);
+	pendingLayerLoads.fetch_sub(completedCount);
+
+	bool anyAdded = false;
+	bool activeChanged = false;
+	for (PendingLoadedLayer& item : ready) {
+		if (!item.ok)
+			continue;
+		item.layer.label = MakeUniqueLayerLabel(layers, item.layer.label);
+		layers.emplace_back(std::move(item.layer));
+		if (item.makeActive || activeLayerIndex < 0) {
+			activeLayerIndex = static_cast<int>(layers.size()) - 1;
+			activeChanged = true;
+		}
+		anyAdded = true;
+	}
+	if (anyAdded) {
+		const Layer& activeLayer(*GetActiveLayer());
+		window.GetCamera().SetMaxCamID(activeLayer.images.size());
+		window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
+		if (activeChanged) {
+			if (window.GetCamera().IsCameraViewMode())
+				window.GetCamera().DisableCameraViewMode();
+			if (window.GetControlMode() == Window::CONTROL_BBOX_EDIT) {
+				if (activeLayer.scene.obb.IsValid())
+					window.GetBBoxEditController().setOBB(activeLayer.scene.obb);
+				else
+					window.SetControlMode(Window::CONTROL_ARCBALL);
+			}
+		}
+		UpdateWindowSceneBounds(activeChanged);
+		UpdateWindowTitle();
+		window.UploadRenderData();
+	}
+	// Defer activating the working folder until all queued loads finish so worker threads
+	// cannot race on WORKING_FOLDER / WORKING_FOLDER_FULL (and failed loads restore active folder).
+	if (pendingLayerLoads.load() == 0) {
+		if (const Layer* activeLayer = GetActiveLayer())
+			ActivateWorkingFolder(*activeLayer);
 	}
 }
 
@@ -1353,11 +1516,15 @@ void Scene::FinalizeWorkflow(bool success)
 	Layer* layer = GetLayerByID(workflowLayerID);
 	if (layer != NULL) {
 		RefreshLayerState(*layer, false);
-		if (layer == GetActiveLayer())
-			PrecomputeTrackBasedNeighbors();
 		layer->dirty = true;
 		UpdateGeometryModifiedFlag();
 		window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
+		if (window.GetControlMode() == Window::CONTROL_BBOX_EDIT && layer == GetActiveLayer()) {
+			if (layer->scene.obb.IsValid())
+				window.GetBBoxEditController().setOBB(layer->scene.obb);
+			else
+				window.SetControlMode(Window::CONTROL_ARCBALL);
+		}
 		window.UploadRenderData();
 		window.RequestRedraw();
 	}
@@ -1509,18 +1676,36 @@ MVS::IIndex Scene::ImageIdxMVS2Viewer(MVS::IIndex idx) const {
 	return NO_ID;
 }
 
-void Scene::PrecomputeTrackBasedNeighbors() {
-	trackBasedNeighbors.clear();
-	Layer* layer = GetActiveLayer();
+const CLISTDEFIDX(Scene::ViewScoreWithPointsArr,uint32_t)& Scene::GetTrackBasedNeighbors() const {
+	static const CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t) s_empty;
+	const Layer* layer = GetActiveLayer();
 	if (layer == NULL)
-		return;
-	const ImageArr& images(layer->images);
-	const MVS::Scene& scene(layer->scene);
+		return s_empty;
+	if (layer->trackBasedNeighborsRevision != layer->revision)
+		ComputeTrackBasedNeighbors(*layer);
+	return layer->trackBasedNeighbors;
+}
+
+void Scene::ComputeTrackBasedNeighbors(const Layer& layer) const {
+	auto& trackBasedNeighbors = layer.trackBasedNeighbors;
+	trackBasedNeighbors.clear();
+	layer.trackBasedNeighborsRevision = layer.revision;
+	const ImageArr& images(layer.images);
+	const MVS::Scene& scene(layer.scene);
 	trackBasedNeighbors.resize(images.size());
 	if (!scene.IsValid() || !scene.pointcloud.IsValid() || images.empty())
 		return;
 
 	const MVS::PointCloud& pointcloud = scene.pointcloud;
+
+	// Build an inverted image -> observed points index in a single O(total observations) pass
+	std::vector<MVS::PointCloud::IndexArr> imagePoints(scene.images.size());
+	FOREACH(p, pointcloud.points) {
+		const MVS::PointCloud::ViewArr& views = pointcloud.pointViews[p];
+		for (const MVS::PointCloud::View& view : views)
+			if (view < imagePoints.size())
+				imagePoints[view].emplace_back(p);
+	}
 
 	struct TrackNeighborStats {
 		uint32_t points = 0;
@@ -1537,17 +1722,15 @@ void Scene::PrecomputeTrackBasedNeighbors() {
 	FOREACH(refViewerIdx, images) {
 	#endif
 		const MVS::IIndex refMVS = images[refViewerIdx].idx;
-		if (refMVS == NO_ID)
+		if (refMVS == NO_ID || refMVS >= imagePoints.size())
 			continue;
 		const MVS::Image& refImage = scene.images[refMVS];
 		if (!refImage.IsValid())
 			continue;
 
 		std::vector<TrackNeighborStats> stats(scene.images.size());
-		FOREACH(p, pointcloud.points) {
+		for (const MVS::PointCloud::Index p : imagePoints[refMVS]) {
 			const MVS::PointCloud::ViewArr& views = pointcloud.pointViews[p];
-			if (views.FindFirst(refMVS) == MVS::PointCloud::ViewArr::NO_INDEX)
-				continue;
 			const MVS::PointCloud::Point& point = pointcloud.points[p];
 			const float refDepth = (float)refImage.camera.PointDepth(Cast<REAL>(point));
 			if (refDepth <= 0)
@@ -1576,7 +1759,7 @@ void Scene::PrecomputeTrackBasedNeighbors() {
 		Point2fArr projs(0, 256);
 		const Point2f boundsA(refImage.GetSize());
 		FOREACH(view, scene.images) {
-			const TrackNeighborStats& stat = stats[view];
+			TrackNeighborStats& stat = stats[view];
 			if (stat.points == 0)
 				continue;
 			const MVS::Image& otherImage = scene.images[view];
@@ -1604,7 +1787,7 @@ void Scene::PrecomputeTrackBasedNeighbors() {
 			neighbor.score.angle = stat.sumCount > 0 ? stat.angleSum / stat.sumCount : 0.f;
 			neighbor.score.area = area;
 			neighbor.score.score = (float)stat.points*MAXF(area,0.01f);
-			neighbor.sharedPoints = stat.sharedPoints;
+			neighbor.sharedPoints = std::move(stat.sharedPoints);
 		}
 
 		neighbors.Sort([](const ViewScoreWithPoints& a, const ViewScoreWithPoints& b) {
@@ -2086,7 +2269,7 @@ void Scene::ClearBoundingBox() {
 	scene.obb = OBB3f(true); // zero-extent => IsValid() == false
 	SetGeometryModified(true);
 	window.GetRenderer().UploadBounds(scene);
-	RefreshLayerState(*layer, false);
+	RefreshLayerBounds(*layer);
 	window.RequestRedraw();
 }
 
@@ -2104,7 +2287,7 @@ void Scene::SetBoundingBox(const OBB3f& obb) {
 	scene.obb = obb;
 	SetGeometryModified(true);
 	window.GetRenderer().UploadBounds(scene);
-	RefreshLayerState(*layer, false);
+	RefreshLayerBounds(*layer);
 	window.RequestRedraw();
 }
 

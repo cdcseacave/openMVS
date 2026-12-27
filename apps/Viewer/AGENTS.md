@@ -12,14 +12,15 @@ Scene (top-level container)
 │   └── Layer
 │       ├── MVS::Scene  — core photogrammetry data
 │       ├── ImageArr    — valid photographs for this layer
-│       └── appearance, bounds, working folder, dirty/uncertainty state
+│       └── appearance, bounds, renderBounds, working folder, dirty/pointConfidence state
 ├── Window              — GLFW window + event loop
 │   ├── Camera          — view/projection matrices, perspective/orthographic
 │   ├── Renderer        — OpenGL rendering, GPU buffers, shaders, picker FBO
 │   ├── UI              — ImGui interface (panels, dialogs, menus)
 │   ├── ArcballControls — virtual trackball navigation
 │   ├── FirstPersonControls — FPS-style free-flight camera
-│   └── SelectionController — geometry selection (box/lasso/circle)
+│   ├── SelectionController — geometry selection (box/lasso/circle)
+│   └── BoundingBoxEditController — interactive OBB editing (`CONTROL_BBOX_EDIT`)
 └── Workflow state      — async pipeline execution with worker thread
 ```
 
@@ -41,69 +42,55 @@ main() [Viewer.cpp]
 ```
 
 ### Event Loop (`Window::Run`)
-1. `UpdateTiming()` — delta time calculation
-2. `Scene::CheckWorkflowCompletion()` — poll async workflow state
-3. Update active control system (arcball/first-person/selection) with delta time
-4. `glfwWaitEventsTimeout()` (render-on-change) or `glfwPollEvents()` (continuous)
-5. `Render()` → `glfwSwapBuffers()`
-6. `UI::UpdateFrameStats()`
+1. Check `ShouldClose()` and skip rendering while iconified or zero-sized
+2. Wait/poll events BEFORE updating timing: `glfwPollEvents()` when continuous/animating/moving, `glfwWaitEventsTimeout(0.05)` while workflows run or menus/popups need periodic redraw, or `glfwWaitEvents()` when idle
+3. `UpdateTiming()` (clamped `<= 0.1s` for camera controls) → `Scene::CheckWorkflowCompletion()` (drains async layer loads and finalizes workflows) → active control `update(deltaTime)`
+4. Measure `Render()` → `glfwSwapBuffers()` (VSync enabled by default) → `UI::UpdateFrameStats()`
 
 Use `Window::RequestRedraw()` to post a GLFW event that wakes the wait-for-events loop.
 
 ### Background Worker
-`Scene::thread` processes `Scene::events` for async workflow and image-load execution. Workflows are tied to a stable layer ID; results are finalized on the main thread via `CheckWorkflowCompletion()` → `FinalizeWorkflow()`. Layer-container mutation is disabled while background work holds layer/image references. An image load (`EVTLoadImage`) decodes into a copy of the `MVS::Image` and hands its pixels to the overlay: the scene image keeps its resolution, scale and camera, and the worker writes nothing the UI thread reads.
+`Scene::thread` processes `Scene::events` for async workflow execution, image loading (`EVTLoadImage`), and interactive layer loading (`EVTLoadLayer`). Workflows are tied to a stable layer ID; results and newly loaded layers are finalized on the main thread via `CheckWorkflowCompletion()`. Layer-container mutation is disabled while background work holds layer/image references; loaded layers are merged only once no image load is pending. An image load decodes into a copy of the `MVS::Image` and hands its pixels to the overlay: the scene image keeps its resolution, scale and camera, and the worker writes nothing the UI thread reads.
 
 ## Rendering Pipeline
 
-### Data Upload (CPU → GPU)
-- `UploadLayers(Scene, Window)` — refresh all visible layer geometry
-- `UploadPointClouds(Scene, normalLength)` — aggregate visible points + optional normals
-- `UploadMeshes(Scene)` — aggregate visible meshes, normals, texcoords, and texture partitions
-- `UploadCameras(Window)` — camera frustum line geometry
-- `UploadUncertaintyEllipsoids(Window)` — per-camera pose-uncertainty solid shaded ellipsoids
-- `UploadSelection(Window)` — highlighted primitive geometry
-- `UploadBounds(MVS::Scene)` — AABB wireframe
+### Per-Layer GPU Resources & Upload (CPU → GPU)
+`Renderer::SyncLayers(Scene, Window)` manages independent `LayerGPUResources` keyed by `Layer::id`, uploading only new or revision-changed layers and deleting removed ones:
+- **Points**: optional spatial-grid chunking (`> 65536` points) with per-chunk `AABB3f` frustum culling, deterministic intra-chunk shuffling for uniform interactive LOD prefixes (`~2M` point budget while dragging/animating), per-layer `useSolidColor`/`solidColor` uniforms, and optional packed normals (`GL_INT_2_10_10_10_REV`, 4 bytes/point) rendered per visible chunk, with the LOD fraction of the points, via `glDrawArraysInstanced(GL_LINES, 0, 2, count)` with uniform `normalLength` (the instanced attributes are re-pointed at each chunk)
+- **Meshes**: packed normals (`GL_INT_2_10_10_10_REV`, 4 bytes/vertex), optional texcoord VBO allocated only when the layer has textures, un-shifted indices drawn with `glDrawElementsBaseVertex`, per-submesh `AABB3f` frustum culling, and `localToGlobalFace`/`globalFaceToLocal` maps; missing vertex normals are computed into a standalone buffer without cloning `MVS::Mesh`
+- **Cameras**: per-layer VAO/VBO/colorVBO/EBO rebuilt only when camera display settings change
+- **Large-coordinate precision**: double-precision `sceneOrigin` is subtracted during uploads and from view/gizmo/overlay transforms when the scene center exceeds `1e3`
+- **Selection highlighting**: cached `selectedPointsEBO` and `selectedFacesEBO` render selected geometry in two batched `glDrawElements` calls, rebuilt only when selection revision or sub-mesh visibility changes
+- **Layer visibility**: toggling `Layer::visible`, soloing, solid point color, or `pointNormalLength` performs zero GPU re-uploads
 
 ### Frame Cycle
 ```
-BeginFrame(camera, clearColor)    — upload ViewProjection UBO
-SetLighting(dir, intensity, color) — upload Lighting UBO
-RenderPointCloud()                 — GL_POINTS with dynamic point size
-RenderMesh()                       — solid + wireframe + textured variants
-RenderCameras()                    — frustum line rendering
-RenderUncertaintyEllipsoids()      — pose-uncertainty translucent shaded solids (ellipsoidShader)
-RenderImageOverlays()              — the photo of the camera view mode (a plane), and every loaded panorama on its globe
-RenderSelection()                  — highlighted primitives
-RenderSelectionOverlay()           — 2D screen-space selection UI
-RenderBounds()                     — AABB wireframe
-RenderCoordinateAxes()
-RenderArcballGizmos()              — virtual trackball visualization
+Camera::UpdateNearFar(visibleBounds) — tight dynamic depth range over layers + selection, in every camera mode
+BeginFrame(camera, clearColor)       — upload ViewProjection UBO (pre-allocated, glBufferSubData)
+BeginEDLPass() (when enabled)        — offscreen MSAA color + DEPTH_COMPONENT32F
+RenderPointCloud()                   — circular GL_POINTS, DPR-scaled size, frustum culled + LOD
+RenderPointCloudNormals()            — instanced lines from packed 4-byte normals
+RenderMesh()                         — shaded/textured (optional flat/shaded) + wireframe overlay
+RenderCameras()                      — frustum/globe line rendering
+RenderImageOverlays()                — camera-view photo and loaded panorama globes
+RenderSelection()                    — instanced screen-space quad lines (clip-space near-plane clipped)
+RenderSelectedGeometry()             — batched selection EBO highlights
+RenderBounds() / RenderBoundingBoxGizmos()
+EndEDLPassAndComposite()             — MSAA resolve + log-depth Eye-Dome Lighting pass, scene depth passed on
+RenderSelectionOverlay()             — 2D screen-space selection UI
+RenderCoordinateAxes() / RenderArcballGizmos()
 EndFrame()
 ```
 
-Non-UI screenshots (`--screenshot-file` without the `u` flag) are captured after ALL 3D layers
-(cameras, ellipsoids, bounds, overlays) but before any ImGui window — the `--screenshot-show`
-layer flags (`c`, `b`, ...) therefore apply to the capture.
-
-### Camera Models
-A pinhole camera is drawn as its frustum, a spherical (equirectangular) one as a globe: the great circles
-of its equator and two meridians (`AppendCameraGlyphLines`, shared by the camera pass and the selection
-highlight). A panorama whose image is loaded (entering its camera view loads it, and it stays loaded) is drawn on
-the sphere of its rays around the image center, at the globe radius (one unit-sphere mesh, placed by the
-`model` uniform of `imageoverlay.vert`, far side only): from outside the camera is a ball showing the
-panorama, depth tested with the scene; in its camera view mode it is drawn over the scene and the view
-keeps its field of view with the navigation target next to the center, so dragging looks around inside
-the panorama. Every projection of a scene point into an image goes through its model-aware `MVS::Camera`.
-
 ### UBO Layout (std140)
-- **ViewProjection**: `view`, `projection`, `viewProjection` (mat4) + `cameraPos` (vec3)
-- **Lighting**: `lightDirection` (vec3), `lightIntensity` (float), `lightColor` (vec3), `ambientStrength` (float), `ambientColor` (vec3)
+- **ViewProjection** (binding 0): `view`, `projection`, `viewProjection` (mat4) + `cameraPos` (vec3)
+- **Lighting** (binding 1): `lightDirection` (vec3), `lightIntensity` (float), `lightColor` (vec3), `ambientStrength` (float), `ambientColor` (vec3)
 
 ### Picker System
-Off-screen FBO with `R32UI` color texture + depth renderbuffer. `PickPrimitiveAt(screenPos, radius)` renders primitive IDs, reads back to identify clicked point/triangle/camera. Returns index + triangle corner points + is-point flag.
+Fixed `32×32` off-screen FBO (`PICK_FBO_SIZE = 32`, `GL_R32UI` + `GL_DEPTH_COMPONENT24`). `PickPrimitiveAt(screenPos, radius)` renders primitive IDs through a zoomed sub-frustum `pickMatrix * projMatrix` with frustum culling, reads back the tiny window, and resolves hit coordinates directly from CPU `MVS::Scene` (zero `glGetBufferSubData` stalls).
 
 ### Sub-Mesh Management
-Visible meshes are packed into shared GPU buffers. `meshFaceCounts` stores cumulative sub-mesh face offsets, `meshTextureIndices` selects each sub-mesh's texture (or `NO_ID`), and layer-local/global face maps preserve picking and selection after texture-based face reordering. Each sub-mesh can be independently toggled via `Window::meshSubMeshVisible`.
+Each layer stores its own `LayerGPUResources::submeshes` (`std::vector<MeshSubMesh>`), drawn with `glDrawElementsBaseVertex` against the layer's `meshVAO`/`meshEBO`. `Renderer::flatSubMeshes` maps flat UI sub-mesh indices to `{ layerID, localSubMeshIdx }`, and `Window::meshSubMeshVisible` toggles visibility per sub-mesh (preserving visibility across incremental syncs for layers whose `revision` did not change). Layer-local/global face maps preserve picking and selection after texture-based face reordering.
 
 ### Compare View (A|B)
 `Window::compareMode` renders side-A layers left and side-B layers right of a vertical divider in one of two modes:
@@ -113,14 +100,14 @@ Visible meshes are packed into shared GPU buffers. `meshFaceCounts` stores cumul
 
 Camera synchronization (`Window::compareSyncCameras`, default on) renders both sides from the same `Camera` object, so the views cannot drift apart. Unchecking it copies the current view into a second camera (`Window::cameraB`, driven by a second `ArcballControls`) and routes mouse input to the camera of the viewport under the cursor — the side is latched at button-press (`compareDragSide`) so a drag crossing the divider never switches cameras mid-gesture, and cursor positions are normalized into the side's viewport NDC. The main `camera` always renders the ACTIVE layer's side (poses are swapped when the active layer changes sides, see `Window::UpdateCompareState`), which keeps every active-layer interaction (selection, bbox edit, camera view mode, overlays) on the main camera and thus correct by construction; `Window::GetSize()` reports the framebuffer size independently of the (possibly half-window) camera viewport size.
 
-Per-layer GPU buffer sub-ranges (points, normals, camera EBO point/line blocks, per-sub-mesh layer IDs) make the filtered passes cheap draw-call subsets, with no re-upload when sides change. Active-layer extras (selection, bounds, bbox gizmos, image overlay) draw only in the pass showing the active layer; `PickPrimitiveAt` restricts the pick pass to the layers displayed under the cursor and rasterizes it with that side's camera and viewport. Side assignment lives in `Layer::compareRight` (Layers panel A/B buttons; enabling compare defaults the active layer to A, the rest to B; switching between swipe and split keeps the assignment).
+Independent per-layer `LayerGPUResources` (points, normals, meshes, camera EBO point/line blocks, sub-meshes) make the filtered passes cheap draw-call subsets, with no re-upload when sides change. Active-layer extras (selection, bounds, bbox gizmos, image overlay) draw only in the pass showing the active layer while it is visible; `PickPrimitiveAt` restricts the pick pass to the layers displayed under the cursor (scissored at `splitX` in swipe mode) and rasterizes it with that side's camera and viewport. Side assignment lives in `Layer::compareRight` (Layers panel A/B buttons; enabling compare defaults the active layer to A, the rest to B; switching between swipe and split keeps the assignment).
 
 ### Layer Alignment
-`Scene::AlignLayersToActive()` moves every other layer onto the active layer with a similarity transform (`SimilarityTransform` + `DecomposeSimilarityTransform` from libs/Math, applied via `MVS::Scene::Transform`) estimated from camera centers matched by photo file name, falling back to the preserved image ID. Requires ≥3 shared cameras per layer; aligned layers are marked dirty and all render data is re-uploaded while the current viewpoint is kept.
+`Scene::AlignLayersToActive()` moves every other layer onto the active layer with a similarity transform (`SimilarityTransform` + `DecomposeSimilarityTransform` from libs/Math, applied via `MVS::Scene::Transform`) estimated from camera centers matched by photo file name, falling back to the preserved image ID. Requires ≥3 shared cameras per layer; aligned layers are marked dirty and bumped in `revision` so `SyncLayers` re-uploads only the aligned layers, then refits the viewpoint to the reference layer's bounds (`SetSceneBounds`).
 
 ## Shader System
 
-29 shader files in `shaders/`, organized by render pass:
+30 shader files in `shaders/`, organized by render pass:
 
 | Pass | Files |
 |------|-------|
@@ -129,7 +116,7 @@ Per-layer GPU buffer sub-ranges (points, normals, camera EBO point/line blocks, 
 | Mesh (solid/wireframe) | `mesh.vert/frag` |
 | Mesh (textured) | `meshtextured.vert/frag` |
 | Camera frustums | `camera.vert/frag` |
-| Selection highlight | `selection.vert/geom/frag` |
+| Selection highlight | `selection.vert/frag` |
 | Selection overlay (2D) | `selectionoverlay.vert/frag` |
 | Picker (points) | `picker_points.vert/frag` |
 | Picker (mesh) | `picker_mesh.vert/frag` |
@@ -138,10 +125,11 @@ Per-layer GPU buffer sub-ranges (points, normals, camera EBO point/line blocks, 
 | Bounding box | `bounds.vert/frag` |
 | Coordinate axes | `axes.vert/frag` |
 | Arcball gizmo | `gizmo.vert/frag` |
+| Eye-Dome Lighting | `edl.vert/frag` |
 
-The `selection.geom` geometry shader expands line segments into screen-aligned quads for variable-width line rendering.
+`selection.vert` expands instanced line segments into screen-space quads with clip-space near-plane clipping for variable-width line rendering (no geometry shader required).
 
-`Shader` class (`Shader.h`) handles compilation, linking, uniform location caching, and typed uniform setters (Matrix4/3, Vector3/2, float, uint, int, bool).
+`Shader` class (`Shader.h`) handles compilation, linking, uniform location caching (`std::map` transparent `std::string_view` lookup for C++17/C++20), and typed uniform setters (Matrix4/3, Vector3/2, float, uint, int, bool).
 
 ## Control Systems
 
@@ -154,7 +142,10 @@ Virtual trackball with states: IDLE, ROTATE, PAN, SCALE, FOV, FOCUS, ZROTATE, TO
 Mouse look (yaw/pitch) + WASD movement. Configurable base speed, sprint multiplier, and mouse sensitivity. Mouse wheel adjusts movement speed.
 
 ### Selection (`CONTROL_SELECTION`)
-Three selection shapes: BOX (rectangular), LASSO (free-form polygon), CIRCLE. Three operations: REPLACE (default), ADD (Shift), SUBTRACT (Ctrl). States: IDLE → SELECTING → SELECTED. Uses 2D geometric tests (point-in-polygon, point-in-circle, point-in-box) with world-to-screen projection.
+Three selection shapes: BOX (rectangular), LASSO (free-form polygon), CIRCLE. Three operations: REPLACE (default), ADD (Shift), SUBTRACT (Ctrl). States: IDLE → SELECTING → SELECTED. Uses 2D geometric tests (point-in-polygon, point-in-circle, point-in-box) with double-precision world-to-screen projection.
+
+### Bounding Box Edit (`CONTROL_BBOX_EDIT`)
+Interactive oriented bounding-box editing via `BoundingBoxEditController` (`BoundingBoxEdit.h/cpp`). Dragging handles updates the active layer's `OBB3f` live; `Esc` reverts an active drag. Switching active layers or completing a workflow syncs or exits edit mode.
 
 ## Selection & Picking
 
@@ -174,7 +165,7 @@ ImGui with docking support, GLFW/OpenGL3 backends, persistent `.ini` settings.
 - Layers (opens by itself once a second layer is loaded; visibility/solo/active, compare off/swipe/split with A|B sides and camera sync, align-to-active), scene info, camera controls, selection controls, render settings
 - Camera colors (Camera Controls): per layer, *Sequence* (jet by image order, `Layer::useCameraJetColor`) or *Solid* (`Layer::cameraColor`); the last choice is persisted as `Window::useCameraJetColor` (ini key `CameraDisplayColor`) and applied to new layers
 - Point Observations (Shift+P, `PointObservations.h`): for the selected point, one patch per view in `pointViews`, centered on its projection and cropped from the full resolution image. Crops run as `BS::light_thread_pool` tasks reading a per-layer `MVS::ImageCache` (color decoder, budget 1/4 of free RAM); the tasks get values only, never the layer, and a generation counter discards superseded requests. *Equalized* scales each patch by the view footprint so all cover the same surface (median view at the zoom), *Original* shows every image's pixels at the zoom; clicking a patch enters that camera's view mode. Rebuilt when the active layer, its `revision` (bumped by `RefreshLayerState`) or the selected point changes
-- Point Confidence (open by default, shown only while the active layer's cloud has `pointWeights`, e.g. a `.dmap`): `Layer::pointConfidence` (`PointConfidenceFilter`, `Common.h`) quantizes each point's confidence (largest view weight) to 8 bits over the cloud's range; the byte rides in the alpha of the RGBA8 point color (no extra VRAM) and the [min, max] window of levels is a per-layer uniform (`confidenceWindow`) of `pointcloud.vert`/`picker_points.vert`/`pointcloudnormals.vert` (the normal lines carry the byte in the w of their vertices)/`geometryselection.vert` (selected points stay hidden), so moving the slider uploads nothing and point indices never change; box/lasso selection applies the same test; a cloud without confidence resets the window to show every point
+- Point Confidence (open by default, shown only while the active layer's cloud has `pointWeights`, e.g. a `.dmap`): `Layer::pointConfidence` (`PointConfidenceFilter`, `Common.h`) quantizes each point's confidence (largest view weight) to 8 bits over the cloud's range; the byte rides in the alpha of the RGBA8 point color (no extra VRAM) and the [min, max] window of levels is a per-layer uniform (`confidenceWindow`) of `pointcloud.vert`/`picker_points.vert`/`pointcloudnormals.vert` (instanced normals read confidence from `aColor.a` in the shared color VBO)/`geometryselection.vert` (disabled for meshes via `useConfidenceFilter`), so moving the slider uploads nothing and point indices never change; box/lasso selection applies the same test; a cloud without confidence resets the window to show every point
 - Console overlay (log output), performance overlay (frame stats)
 - Viewport overlay, selection overlay
 
@@ -228,7 +219,7 @@ The mesh workflows (ReconstructMesh, RefineMesh, TextureMesh) support pinhole ca
   pending; `--screenshot-show i` with `--view-camera` enters that camera's view mode (image overlay)
 
 ### Track-Based Neighbors
-`Scene::PrecomputeTrackBasedNeighbors()` computes per-image neighbor lists with shared 3D point indices, stored as `trackBasedNeighbors` (array of `ViewScoreWithPointsArr`). Used for camera neighbor visualization in the UI.
+`Scene::GetTrackBasedNeighbors()` lazily computes and caches (via `ComputeTrackBasedNeighbors()`) per-image neighbor lists with shared 3D point indices in `Layer::trackBasedNeighbors`, invalidated when `Layer::revision` changes. Used for camera neighbor visualization in the UI.
 
 ## Build & Dependencies
 
@@ -249,4 +240,4 @@ The mesh workflows (ReconstructMesh, RefineMesh, TextureMesh) support pinhole ca
 - **Working folders**: Activate a layer's own `workingFolder` before loading, saving, or running a workflow; restore/activate the current layer after temporary operations.
 - **Image index duality**: `MVS::Scene::images` includes invalid entries; each layer's Viewer `images` array only has valid ones. Always use `Scene::ImageIdxMVS2Viewer()` for the active layer when crossing the boundary.
 - **GPU buffer ownership**: `Renderer` owns all VAO/VBO/EBO/UBO/FBO resources. Upload methods are the only path from CPU data to GPU.
-- **Control mode exclusivity**: Only one control system (arcball/first-person/selection) is active at a time. Switch via `Window::SetControlMode()`.
+- **Control mode exclusivity**: Only one control system (arcball/first-person/selection/bbox-edit) is active at a time. Switch via `Window::SetControlMode()`.

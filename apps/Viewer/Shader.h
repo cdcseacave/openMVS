@@ -36,7 +36,7 @@ namespace VIEWER {
 class Shader {
 private:
 	GLuint program;
-	std::unordered_map<std::string, GLint> uniformLocations;
+	std::map<std::string, GLint, std::less<>> uniformLocations; // C++14 transparent lookup (works in C++17 & C++20)
 	
 public:
 	Shader(const std::string& vertexSrc, const std::string& fragmentSrc, const std::string& geometrySrc = "");
@@ -49,20 +49,20 @@ public:
 	void Use() const;
 	GLuint GetProgram() const { return program; }
 
-	// Uniform setters with Eigen types
-	void SetMatrix4(const std::string& name, const Eigen::Matrix4f& matrix);
-	void SetMatrix3(const std::string& name, const Eigen::Matrix3f& matrix);
-	void SetVector3(const std::string& name, const Eigen::Vector3f& vector);
-	void SetVector2(const std::string& name, const Eigen::Vector2f& vector);
-	void SetFloat(const std::string& name, float value);
-	void SetUInt(const std::string& name, unsigned value);
-	void SetInt(const std::string& name, int value);
-	void SetBool(const std::string& name, bool value);
+	// Uniform setters with Eigen types (zero-allocation string_view lookup)
+	void SetMatrix4(std::string_view name, const Eigen::Matrix4f& matrix);
+	void SetMatrix3(std::string_view name, const Eigen::Matrix3f& matrix);
+	void SetVector3(std::string_view name, const Eigen::Vector3f& vector);
+	void SetVector2(std::string_view name, const Eigen::Vector2f& vector);
+	void SetFloat(std::string_view name, float value);
+	void SetUInt(std::string_view name, unsigned value);
+	void SetInt(std::string_view name, int value);
+	void SetBool(std::string_view name, bool value);
 
 	static std::string LoadShaderFile(const std::string& filename);
 
 private:
-	GLint GetUniformLocation(const std::string& name);
+	GLint GetUniformLocation(std::string_view name);
 	GLuint CompileShader(const std::string& source, GLenum type);
 	void CheckCompileErrors(GLuint shader, const std::string& type);
 };

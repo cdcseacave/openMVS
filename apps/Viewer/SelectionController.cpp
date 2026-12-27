@@ -43,6 +43,13 @@ SelectionController::SelectionController(Camera& cam)
 	, selectionEnd(0, 0)
 	, circleRadius(0.f)
 	, currentCameraIdxForHighlight(NO_ID)
+	, selectionRevision(1)
+	, cachedPointIndicesRevision(0)
+	, cachedFaceIndicesRevision(0)
+	, hasSelectionCacheValid(false)
+	, hasSelectionCached(false)
+	, selectedPointCountCached(0)
+	, selectedFaceCountCached(0)
 	, pendingSelectionIsAdditive(false)
 	, pendingSelectionIsSubtractive(false)
 	, modeROIfromSelection(false)
@@ -140,15 +147,23 @@ void SelectionController::setSelectionMode(SelectionMode mode) {
 	}
 }
 
+void SelectionController::MarkSelectionDirty() {
+	++selectionRevision;
+	hasSelectionCacheValid = false;
+}
+
 bool SelectionController::hasSelection() const {
-	// Check if we have any selected points or faces
-	for (bool selected : pointsSelected) {
-		if (selected) return true;
+	if (!hasSelectionCacheValid) {
+		selectedPointCountCached = 0;
+		for (uint8_t selected : pointsSelected)
+			selectedPointCountCached += (selected != 0);
+		selectedFaceCountCached = 0;
+		for (uint8_t selected : facesSelected)
+			selectedFaceCountCached += (selected != 0);
+		hasSelectionCached = (selectedPointCountCached > 0 || selectedFaceCountCached > 0);
+		hasSelectionCacheValid = true;
 	}
-	for (bool selected : facesSelected) {
-		if (selected) return true;
-	}
-	return false;
+	return hasSelectionCached;
 }
 
 void SelectionController::clearSelection() {
@@ -159,17 +174,19 @@ void SelectionController::clearSelection() {
 	selectionEnd = Eigen::Vector2d(0, 0);
 	circleRadius = 0.f;
 	currentCameraIdxForHighlight = NO_ID;
+	MarkSelectionDirty();
 
 	runChangeCallback();
 }
 
 void SelectionController::invertSelection() {
 	// Invert all point selections
-	for (size_t i = 0; i < pointsSelected.size(); ++i)
-		pointsSelected[i] = !pointsSelected[i];
+	for (uint8_t& selected : pointsSelected)
+		selected = selected ? 0 : 1;
 	// Invert all face selections
-	for (size_t i = 0; i < facesSelected.size(); ++i)
-		facesSelected[i] = !facesSelected[i];
+	for (uint8_t& selected : facesSelected)
+		selected = selected ? 0 : 1;
+	MarkSelectionDirty();
 	Window::RequestRedraw();
 }
 
@@ -185,17 +202,18 @@ void SelectionController::finishCurrentSelection() {
 void SelectionController::setSelectedPoints(const MVS::PointCloud::IndexArr& indices, size_t totalPointCount, bool replace) {
 	// Ensure the selection buffer matches the total number of points
 	if (pointsSelected.size() != totalPointCount)
-		pointsSelected.assign(totalPointCount, false);
+		pointsSelected.assign(totalPointCount, 0);
 
 	// Mark provided indices as selected (ignore out-of-range safely)
 	if (replace)
-		std::fill(pointsSelected.begin(), pointsSelected.end(), false);
+		std::fill(pointsSelected.begin(), pointsSelected.end(), uint8_t(0));
 	for (const auto idx : indices)
 		if (idx < pointsSelected.size())
-			pointsSelected[idx] = true;
+			pointsSelected[idx] = 1;
 
 	// Mark state as having a selection
 	currentState = STATE_SELECTED;
+	MarkSelectionDirty();
 
 	// Notify listeners and request redraw
 	selectionPath.clear();
@@ -228,12 +246,16 @@ void SelectionController::updateSelection(const Eigen::Vector2d& pos) {
 		selectionPath.push_back(pos);
 		break;
 
-	case MODE_CIRCLE:
-		// Calculate radius from start to current position
-		circleRadius = static_cast<float>((pos - selectionStart).norm());
-		// Generate circle vertices for rendering
+	case MODE_CIRCLE: {
+		// Scale X delta by aspect ratio so the circle matches visual screen distance
+		const cv::Size vpSize = camera.GetSize();
+		const double aspectRatio = vpSize.height > 0 ? static_cast<double>(vpSize.width) / static_cast<double>(vpSize.height) : 1.0;
+		Eigen::Vector2d diff = pos - selectionStart;
+		diff.x() *= aspectRatio;
+		circleRadius = static_cast<float>(diff.norm());
 		generateCircleVertices(selectionStart, circleRadius);
 		break;
+	}
 	}
 }
 
@@ -268,216 +290,215 @@ void SelectionController::finishSelection(const Eigen::Vector2d& pos) {
 	pendingSelectionIsSubtractive = false;
 }
 
-MVS::PointCloud::IndexArr SelectionController::getSelectedPointIndices() const {
-	MVS::PointCloud::IndexArr indices;
-	for (size_t i = 0; i < pointsSelected.size(); ++i) {
-		if (pointsSelected[i]) {
-			indices.push_back(static_cast<MVS::PointCloud::Index>(i));
+const MVS::PointCloud::IndexArr& SelectionController::getSelectedPointIndices() const {
+	if (cachedPointIndicesRevision != selectionRevision) {
+		selectedPointIndicesCache.clear();
+		for (size_t i = 0; i < pointsSelected.size(); ++i) {
+			if (pointsSelected[i])
+				selectedPointIndicesCache.push_back(static_cast<MVS::PointCloud::Index>(i));
 		}
+		cachedPointIndicesRevision = selectionRevision;
 	}
-	return indices;
+	return selectedPointIndicesCache;
 }
 
-MVS::Mesh::FaceIdxArr SelectionController::getSelectedFaceIndices() const {
-	MVS::Mesh::FaceIdxArr indices;
-	for (size_t i = 0; i < facesSelected.size(); ++i) {
-		if (facesSelected[i]) {
-			indices.push_back(static_cast<MVS::Mesh::FIndex>(i));
+const MVS::Mesh::FaceIdxArr& SelectionController::getSelectedFaceIndices() const {
+	if (cachedFaceIndicesRevision != selectionRevision) {
+		selectedFaceIndicesCache.clear();
+		for (size_t i = 0; i < facesSelected.size(); ++i) {
+			if (facesSelected[i])
+				selectedFaceIndicesCache.push_back(static_cast<MVS::Mesh::FIndex>(i));
 		}
+		cachedFaceIndicesRevision = selectionRevision;
 	}
-	return indices;
+	return selectedFaceIndicesCache;
 }
 
 size_t SelectionController::getSelectedPointCount() const {
-	size_t count = 0;
-	for (bool selected : pointsSelected) {
-		if (selected) count++;
-	}
-	return count;
+	(void)hasSelection();
+	return selectedPointCountCached;
 }
 
 size_t SelectionController::getSelectedFaceCount() const {
-	size_t count = 0;
-	for (bool selected : facesSelected) {
-		if (selected) count++;
-	}
-	return count;
+	(void)hasSelection();
+	return selectedFaceCountCached;
 }
 
-Eigen::Vector2d SelectionController::worldToScreen(const Point3f& worldPoint, const Camera& camera) const {
-	// Get the view and projection matrices
-	Eigen::Matrix4d view = camera.GetViewMatrix();
-	Eigen::Matrix4d proj = camera.GetProjectionMatrix();
-
-	// Transform to clip space
-	Eigen::Vector4d clipPos = proj * view * Eigen::Vector3d(Cast<double>(worldPoint)).homogeneous();
-
-	// Perspective divide
-	if (ABS(clipPos.w()) < 1e-6)
-		return Eigen::Vector2d(-2, -2); // Point behind camera (outside NDC range)
-
-	// Return NDC coordinates directly (matching selection coordinate space)
-	Eigen::Vector3d ndc = clipPos.hnormalized();
-	return ndc.head<2>();
+bool SelectionController::isPointInBox(const Eigen::Vector2f& point, const Eigen::Vector2f& minPt, const Eigen::Vector2f& maxPt) {
+	return point.x() >= minPt.x() && point.x() <= maxPt.x() &&
+	       point.y() >= minPt.y() && point.y() <= maxPt.y();
 }
 
-bool SelectionController::isPointInBox(const Eigen::Vector2d& point, const Eigen::Vector2d& min, const Eigen::Vector2d& max) const {
-	return point.x() >= min.x() && point.x() <= max.x() && 
-	       point.y() >= min.y() && point.y() <= max.y();
+bool SelectionController::isPointInCircle(const Eigen::Vector2f& point, const Eigen::Vector2f& center, float radiusSq, float aspectRatio) {
+	const float dx = (point.x() - center.x()) * aspectRatio;
+	const float dy = point.y() - center.y();
+	return dx * dx + dy * dy <= radiusSq;
 }
 
-bool SelectionController::isPointInCircle(const Eigen::Vector2d& point, const Eigen::Vector2d& center, float radius, float aspectRatio) const {
-	Eigen::Vector2d diff = point - center;
-	// Scale the X difference by the aspect ratio to create a circular selection
-	diff.x() *= aspectRatio;
-	return diff.norm() <= radius;
-}
-
-bool SelectionController::isPointInPolygon(const Eigen::Vector2d& point, const std::vector<Eigen::Vector2d>& polygon) const {
-	if (polygon.size() < 3) return false;
+bool SelectionController::isPointInPolygon(const Eigen::Vector2f& point, const std::vector<Eigen::Vector2d>& polygon) {
+	const size_t n = polygon.size();
+	if (n < 3) return false;
 
 	bool inside = false;
-	size_t j = polygon.size() - 1;
-
-	for (size_t i = 0; i < polygon.size(); ++i) {
-		if (((polygon[i].y() > point.y()) != (polygon[j].y() > point.y())) &&
-		    (point.x() < (polygon[j].x() - polygon[i].x()) * (point.y() - polygon[i].y()) / (polygon[j].y() - polygon[i].y()) + polygon[i].x())) {
-			inside = !inside;
+	const float px = point.x();
+	const float py = point.y();
+	size_t j = n - 1;
+	for (size_t i = 0; i < n; ++i) {
+		const float yi = static_cast<float>(polygon[i].y());
+		const float yj = static_cast<float>(polygon[j].y());
+		if ((yi > py) != (yj > py)) {
+			const float xi = static_cast<float>(polygon[i].x());
+			const float xj = static_cast<float>(polygon[j].x());
+			if (px < (xj - xi) * (py - yi) / (yj - yi) + xi)
+				inside = !inside;
 		}
 		j = i;
 	}
-
 	return inside;
 }
 
-// Helper method to check if a point is in a specific selection area
-bool SelectionController::isPointInSelection(const Point3f& worldPoint, 
-                                           const std::vector<Eigen::Vector2d>& selectionPath,
-                                           SelectionMode selectionMode,
-                                           const Camera& camera) const {
-	// Convert 3D point to NDC coordinates
-	Eigen::Vector2d ndcPoint = worldToScreen(worldPoint, camera);
-
-	// Check if point is visible (not behind camera and within NDC range)
-	if (ndcPoint.x() < -1.0 || ndcPoint.x() > 1.0 || 
-		ndcPoint.y() < -1.0 || ndcPoint.y() > 1.0) {
+bool SelectionController::BuildSelectionQuery(const Camera& camera, SelectionQuery& query) const {
+	if (selectionPath.empty())
 		return false;
-	}
+	const cv::Size vpSize = camera.GetSize();
+	if (vpSize.width <= 0 || vpSize.height <= 0)
+		return false;
 
-	// Check based on selection mode
-	switch (selectionMode) {
-		case MODE_BOX: {
-			ASSERT(selectionPath.size() == 2);
-			Eigen::Vector2d min = selectionPath[0];
-			Eigen::Vector2d max = selectionPath[1];
-			// Ensure min/max order
-			if (min.x() > max.x()) std::swap(min.x(), max.x());
-			if (min.y() > max.y()) std::swap(min.y(), max.y());
-			return isPointInBox(ndcPoint, min, max);
-		}
-		case MODE_CIRCLE: {
-			ASSERT(selectionPath.size() > 2);
-			// Apply aspect ratio correction for circular selection
-			float aspectRatio = static_cast<float>(camera.GetSize().width) / static_cast<float>(camera.GetSize().height);
-			return isPointInCircle(ndcPoint, selectionStart, circleRadius, aspectRatio);
-		}
-		case MODE_LASSO: {
-			if (selectionPath.size() < 3)
-				break;
-			return isPointInPolygon(ndcPoint, selectionPath);
-		}
-	}
+	query.viewProj = camera.GetProjectionMatrix() * camera.GetViewMatrix();
+	query.mode = currentMode;
+	query.aspectRatio = static_cast<float>(vpSize.width) / static_cast<float>(vpSize.height);
+	query.circleCenter = selectionStart.cast<float>();
+	query.circleRadiusSq = circleRadius * circleRadius;
+	query.polygon = &selectionPath;
 
+	switch (currentMode) {
+	case MODE_BOX:
+		if (selectionPath.size() != 2)
+			return false;
+		query.boxMin = Eigen::Vector2f(
+			static_cast<float>(MINF(selectionPath[0].x(), selectionPath[1].x())),
+			static_cast<float>(MINF(selectionPath[0].y(), selectionPath[1].y())));
+		query.boxMax = Eigen::Vector2f(
+			static_cast<float>(MAXF(selectionPath[0].x(), selectionPath[1].x())),
+			static_cast<float>(MAXF(selectionPath[0].y(), selectionPath[1].y())));
+		return true;
+	case MODE_CIRCLE:
+		return selectionPath.size() > 2 && circleRadius > 0.f;
+	case MODE_LASSO: {
+		if (selectionPath.size() < 3)
+			return false;
+		float minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX;
+		for (const Eigen::Vector2d& p : selectionPath) {
+			const float x = static_cast<float>(p.x());
+			const float y = static_cast<float>(p.y());
+			minX = MINF(minX, x); maxX = MAXF(maxX, x);
+			minY = MINF(minY, y); maxY = MAXF(maxY, y);
+		}
+		query.polyMin = Eigen::Vector2f(minX, minY);
+		query.polyMax = Eigen::Vector2f(maxX, maxY);
+		return true;
+	}
+	}
+	return false;
+}
+
+bool SelectionController::SelectionQuery::Contains(const Point3f& worldPoint) const {
+	// Transform in double precision to preserve accuracy on georeferenced (UTM/ECEF) coordinates
+	const Eigen::Vector4d wp = Eigen::Vector3d(Point3(worldPoint)).homogeneous();
+	const Eigen::Vector4d clip = viewProj * wp;
+	if (clip.w() <= 1e-6)
+		return false;
+	if (ABS(clip.x()) > clip.w() || ABS(clip.y()) > clip.w() || ABS(clip.z()) > clip.w())
+		return false;
+
+	const double invW = 1.0 / clip.w();
+	const Eigen::Vector2f ndc(static_cast<float>(clip.x() * invW), static_cast<float>(clip.y() * invW));
+
+	switch (mode) {
+	case MODE_BOX:
+		return isPointInBox(ndc, boxMin, boxMax);
+	case MODE_CIRCLE:
+		return isPointInCircle(ndc, circleCenter, circleRadiusSq, aspectRatio);
+	case MODE_LASSO:
+		// Fast 2D AABB pre-rejection before O(polygon.size()) test
+		if (!isPointInBox(ndc, polyMin, polyMax))
+			return false;
+		return isPointInPolygon(ndc, *polygon);
+	}
 	return false;
 }
 
 void SelectionController::classifyPointCloud(const MVS::PointCloud& pointcloud, const Camera& camera, const PointConfidenceFilter& confFilter) {
-	// If no current selection path, nothing to classify
-	if (selectionPath.empty())
+	SelectionQuery query;
+	if (!BuildSelectionQuery(camera, query))
 		return;
 
-	// Initialize selection buffer if needed
-	if (pointsSelected.size() != pointcloud.points.size())
-		pointsSelected.resize(pointcloud.points.size(), false);
+	const size_t numPoints = pointcloud.points.size();
+	if (pointsSelected.size() != numPoints)
+		pointsSelected.assign(numPoints, 0);
 
-	// Create temporary buffer for this selection
-	std::vector<bool> currentSelection;
-	currentSelection.reserve(pointcloud.points.size());
-
-	// Classify points in current selection
-	FOREACH(i, pointcloud.points)
-		currentSelection.push_back(
-			confFilter.IsShown(pointcloud, i) &&
-			isPointInSelection(pointcloud.points[i], selectionPath, currentMode, camera));
-
-	// Apply the operation based on modifier keys
 	SelectionOperation operation = OP_REPLACE;
-	if (pendingSelectionIsAdditive) {
+	if (pendingSelectionIsAdditive)
 		operation = OP_ADD;
-	} else if (pendingSelectionIsSubtractive) {
+	else if (pendingSelectionIsSubtractive)
 		operation = OP_SUBTRACT;
-	}
 
-	// Update the final selection based on operation
-	for (size_t i = 0; i < pointcloud.points.size(); ++i) {
-		if (currentSelection[i]) {
-			if (operation == OP_REPLACE || operation == OP_ADD) {
-				pointsSelected[i] = true;
-			} else if (operation == OP_SUBTRACT) {
-				pointsSelected[i] = false;
-			}
+	#ifdef _USE_OPENMP
+	#pragma omp parallel for schedule(static)
+	#endif
+	for (int_t i = 0; i < (int_t)numPoints; ++i) {
+		const bool hit = confFilter.IsShown(pointcloud, (size_t)i) && query.Contains(pointcloud.points[(size_t)i]);
+		if (hit) {
+			if (operation == OP_REPLACE || operation == OP_ADD)
+				pointsSelected[(size_t)i] = 1;
+			else
+				pointsSelected[(size_t)i] = 0;
 		} else if (operation == OP_REPLACE) {
-			// For replace operation, clear points not in selection
-			pointsSelected[i] = false;
+			pointsSelected[(size_t)i] = 0;
 		}
 	}
+	MarkSelectionDirty();
 }
 
 void SelectionController::classifyMesh(const MVS::Mesh& mesh, const Camera& camera) {
-	// If no current selection path, nothing to classify
-	if (selectionPath.empty())
+	SelectionQuery query;
+	if (!BuildSelectionQuery(camera, query))
 		return;
 
-	// Initialize selection buffer if needed
-	if (facesSelected.size() != mesh.faces.size())
-		facesSelected.resize(mesh.faces.size(), false);
+	const size_t numVertices = mesh.vertices.size();
+	const size_t numFaces = mesh.faces.size();
+	if (facesSelected.size() != numFaces)
+		facesSelected.assign(numFaces, 0);
 
-	// Cache vertex selection results for efficiency
-	std::vector<bool> vertexInSelection(mesh.vertices.size());
-	for (size_t i = 0; i < mesh.vertices.size(); ++i)
-		vertexInSelection[i] = isPointInSelection(mesh.vertices[i], selectionPath, currentMode, camera);
+	std::vector<uint8_t> vertexInSelection(numVertices, 0);
+	#ifdef _USE_OPENMP
+	#pragma omp parallel for schedule(static)
+	#endif
+	for (int_t i = 0; i < (int_t)numVertices; ++i)
+		vertexInSelection[(size_t)i] = query.Contains(mesh.vertices[(size_t)i]) ? 1 : 0;
 
-	// Create temporary buffer for this selection
-	std::vector<bool> currentSelection;
-	currentSelection.reserve(mesh.faces.size());
-
-	// Classify faces in current selection - a face is selected if any of its vertices are in selection
-	for (const auto& face : mesh.faces) {
-		bool faceInSelection = vertexInSelection[face[0]] || vertexInSelection[face[1]] || vertexInSelection[face[2]];
-		currentSelection.push_back(faceInSelection);
-	}
-
-	// Apply the operation based on modifier keys
 	SelectionOperation operation = OP_REPLACE;
-	if (pendingSelectionIsAdditive) {
+	if (pendingSelectionIsAdditive)
 		operation = OP_ADD;
-	} else if (pendingSelectionIsSubtractive) {
+	else if (pendingSelectionIsSubtractive)
 		operation = OP_SUBTRACT;
-	}
 
-	// Update the final selection based on operation
-	for (size_t i = 0; i < mesh.faces.size(); ++i) {
-		if (currentSelection[i]) {
-			if (operation == OP_REPLACE || operation == OP_ADD) {
-				facesSelected[i] = true;
-			} else if (operation == OP_SUBTRACT) {
-				facesSelected[i] = false;
-			}
+	#ifdef _USE_OPENMP
+	#pragma omp parallel for schedule(static)
+	#endif
+	for (int_t i = 0; i < (int_t)numFaces; ++i) {
+		const MVS::Mesh::Face& face = mesh.faces[(size_t)i];
+		const bool hit = vertexInSelection[face[0]] || vertexInSelection[face[1]] || vertexInSelection[face[2]];
+		if (hit) {
+			if (operation == OP_REPLACE || operation == OP_ADD)
+				facesSelected[(size_t)i] = 1;
+			else
+				facesSelected[(size_t)i] = 0;
 		} else if (operation == OP_REPLACE) {
-			// For replace operation, clear faces not in selection
-			facesSelected[i] = false;
+			facesSelected[(size_t)i] = 0;
 		}
 	}
+	MarkSelectionDirty();
 }
 
 void SelectionController::generateCircleVertices(const Eigen::Vector2d& center, float radius) {
@@ -489,7 +510,10 @@ void SelectionController::generateCircleVertices(const Eigen::Vector2d& center, 
 		return;
 
 	// Calculate aspect ratio to make circle appear round
-	const double aspectRatio = static_cast<double>(camera.GetSize().width) / static_cast<double>(camera.GetSize().height);
+	const cv::Size vpSize = camera.GetSize();
+	if (vpSize.width <= 0 || vpSize.height <= 0)
+		return;
+	const double aspectRatio = static_cast<double>(vpSize.width) / static_cast<double>(vpSize.height);
 
 	// Generate circle vertices
 	const int numSegments = 64; // Number of segments for the circle

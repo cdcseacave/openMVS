@@ -61,13 +61,21 @@ void VBO::SetData(const std::vector<T>& data, GLenum usage) {
 
 template<typename T>
 void VBO::SetData(const T* data, size_t count, GLenum usage) {
-	Bind();
-	GL_CHECK(glBufferData(target, count * sizeof(T), data, usage));
+	// In OpenGL 3.3 Core, GL_ELEMENT_ARRAY_BUFFER cannot be bound while VAO 0 is active;
+	// upload/readback through GL_COPY_WRITE_BUFFER keeps VAO state untouched.
+	const GLenum opTarget = (target == GL_ELEMENT_ARRAY_BUFFER) ? GL_COPY_WRITE_BUFFER : target;
+	GL_CHECK(glBindBuffer(opTarget, id));
+	GL_CHECK(glBufferData(opTarget, count * sizeof(T), data, usage));
+	if (opTarget != target)
+		GL_CHECK(glBindBuffer(opTarget, 0));
 }
 
 void VBO::AllocateBuffer(size_t size, GLenum usage) {
-	Bind();
-	GL_CHECK(glBufferData(target, size, nullptr, usage));
+	const GLenum opTarget = (target == GL_ELEMENT_ARRAY_BUFFER) ? GL_COPY_WRITE_BUFFER : target;
+	GL_CHECK(glBindBuffer(opTarget, id));
+	GL_CHECK(glBufferData(opTarget, size, nullptr, usage));
+	if (opTarget != target)
+		GL_CHECK(glBindBuffer(opTarget, 0));
 }
 
 template<typename T>
@@ -77,16 +85,22 @@ void VBO::SetSubData(const std::vector<T>& data, size_t offset) {
 
 template<typename T>
 void VBO::SetSubData(const T* data, size_t count, size_t offset) {
-	Bind();
-	GL_CHECK(glBufferSubData(target, offset * sizeof(T), count * sizeof(T), data));
+	const GLenum opTarget = (target == GL_ELEMENT_ARRAY_BUFFER) ? GL_COPY_WRITE_BUFFER : target;
+	GL_CHECK(glBindBuffer(opTarget, id));
+	GL_CHECK(glBufferSubData(opTarget, offset * sizeof(T), count * sizeof(T), data));
+	if (opTarget != target)
+		GL_CHECK(glBindBuffer(opTarget, 0));
 }
 
 // Readback implementations
 template<typename T>
 void VBO::GetData(T* out, size_t count) {
 	ASSERT(count > 0);
-	Bind();
-	GL_CHECK(glGetBufferSubData(target, 0, count * sizeof(T), out));
+	const GLenum opTarget = (target == GL_ELEMENT_ARRAY_BUFFER) ? GL_COPY_WRITE_BUFFER : target;
+	GL_CHECK(glBindBuffer(opTarget, id));
+	GL_CHECK(glGetBufferSubData(opTarget, 0, count * sizeof(T), out));
+	if (opTarget != target)
+		GL_CHECK(glBindBuffer(opTarget, 0));
 }
 
 template<typename T>
@@ -96,8 +110,11 @@ void VBO::GetData(std::vector<T>& out) {
 
 template<typename T>
 void VBO::GetSubData(T* out, size_t count, size_t offset) {
-	Bind();
-	GL_CHECK(glGetBufferSubData(target, offset * sizeof(T), count * sizeof(T), out));
+	const GLenum opTarget = (target == GL_ELEMENT_ARRAY_BUFFER) ? GL_COPY_WRITE_BUFFER : target;
+	GL_CHECK(glBindBuffer(opTarget, id));
+	GL_CHECK(glGetBufferSubData(opTarget, offset * sizeof(T), count * sizeof(T), out));
+	if (opTarget != target)
+		GL_CHECK(glBindBuffer(opTarget, 0));
 }
 
 template<typename T>
@@ -160,6 +177,10 @@ void VAO::EnableAttribute(GLuint index, GLint size, GLenum type, GLboolean norma
 	GL_CHECK(glVertexAttribPointer(index, size, type, normalized, stride, pointer));
 }
 
+void VAO::SetAttributeDivisor(GLuint index, GLuint divisor) {
+	GL_CHECK(glVertexAttribDivisor(index, divisor));
+}
+
 void VAO::DisableAttribute(GLuint index) {
 	GL_CHECK(glDisableVertexAttribArray(index));
 }
@@ -187,6 +208,17 @@ void UBO::BindToShader(const Shader& shader, const std::string& blockName) {
 	}
 }
 
+void UBO::Allocate(size_t size, GLenum usage) {
+	Bind();
+	GL_CHECK(glBufferData(GL_UNIFORM_BUFFER, size, nullptr, usage));
+}
+
+template<typename T>
+void UBO::Update(const T& data) {
+	GL_CHECK(glBindBuffer(GL_UNIFORM_BUFFER, id));
+	GL_CHECK(glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(T), &data));
+}
+
 template<typename T>
 void UBO::SetData(const T& data, GLenum usage) {
 	Bind();
@@ -199,6 +231,8 @@ void UBO::SetSubData(const void* data, size_t offset, size_t size) {
 }
 
 // Explicit template instantiations for common uniform buffer types
+template void UBO::Update<ViewProjectionData>(const ViewProjectionData&);
+template void UBO::Update<LightingData>(const LightingData&);
 template void UBO::SetData<ViewProjectionData>(const ViewProjectionData&, GLenum);
 template void UBO::SetData<LightingData>(const LightingData&, GLenum);
 /*----------------------------------------------------------------*/

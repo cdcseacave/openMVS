@@ -34,6 +34,7 @@
 #include "Camera.h"
 #include "Texture.h"
 #include "PointObservations.h"
+#include <imgui.h>
 
 namespace VIEWER {
 
@@ -87,13 +88,25 @@ private:
 
 	// Observations of the selected point (Point Observations panel)
 	PointObservations pointObservations;
+	ImGuiTextFilter subMeshFilter;
+	float performanceOverlayBottomY;
 
 	// Log console
 	std::deque<String> logBuffer;
 	std::mutex logMutex;
+	uint64_t logVersion;
+	uint64_t consoleSyncedVersion;
+	std::vector<String> consoleLogLines;
+	uint64_t filteredLogVersion;
+	std::vector<size_t> filteredLogIndices;
+	ImGuiTextFilter consoleFilter;
+	bool consoleAutoScroll;
+	bool consoleScrollToBottom;
+	bool consoleWasAtBottom;
 
 	// Statistics
 	double deltaTime;
+	double lastRenderMs;
 	uint32_t frameCount;
 	float fps;
 
@@ -156,9 +169,11 @@ public:
 	void RecordLog(const String& msg);
 	bool WantCaptureMouse() const;
 	bool WantCaptureKeyboard() const;
+	bool NeedsPeriodicRedraw() const;
+	bool HasOpenOverlayOrDialog(const Scene& scene) const;
 	void HandleGlobalKeys(Window& window);
 
-	void UpdateFrameStats(double deltaTime);
+	void UpdateFrameStats(double deltaTime, double renderTimeMs = 0.0);
 
 private:
 	void SetupStyle();
@@ -180,6 +195,7 @@ private:
 
 	String FormatFileSize(size_t bytes);
 	String FormatDuration(double seconds);
+	static String GetUserConfigFolder();
 };
 /*----------------------------------------------------------------*/
 

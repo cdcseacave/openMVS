@@ -99,7 +99,17 @@ private:
 
 	// Timing
 	double lastFrame;
+	double lastFrameRenderMs;
 	bool closeConfirmed;
+	bool inRender;
+
+	// Fullscreen state (replaces static locals in F11 handler)
+	bool isFullscreen;
+	int windowedX, windowedY, windowedWidth, windowedHeight;
+	int msaaSamples;
+	bool fpsMouseCaptured;
+	bool pendingLODRefine;
+	bool escapeConsumedOnPress;
 
 public:
 	// Selection state
@@ -127,12 +137,17 @@ public:
 	float pointNormalLength;
 	float imageOverlayOpacity;
 	bool renderOnlyOnChange;
+	bool vsync;
 	bool showCameras;
 	bool showPointCloud;
 	bool showPointCloudNormals;
 	bool showMesh;
 	bool showMeshWireframe;
 	bool showMeshTextured;
+	bool showMeshFlatShading;
+	bool shadeTexturedMesh;
+	bool enableEDL;
+	float edlStrength;
 	bool showBounds; // draw the scene oriented bounding-box wireframe
 	// Compare view (A|B): each layer renders only on its assigned side. Two flavors:
 	//  - swipe: both sides share the full-window projection and are separated by a
@@ -151,7 +166,7 @@ public:
 	CompareMode compareMode;
 	float compareSplitPos; // divider position as a fraction of the window width (fixed at 0.5 in split mode)
 	bool compareSyncCameras; // move the cameras of both sides together
-	std::vector<bool> meshSubMeshVisible; // control visibility of individual sub-meshes (using unsigned char instead of bool for ImGui compatibility)
+	std::vector<bool> meshSubMeshVisible; // control visibility of individual sub-meshes
 	String pendingScreenshotPath;
 	bool pendingScreenshotIncludeUI;
 	bool pendingScreenshotQuit; // close the window once the pending screenshot has been saved
@@ -222,6 +237,11 @@ public:
 	// Utility
 	void SetTitle(const String& title);
 	void SetVisible(bool visible);
+	void SetVSync(bool enable);
+	void SetFPSMouseCapture(bool capture);
+	bool IsInteracting() const;
+	bool ConsumeEscapeHandledOnPress() { const bool v = escapeConsumedOnPress; escapeConsumedOnPress = false; return v; }
+	int GetMSAASamples() const { return msaaSamples; }
 	void ConfirmClose(); // close without another unsaved-changes prompt
 	void RequestAttention(); // request window attention (flash in taskbar)
 	void Focus(); // bring window to front and give it focus
@@ -245,6 +265,8 @@ public:
 private:
 	// GLFW callbacks
 	static void FramebufferSizeCallback(GLFWwindow* window, int width, int height);
+	static void WindowRefreshCallback(GLFWwindow* window);
+	static void WindowFocusCallback(GLFWwindow* window, int focused);
 	#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
 	static void ContentScaleCallback(GLFWwindow* window, float xscale, float yscale);
 	#endif

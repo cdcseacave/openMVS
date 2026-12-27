@@ -39,6 +39,8 @@ Camera::Camera()
 	: position(0, 0, 5)
 	, target(0, 0, 0)
 	, up(0, 1, 0)
+	, sceneCenter(0.f, 0.f, 0.f)
+	, sceneSize(1.f, 1.f, 1.f)
 	, sceneDistance(1.f)
 	, size(800, 600)
 	, fov(45.0)
@@ -61,20 +63,66 @@ void Camera::SetNearFar(double _nearPlane, double _farPlane) {
 	farPlane = _farPlane;
 }
 
+void Camera::UpdateNearFar(const AABB3f& visibleBounds) {
+	if (visibleBounds.IsEmpty())
+		return;
+	const Eigen::Vector3d forward = (target - position).normalized();
+	const Eigen::Vector3d bMin = visibleBounds.ptMin.cast<double>();
+	const Eigen::Vector3d bMax = visibleBounds.ptMax.cast<double>();
+	double minZ = DBL_MAX;
+	double maxZ = -DBL_MAX;
+	for (int i = 0; i < 8; ++i) {
+		const Eigen::Vector3d corner(
+			(i & 1) ? bMax.x() : bMin.x(),
+			(i & 2) ? bMax.y() : bMin.y(),
+			(i & 4) ? bMax.z() : bMin.z());
+		const double z = (corner - position).dot(forward);
+		minZ = MINF(minZ, z);
+		maxZ = MAXF(maxZ, z);
+	}
+	const double sceneDiag = MAXF(static_cast<double>((bMax - bMin).norm()), 1e-3);
+	// (the floor comes from the scene size without its outliers, which the full bounds contain)
+	const double distToTarget = MAXF((target - position).norm(), static_cast<double>(sceneSize.norm()) * 1e-3);
+	if (orthographic) {
+		// Allow negative nearPlane in orthographic mode so close-ups inside bounds are not sliced
+		// (the range always holds the navigation gizmo around the target)
+		nearPlane = MINF(minZ - sceneDiag * 0.05, 0.0);
+		farPlane = MAXF(maxZ + sceneDiag * 0.05, distToTarget * 2.0);
+		return;
+	}
+	if (maxZ <= 0.0)
+		return; // Scene is entirely behind camera; leave planes unchanged
+
+	const double newFar = MAXF(maxZ + sceneDiag * 0.05, distToTarget * 2.0);
+	// Keep near tight when outside bounds, and the depth ratio <= 10000:1 against Z-fighting in 24-bit depth buffers
+	double newNear = MAXF(minZ > sceneDiag * 1e-4 ? minZ * 0.8 : distToTarget * 1e-3, newFar * 1e-4);
+	// but always <= 0.1 * distToTarget, so neither zooming in nor a far outlier point cuts the view target
+	newNear = MAXF(MINF(newNear, distToTarget * 0.1), 1e-5);
+	if (newNear < newFar) {
+		nearPlane = newNear;
+		farPlane = newFar;
+	}
+}
+
 void Camera::SetOrthographic(bool ortho) {
 	orthographic = ortho;
 	Window::RequestRedraw();
 }
 
 Eigen::Matrix3d Camera::GetRotationMatrix() const {
-	// Create camera rotation matrix
+	// Create camera rotation matrix with collinear-up fallback
 	Eigen::Vector3d viewDir = (target - position).normalized();
-	Eigen::Vector3d right = viewDir.cross(up).normalized();
-	Eigen::Vector3d up = right.cross(viewDir).normalized();
+	Eigen::Vector3d right = viewDir.cross(up);
+	if (right.squaredNorm() < 1e-12) {
+		const Eigen::Vector3d fallback = std::abs(viewDir.y()) < 0.9 ? Eigen::Vector3d::UnitY() : Eigen::Vector3d::UnitX();
+		right = viewDir.cross(fallback);
+	}
+	right.normalize();
+	Eigen::Vector3d orthoUp = right.cross(viewDir).normalized();
 
 	Eigen::Matrix3d rotation;
 	rotation.col(0) = right;
-	rotation.col(1) = up;
+	rotation.col(1) = orthoUp;
 	rotation.col(2) = -viewDir; // negative because OpenGL convention
 	return rotation;
 }
@@ -84,6 +132,7 @@ Eigen::Matrix4d Camera::GetViewMatrix() const {
 }
 
 Eigen::Matrix4d Camera::GetProjectionMatrix() const {
+	ASSERT(size.width > 0 && size.height > 0);
 	double aspect = static_cast<double>(size.width) / static_cast<double>(size.height);
 	if (orthographic) {
 		// Calculate orthographic bounds based on distance to target
@@ -145,26 +194,35 @@ void Camera::SetLookAt(const Eigen::Vector3d& eye, const Eigen::Vector3d& target
 
 Ray3d Camera::GetPickingRay(const Eigen::Vector2d& screenPos) const {
 	// screenPos is already normalized to [-1, 1] range from Window::NormalizeMousePos()
-	Eigen::Vector4d rayClip(screenPos.x(), screenPos.y(), -1.0, 1.0);
+	const Eigen::Matrix4d invProj = GetProjectionMatrix().inverse();
+	const Eigen::Matrix4d invView = GetViewMatrix().inverse();
 
-	// Transform to eye coordinates
-	Eigen::Matrix4d invProj = GetProjectionMatrix().inverse();
+	if (orthographic) {
+		// In orthographic mode, rays are parallel along the camera forward axis
+		const Eigen::Vector4d rayEye = invProj * Eigen::Vector4d(screenPos.x(), screenPos.y(), -1.0, 1.0);
+		const Eigen::Vector4d rayWorld = invView * rayEye;
+		const Eigen::Vector3d rayOrigin = rayWorld.head<3>() / rayWorld.w();
+		const Eigen::Vector3d rayDirection = (target - position).normalized();
+		return Ray3d(rayOrigin, rayDirection);
+	}
+
+	const Eigen::Vector4d rayClip(screenPos.x(), screenPos.y(), -1.0, 1.0);
 	Eigen::Vector4d rayEye = invProj * rayClip;
 	rayEye = Eigen::Vector4d(rayEye.x(), rayEye.y(), -1.0, 0.0);
-
-	// Transform to world coordinates
-	Eigen::Matrix4d invView = GetViewMatrix().inverse();
-	Eigen::Vector4d rayWorld = invView * rayEye;
-
-	Eigen::Vector3d rayDirection = rayWorld.head<3>().normalized();
-
-	return Ray3d(position, rayDirection);
+	const Eigen::Vector4d rayWorld = invView * rayEye;
+	return Ray3d(position, rayWorld.head<3>().normalized());
 }
 
 // Static helper function for computing LookAt matrix
 Eigen::Matrix4d Camera::ComputeLookAtMatrix(const Eigen::Vector3d& eye, const Eigen::Vector3d& center, const Eigen::Vector3d& up) {
-	const Eigen::Vector3d n((center-eye).normalized());
-	const Eigen::Vector3d s(n.cross(up));
+	const Eigen::Vector3d n((center - eye).normalized());
+	Eigen::Vector3d s(n.cross(up));
+	if (s.squaredNorm() < 1e-12) {
+		// Degenerate when view direction is nearly collinear with up: pick a stable orthogonal axis
+		const Eigen::Vector3d fallback = std::abs(n.y()) < 0.9 ? Eigen::Vector3d::UnitY() : Eigen::Vector3d::UnitX();
+		s = n.cross(fallback);
+	}
+	s.normalize();
 	const Eigen::Vector3d v(s.cross(n));
 
 	Eigen::Matrix4d m; m <<

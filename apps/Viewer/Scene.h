@@ -52,11 +52,21 @@ public:
 		Point3f cameraColor{1.f, 1.f, 0.f};
 		MVS::Scene scene;
 		ImageArr images; // valid scene photos for this layer
-		AABB3f bounds{true};
+		AABB3f bounds{true}; // framing bounds (percentile-trimmed or ROI OBB)
+		AABB3f renderBounds{true}; // full non-percentile bounds (points, mesh, cameras, OBB) for near/far
 		Point3f sceneSize{0, 0, 0};
 		float sceneDistance{1.f};
 		PointConfidenceFilter pointConfidence; // range set by RefreshLayerState
 		bool hasSphericalImages{false}; // set by RefreshLayerState: the mesh workflows support pinhole cameras only
+
+		// Per-layer cached track-based neighbors (computed lazily on demand)
+		struct ViewScoreWithPoints {
+			MVS::ViewScore score{};
+			MVS::PointCloud::IndexArr sharedPoints; // indices of shared points in the pointcloud
+		};
+		typedef CLISTDEFIDX(ViewScoreWithPoints,uint32_t) ViewScoreWithPointsArr;
+		mutable CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t) trackBasedNeighbors;
+		mutable uint32_t trackBasedNeighborsRevision{NO_ID};
 
 		Layer() = default;
 		Layer(const Layer&) = delete;
@@ -159,13 +169,9 @@ public:
 	uint32_t workflowLayerID;
 	Window window;
 
-	// Track-based neighbor information with shared point indices
-	struct ViewScoreWithPoints {
-		MVS::ViewScore score{};
-		MVS::PointCloud::IndexArr sharedPoints; // indices of shared points in the pointcloud
-	};
-	typedef CLISTDEFIDX(ViewScoreWithPoints,uint32_t) ViewScoreWithPointsArr;
-	CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t) trackBasedNeighbors; // per-viewer image neighbors from shared tracks
+	// Track-based neighbor aliases (stored per layer, computed lazily)
+	using ViewScoreWithPoints = Layer::ViewScoreWithPoints;
+	using ViewScoreWithPointsArr = Layer::ViewScoreWithPointsArr;
 
 	EstimateROIWorkflowOptions estimateROIOptions;
 	DensifyWorkflowOptions densifyOptions;
@@ -201,6 +207,14 @@ public:
 	std::atomic<WorkflowType> currentWorkflowType;
 	std::atomic<bool> geometryModified;
 	std::atomic<unsigned> pendingImageLoads;
+	std::atomic<unsigned> pendingLayerLoads{0};
+	struct PendingLoadedLayer {
+		Layer layer;
+		bool makeActive{true};
+		bool ok{false};
+	};
+	SEACAVE::CriticalSection pendingLayersMutex;
+	std::vector<PendingLoadedLayer> pendingLoadedLayers;
 	double workflowStartTime;
 	SEACAVE::CriticalSection workflowMutex;
 
@@ -233,6 +247,8 @@ public:
 	bool Open(const String& fileName, String geometryFileName = {});
 	bool OpenFiles(const std::vector<String>& fileNames, bool replaceExisting = true);
 	bool AddLayer(const String& fileName, String geometryFileName = {}, bool makeActive = true);
+	bool LoadLayer(Layer& layer, const String& fileName, String geometryFileName = {});
+	bool QueueLayerLoad(const String& fileName, String geometryFileName = {}, bool makeActive = true);
 	bool RemoveLayer(size_t layerIndex);
 	bool Save(const String& fileName = String(), bool bRescaleImages = false);
 	bool SaveModifiedLayers();
@@ -250,7 +266,8 @@ public:
 	// Workflow state management
 	bool IsWorkflowRunning() const { return workflowState.load() == WF_STATE_RUNNING; }
 	bool HasPendingImageLoads() const { return pendingImageLoads.load() != 0; }
-	bool HasBackgroundWork() const { return workflowState.load() != WF_STATE_IDLE || HasPendingImageLoads(); }
+	bool HasPendingLayerLoads() const { return pendingLayerLoads.load() != 0; }
+	bool HasBackgroundWork() const { return workflowState.load() != WF_STATE_IDLE || HasPendingImageLoads() || HasPendingLayerLoads(); }
 	WorkflowState GetWorkflowState() const { return workflowState.load(); }
 	WorkflowType GetCurrentWorkflowType() const { return currentWorkflowType.load(); }
 	static const char* GetWorkflowName(WorkflowType type, bool shortName = false);
@@ -268,8 +285,8 @@ public:
 	void SetBoundingBox(const OBB3f& obb);
 	MVS::Scene CropToPoints(const MVS::PointCloud::IndexArr& selectedPointIndices, unsigned minPoints = 20) const;
 
-	// Accessors
-	const CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t)& GetTrackBasedNeighbors() const { return trackBasedNeighbors; }
+	// Accessors (lazily computes and caches track-based neighbors for the active layer)
+	const CLISTDEFIDX(ViewScoreWithPointsArr,uint32_t)& GetTrackBasedNeighbors() const;
 
 	// Getters
 	EstimateROIWorkflowOptions& GetEstimateROIWorkflowOptions() { return estimateROIOptions; }
@@ -338,8 +355,8 @@ public:
 	void OnSelectPointsByCamera(bool highlightCameraVisiblePoints);
 
 private:
-	bool LoadLayer(Layer& layer, const String& fileName, String geometryFileName = {});
 	void RefreshLayerState(Layer& layer, bool rebuildImages = true);
+	void RefreshLayerBounds(Layer& layer);
 	void UpdateWindowTitle();
 	void UpdateWindowSceneBounds(bool resetView = true);
 	void RefreshVisibleLayers();
@@ -351,7 +368,7 @@ private:
 
 	void CropToBounds();
 	void TogleSceneBox();
-	void PrecomputeTrackBasedNeighbors();
+	void ComputeTrackBasedNeighbors(const Layer& layer) const;
 	bool StartWorkflow(WorkflowType type, Layer& layer, SEACAVE::Event* event);
 	bool StartNextBatchWorkflow();
 	bool batchWorkflowActive{false};
@@ -364,6 +381,7 @@ private:
 
 	// Workflow finalization (called from main thread after workflow completes)
 	void FinalizeWorkflow(bool success);
+	void DrainPendingLoadedLayers();
 
 	static void* ThreadWorker(void*);
 };

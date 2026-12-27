@@ -117,10 +117,11 @@ public:
 	void classifyMesh(const MVS::Mesh& mesh, const Camera& camera);
 
 	// Selection results access
-	const std::vector<bool>& getPointsSelected() const { return pointsSelected; }
-	const std::vector<bool>& getFacesSelected() const { return facesSelected; }
-	MVS::PointCloud::IndexArr getSelectedPointIndices() const;
-	MVS::Mesh::FaceIdxArr getSelectedFaceIndices() const;
+	const std::vector<uint8_t>& getPointsSelected() const { return pointsSelected; }
+	const std::vector<uint8_t>& getFacesSelected() const { return facesSelected; }
+	const MVS::PointCloud::IndexArr& getSelectedPointIndices() const;
+	const MVS::Mesh::FaceIdxArr& getSelectedFaceIndices() const;
+	uint64_t getSelectionRevision() const { return selectionRevision; }
 
 	// Selection geometry access (for rendering)
 	const std::vector<Eigen::Vector2d>& getCurrentSelectionPath() const { return selectionPath; }
@@ -156,9 +157,18 @@ private:
 	float circleRadius; // For circle mode
 	MVS::IIndex currentCameraIdxForHighlight; // cache last camera used to highlight seen points
 
-	// Geometry classification results
-	std::vector<bool> pointsSelected;   // Which points are selected
-	std::vector<bool> facesSelected;    // Which faces are selected
+	// Geometry classification results (uint8_t for thread-safe OpenMP writes)
+	std::vector<uint8_t> pointsSelected;
+	std::vector<uint8_t> facesSelected;
+	uint64_t selectionRevision;
+	mutable uint64_t cachedPointIndicesRevision;
+	mutable uint64_t cachedFaceIndicesRevision;
+	mutable MVS::PointCloud::IndexArr selectedPointIndicesCache;
+	mutable MVS::Mesh::FaceIdxArr selectedFaceIndicesCache;
+	mutable bool hasSelectionCacheValid;
+	mutable bool hasSelectionCached;
+	mutable size_t selectedPointCountCached;
+	mutable size_t selectedFaceCountCached;
 
 	// Pending selection operation mode (for handling modifiers)
 	bool pendingSelectionIsAdditive;
@@ -175,20 +185,28 @@ private:
 	void startSelection(const Eigen::Vector2d& pos);
 	void updateSelection(const Eigen::Vector2d& pos);
 	void finishSelection(const Eigen::Vector2d& pos);
+	void MarkSelectionDirty();
 
-	// Method for specific selection areas
-	bool isPointInSelection(const Point3f& worldPoint, 
-	                       const std::vector<Eigen::Vector2d>& selectionPath,
-	                       SelectionMode selectionMode,
-	                       const Camera& camera) const;
+	// Precomputed selection query (hoists view-projection matrix & 2D bounds outside point/vertex loops)
+	struct SelectionQuery {
+		EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+		Eigen::Matrix4d viewProj{Eigen::Matrix4d::Identity()};
+		SelectionMode mode{MODE_BOX};
+		Eigen::Vector2f boxMin{0.f, 0.f}, boxMax{0.f, 0.f};
+		Eigen::Vector2f circleCenter{0.f, 0.f};
+		float circleRadiusSq{0.f};
+		float aspectRatio{1.f};
+		const std::vector<Eigen::Vector2d>* polygon{nullptr};
+		Eigen::Vector2f polyMin{0.f, 0.f}, polyMax{0.f, 0.f};
+
+		bool Contains(const Point3f& worldPoint) const;
+	};
+	bool BuildSelectionQuery(const Camera& camera, SelectionQuery& query) const;
 
 	// 2D geometric tests
-	bool isPointInPolygon(const Eigen::Vector2d& point, const std::vector<Eigen::Vector2d>& polygon) const;
-	bool isPointInCircle(const Eigen::Vector2d& point, const Eigen::Vector2d& center, float radius, float aspectRatio = 1) const;
-	bool isPointInBox(const Eigen::Vector2d& point, const Eigen::Vector2d& min, const Eigen::Vector2d& max) const;
-
-	// Utility
-	Eigen::Vector2d worldToScreen(const Point3f& worldPoint, const Camera& camera) const;
+	static bool isPointInPolygon(const Eigen::Vector2f& point, const std::vector<Eigen::Vector2d>& polygon);
+	static bool isPointInCircle(const Eigen::Vector2f& point, const Eigen::Vector2f& center, float radiusSq, float aspectRatio);
+	static bool isPointInBox(const Eigen::Vector2f& point, const Eigen::Vector2f& minPt, const Eigen::Vector2f& maxPt);
 
 	// Helper method to generate circle vertices for rendering
 	void generateCircleVertices(const Eigen::Vector2d& center, float radius);

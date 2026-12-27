@@ -31,6 +31,7 @@
 
 #include "Common.h"
 #include "ArcballControls.h"
+#include "Window.h"
 
 using namespace VIEWER;
 
@@ -372,6 +373,7 @@ void ArcballControls::animateTo(const Eigen::Vector3d& newPos, const Eigen::Vect
 	animationDuration = duration;
 	animationProgress = 0.0;
 	isAnimating = true;
+	Window::RequestRedraw();
 }
 
 void ArcballControls::updateAnimation(double deltaTime) {
