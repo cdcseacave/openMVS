@@ -178,6 +178,7 @@ public:
 	// Getters
 	State getCurrentState() const { return currentState; }
 	bool getIsAnimating() const { return isAnimating; }
+	bool getIsDragging() const { return isDragging; }
 
 private:
 	// Core operations

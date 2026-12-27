@@ -90,6 +90,34 @@ public:
 	EVTLoadImage(Scene* _pScene, uint32_t _layerID, MVS::IIndex _idx, unsigned _nMaxResolution = 0) : Event(EVT_JOB), pScene(_pScene), layerID(_layerID), idx(_idx), nMaxResolution(_nMaxResolution) {}
 };
 
+class EVTLoadLayer : public Event
+{
+public:
+	Scene* pScene;
+	uint32_t layerID;
+	String fileName;
+	String geometryFileName;
+	bool makeActive;
+	bool useCameraJetColor;
+	EVTLoadLayer(Scene* _pScene, uint32_t _layerID, String _fileName, String _geometryFileName, bool _makeActive, bool _useCameraJetColor)
+		: Event(EVT_JOB), pScene(_pScene), layerID(_layerID), fileName(std::move(_fileName)),
+		  geometryFileName(std::move(_geometryFileName)), makeActive(_makeActive), useCameraJetColor(_useCameraJetColor) {}
+
+	bool Run(void*) override {
+		Scene::Layer layer;
+		layer.id = layerID;
+		layer.useCameraJetColor = useCameraJetColor;
+		const bool ok = pScene->LoadLayer(layer, fileName, geometryFileName);
+		if (ok) {
+			SEACAVE::Lock lock(pScene->pendingLayersMutex);
+			pScene->pendingLoadedLayers.push_back({ std::move(layer), makeActive });
+		}
+		pScene->pendingLayerLoads.fetch_sub(1);
+		glfwPostEmptyEvent();
+		return ok;
+	}
+};
+
 // Base class for workflow events
 class EventWorkflow : public Event
 {
@@ -677,8 +705,9 @@ void Scene::UpdateWindowSceneBounds(bool resetView)
 
 void Scene::RefreshVisibleLayers()
 {
+	// Per-layer GPU buffers skip invisible layers at draw time: O(1) visibility toggle, zero re-upload
 	window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
-	window.UploadRenderData();
+	window.RequestRedraw();
 }
 
 void Scene::UpdateWindowTitle()
@@ -992,6 +1021,17 @@ bool Scene::Open(const String& fileName, String geometryFileName)
 	return AddLayer(fileName, geometryFileName, true);
 }
 
+bool Scene::QueueLayerLoad(const String& fileName, String geometryFileName, bool makeActive)
+{
+	ASSERT(!fileName.empty());
+	if (!thread.isRunning())
+		return AddLayer(fileName, std::move(geometryFileName), makeActive);
+	const uint32_t layerID = nextLayerID++;
+	pendingLayerLoads.fetch_add(1);
+	events.AddEvent(new EVTLoadLayer(this, layerID, fileName, std::move(geometryFileName), makeActive, window.useCameraJetColor));
+	return true;
+}
+
 bool Scene::OpenFiles(const std::vector<String>& fileNames, bool replaceExisting)
 {
 	if (HasBackgroundWork()) {
@@ -1003,7 +1043,7 @@ bool Scene::OpenFiles(const std::vector<String>& fileNames, bool replaceExisting
 	if (replaceExisting)
 		Reset();
 
-	bool loadedAny = false;
+	bool queuedAny = false;
 	if (fileNames.size() == 2) {
 		const String& firstFile(fileNames.front());
 		const String& secondFile(fileNames.back());
@@ -1012,21 +1052,19 @@ bool Scene::OpenFiles(const std::vector<String>& fileNames, bool replaceExisting
 		const bool firstIsGeometry(IsGeometryFile(firstFile));
 		const bool secondIsGeometry(IsGeometryFile(secondFile));
 		if (firstIsScene && secondIsGeometry && !secondIsScene) {
-			loadedAny = AddLayer(firstFile, secondFile, true);
+			queuedAny = QueueLayerLoad(firstFile, secondFile, true);
 		} else if (secondIsScene && firstIsGeometry && !firstIsScene) {
-			loadedAny = AddLayer(secondFile, firstFile, true);
+			queuedAny = QueueLayerLoad(secondFile, firstFile, true);
 		}
 	}
-	if (!loadedAny) {
+	if (!queuedAny) {
 		for (const String& fileName : fileNames) {
 			if (!IsSceneProjectFile(fileName) && !IsGeometryFile(fileName))
 				continue;
-			loadedAny = AddLayer(fileName, String(), !loadedAny) || loadedAny;
+			queuedAny = QueueLayerLoad(fileName, String(), !queuedAny) || queuedAny;
 		}
 	}
-	if (!loadedAny && replaceExisting)
-		window.SetVisible(true);
-	return loadedAny;
+	return queuedAny;
 }
 
 bool Scene::AddLayer(const String& fileName, String geometryFileName, bool makeActive)
@@ -1324,17 +1362,50 @@ const char* Scene::GetWorkflowName(WorkflowType type, bool shortName)
 	case WF_RECONSTRUCT: return shortName ? "Reconstruct" : "Reconstruct Mesh";
 	case WF_REFINE: return shortName ? "Refine" : "Refine Mesh";
 	case WF_TEXTURE: return shortName ? "Texture" : "Texture Mesh";
+	case WF_LOAD_LAYER: return shortName ? "Load" : "Load Layer";
 	default: return shortName ? "?" : "Unknown";
 	}
 }
 
 void Scene::CheckWorkflowCompletion()
 {
+	DrainPendingLoadedLayers();
 	const WorkflowState state = workflowState.load();
 	if (state == WF_STATE_COMPLETED || state == WF_STATE_FAILED) {
 		// Workflow completed, finalize it on the main thread
 		const bool success = (state == WF_STATE_COMPLETED);
 		FinalizeWorkflow(success);
+	}
+}
+
+void Scene::DrainPendingLoadedLayers()
+{
+	std::vector<PendingLoadedLayer> ready;
+	{
+		SEACAVE::Lock lock(pendingLayersMutex);
+		if (pendingLoadedLayers.empty())
+			return;
+		ready.swap(pendingLoadedLayers);
+	}
+	bool anyAdded = false;
+	bool activeChanged = false;
+	for (PendingLoadedLayer& item : ready) {
+		item.layer.label = MakeUniqueLayerLabel(layers, item.layer.label);
+		layers.emplace_back(std::move(item.layer));
+		if (item.makeActive || activeLayerIndex < 0) {
+			activeLayerIndex = static_cast<int>(layers.size()) - 1;
+			activeChanged = true;
+		}
+		anyAdded = true;
+	}
+	if (anyAdded) {
+		const Layer& activeLayer(*GetActiveLayer());
+		ActivateWorkingFolder(activeLayer);
+		window.GetCamera().SetMaxCamID(activeLayer.images.size());
+		window.GetCamera().SetSceneDistance(ComputeVisibleSceneDistance());
+		UpdateWindowSceneBounds(activeChanged);
+		UpdateWindowTitle();
+		window.UploadRenderData();
 	}
 }
 

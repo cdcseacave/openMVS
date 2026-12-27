@@ -72,48 +72,49 @@ void Shader::Use() const {
 	GL_CHECK(glUseProgram(program));
 }
 
-void Shader::SetMatrix4(const std::string& name, const Eigen::Matrix4f& matrix) {
+void Shader::SetMatrix4(std::string_view name, const Eigen::Matrix4f& matrix) {
 	glUniformMatrix4fv(GetUniformLocation(name), 1, GL_FALSE, matrix.data());
 }
 
-void Shader::SetMatrix3(const std::string& name, const Eigen::Matrix3f& matrix) {
+void Shader::SetMatrix3(std::string_view name, const Eigen::Matrix3f& matrix) {
 	glUniformMatrix3fv(GetUniformLocation(name), 1, GL_FALSE, matrix.data());
 }
 
-void Shader::SetVector3(const std::string& name, const Eigen::Vector3f& vector) {
+void Shader::SetVector3(std::string_view name, const Eigen::Vector3f& vector) {
 	glUniform3fv(GetUniformLocation(name), 1, vector.data());
 }
 
-void Shader::SetVector2(const std::string& name, const Eigen::Vector2f& vector) {
+void Shader::SetVector2(std::string_view name, const Eigen::Vector2f& vector) {
 	glUniform2fv(GetUniformLocation(name), 1, vector.data());
 }
 
-void Shader::SetFloat(const std::string& name, float value) {
+void Shader::SetFloat(std::string_view name, float value) {
 	glUniform1f(GetUniformLocation(name), value);
 }
 
-void Shader::SetUInt(const std::string& name, unsigned value) {
+void Shader::SetUInt(std::string_view name, unsigned value) {
 	glUniform1ui(GetUniformLocation(name), value);
 }
 
-void Shader::SetInt(const std::string& name, int value) {
+void Shader::SetInt(std::string_view name, int value) {
 	glUniform1i(GetUniformLocation(name), value);
 }
 
-void Shader::SetBool(const std::string& name, bool value) {
+void Shader::SetBool(std::string_view name, bool value) {
 	glUniform1i(GetUniformLocation(name), value ? 1 : 0);
 }
 
-GLint Shader::GetUniformLocation(const std::string& name) {
+GLint Shader::GetUniformLocation(std::string_view name) {
 	auto it = uniformLocations.find(name);
 	if (it != uniformLocations.end())
 		return it->second;
 
-	GLint location = glGetUniformLocation(program, name.c_str());
-	uniformLocations[name] = location;
+	std::string key(name);
+	GLint location = glGetUniformLocation(program, key.c_str());
+	uniformLocations.emplace(std::move(key), location);
 
 	if (location == -1)
-		DEBUG("Warning: Uniform '%s' not found in shader", name.c_str());
+		DEBUG("Warning: Uniform '%.*s' not found in shader", static_cast<int>(name.size()), name.data());
 	return location;
 }
 

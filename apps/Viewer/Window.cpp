@@ -70,6 +70,7 @@ Window::Window()
 	, windowedHeight(720)
 	, msaaSamples(0)
 	, fpsMouseCaptured(false)
+	, pendingLODRefine(false)
 	, selectionType(SEL_NA)
 	, selectedNeighborCamera(NO_ID)
 	, clearColor(0.3f, 0.4f, 0.5f, 1.f)
@@ -471,26 +472,61 @@ bool Window::ShouldClose() const {
 	return window ? glfwWindowShouldClose(window) : true;
 }
 
+bool Window::IsInteracting() const {
+	if (currentControlMode == CONTROL_ARCBALL) {
+		if (arcballControls->getIsDragging() || arcballControls->getIsAnimating())
+			return true;
+		if (IsCompareEnabled() && !compareSyncCameras && (arcballControlsB->getIsDragging() || arcballControlsB->getIsAnimating()))
+			return true;
+	} else if (currentControlMode == CONTROL_FIRST_PERSON) {
+		if (fpsMouseCaptured || firstPersonControls->isMoving())
+			return true;
+	}
+	return false;
+}
+
 void Window::UploadRenderData() {
 	Scene& scene = GetScene();
-	if (!scene.IsOpen())
+	if (!scene.IsOpen()) {
+		renderer->Reset();
+		meshSubMeshVisible.clear();
 		return;
-	renderer->Reset();
+	}
 
-	// Clear the selection since geometry has changed
+	// Preserve existing sub-mesh visibility for untouched layers when syncing incrementally
+	const size_t prevCount = renderer->GetMeshSubMeshCount();
+	std::unordered_map<uint64_t, bool> prevVis;
+	if (prevCount == meshSubMeshVisible.size()) {
+		std::unordered_map<uint32_t, uint32_t> localCounts;
+		for (size_t i = 0; i < prevCount; ++i) {
+			const uint32_t lid = renderer->GetMeshSubMeshLayerID(i);
+			const uint32_t lidx = localCounts[lid]++;
+			prevVis[SEACAVE::PairIdx(lid, lidx)] = meshSubMeshVisible[i];
+		}
+	}
+
+	// Clear active selection since geometry may have changed
 	selectionController->clearSelection();
 	selectionType = SEL_NA;
 	selectionIdx.Release();
 
-	meshSubMeshVisible.clear();
-	renderer->UploadLayers(scene, *this);
-	meshSubMeshVisible.assign(renderer->GetMeshSubMeshCount(), true);
+	renderer->SyncLayers(scene, *this, false);
+	const size_t newCount = renderer->GetMeshSubMeshCount();
+	meshSubMeshVisible.assign(newCount, true);
+	if (!prevVis.empty()) {
+		std::unordered_map<uint32_t, uint32_t> localCounts;
+		for (size_t i = 0; i < newCount; ++i) {
+			const uint32_t lid = renderer->GetMeshSubMeshLayerID(i);
+			const uint32_t lidx = localCounts[lid]++;
+			auto it = prevVis.find(SEACAVE::PairIdx(lid, lidx));
+			if (it != prevVis.end())
+				meshSubMeshVisible[i] = it->second;
+		}
+	}
 
-	// Upload bounds if available
 	if (scene.GetActiveLayer() != NULL)
 		renderer->UploadBounds(scene.GetActiveLayer()->scene);
 
-	// Request a redraw
 	RequestRedraw();
 }
 
@@ -548,8 +584,10 @@ void Window::Render() {
 		if (compareMode == COMPARE_SPLIT && GetScene().IsOpen() && GetScene().GetActiveLayer() != NULL) {
 			const cv::Rect viewport = GetCompareViewport(GetCompareActiveSide());
 			GL_CHECK(glViewport(viewport.x, viewport.y, viewport.width, viewport.height));
+			renderer->SetCurrentViewport(viewport);
 			draw();
 			GL_CHECK(glViewport(0, 0, windowSize.width, windowSize.height));
+			renderer->SetCurrentViewport(cv::Rect(0, 0, windowSize.width, windowSize.height));
 		} else
 			draw();
 	};
@@ -622,9 +660,21 @@ void Window::Render() {
 			renderer->ClearLayerPassFilter();
 			GL_CHECK(glDisable(GL_SCISSOR_TEST));
 			GL_CHECK(glViewport(0, 0, windowSize.width, windowSize.height));
+			renderer->SetCurrentViewport(cv::Rect(0, 0, windowSize.width, windowSize.height));
 			renderer->UpdateViewProjection(camera); // restore the main camera for the overlays
 		} else {
 			renderScenePass(true);
+		}
+
+		// Schedule one full-density refine redraw as soon as interactive drag stops after LOD
+		if (renderer->DidUseLODLastFrame()) {
+			pendingLODRefine = true;
+		} else if (pendingLODRefine) {
+			pendingLODRefine = false;
+		}
+		if (pendingLODRefine && !IsInteracting()) {
+			pendingLODRefine = false;
+			RequestRedraw();
 		}
 
 		if (useEDL)
@@ -679,6 +729,7 @@ void Window::Render() {
 			if (compareMode == COMPARE_SPLIT) {
 				const cv::Rect viewport = GetCompareViewport(side);
 				GL_CHECK(glViewport(viewport.x, viewport.y, viewport.width, viewport.height));
+				renderer->SetCurrentViewport(viewport);
 			}
 			GL_CHECK(glScissor(side == 0 ? 0 : splitX, 0, side == 0 ? splitX : windowSize.width - splitX, windowSize.height));
 			renderer->UpdateViewProjection(GetSideCamera(side));
@@ -686,6 +737,7 @@ void Window::Render() {
 		}
 		GL_CHECK(glDisable(GL_SCISSOR_TEST));
 		GL_CHECK(glViewport(0, 0, windowSize.width, windowSize.height));
+		renderer->SetCurrentViewport(cv::Rect(0, 0, windowSize.width, windowSize.height));
 		renderer->UpdateViewProjection(camera);
 	} else {
 		renderNavigationIndicator(GetCompareActiveSide());

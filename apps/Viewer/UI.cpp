@@ -1432,7 +1432,7 @@ void UI::ShowLayersPanel(Window& window)
 		}
 
 		if (pointAppearanceChanged) {
-			window.GetRenderer().UploadPointClouds(scene, window.pointNormalLength);
+			// Solid color & toggle are per-layer shader uniforms: instant redraw, zero GPU upload
 			window.RequestRedraw();
 		}
 	}
@@ -2752,7 +2752,7 @@ void UI::ShowPointCloudControls(Window& window) {
 			if (window.showPointCloudNormals) {
 				ImGui::Indent();
 				if (ImGui::SliderFloat("Normal Length", &window.pointNormalLength, 0.001f, 0.1f, "%.3f")) {
-					window.GetRenderer().UploadPointClouds(window.GetScene(), window.pointNormalLength);
+					// Point normals are instanced with a uniform length: zero GPU re-upload
 					window.RequestRedraw();
 				}
 				ImGui::Unindent();

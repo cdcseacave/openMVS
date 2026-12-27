@@ -60,59 +60,138 @@ struct LightingData {
 	float padding = 0; // Alignment
 };
 
+// 6-plane frustum extracted from a view-projection matrix (Gribb-Hartmann method)
+struct Frustum {
+	Eigen::Vector4f planes[6]; // (nx, ny, nz, d) pointing inward
+	void Extract(const Eigen::Matrix4f& vp);
+	bool Intersects(const AABB3f& box) const;
+};
+
 class Renderer {
+public:
+	static constexpr int PICK_FBO_SIZE = 32;
+	static constexpr size_t POINT_CHUNK_THRESHOLD = 65536;
+	static constexpr size_t POINT_LOD_BUDGET = 2000000;
+
+	struct PickResult {
+		uint32_t index{NO_ID};
+		uint32_t layerID{NO_ID};
+		Point3f points[3];
+		bool isPoint{false};
+		bool IsValid() const { return index != NO_ID && layerID != NO_ID; }
+	};
+
 private:
+	// Contiguous spatial chunk of a layer's point cloud (used for frustum culling and interactive LOD)
+	struct PointChunk {
+		size_t offset{0};
+		size_t count{0};
+		AABB3f bounds{true}; // shifted by sceneOrigin
+	};
+
+	// One drawable sub-mesh belonging to a layer
+	struct MeshSubMesh {
+		uint32_t vertexOffset{0}; // base vertex inside layer mesh VBOs (used with glDrawElementsBaseVertex)
+		uint32_t indexOffset{0};  // starting triangle index inside layer mesh EBO
+		uint32_t faceCount{0};
+		uint32_t textureIndex{NO_ID}; // index into LayerGPUResources::textures (NO_ID = untextured)
+		AABB3f bounds{true}; // shifted by sceneOrigin
+	};
+
+	// Per-layer GPU resources: toggling visibility or adding/removing a layer never re-uploads untouched layers
+	struct LayerGPUResources {
+		uint32_t layerID{NO_ID};
+		uint32_t uploadedRevision{NO_ID};
+		Eigen::Vector3d uploadedOrigin{0.0, 0.0, 0.0};
+
+		// Point cloud (optional packed 4-byte normals for instanced normal-line rendering)
+		std::unique_ptr<VAO> pointVAO;
+		std::unique_ptr<VBO> pointPosVBO;
+		std::unique_ptr<VBO> pointColorVBO; // RGBA8: RGB + quantized confidence in alpha
+		std::unique_ptr<VAO> pointNormalsVAO;
+		std::unique_ptr<VBO> pointNormalVBO; // GL_INT_2_10_10_10_REV (4 bytes/point)
+		size_t pointCount{0};
+		bool hasPointNormals{false};
+		Eigen::Vector2f confidenceWindow{-1.f, 2.f};
+		std::vector<PointChunk> pointChunks;
+		// When spatially chunked, maps GPU buffer index -> original MVS point index (and inverse)
+		std::vector<uint32_t> chunkToOriginalPoint;
+		std::vector<uint32_t> originalToChunkPoint;
+
+		// Mesh (optional texcoord VBO allocated only when layer has textures)
+		std::unique_ptr<VAO> meshVAO;
+		std::unique_ptr<VBO> meshPosVBO;
+		std::unique_ptr<VBO> meshNormalVBO; // GL_INT_2_10_10_10_REV (4 bytes/vertex)
+		std::unique_ptr<VBO> meshTexCoordVBO;
+		std::unique_ptr<VBO> meshEBO;
+		std::vector<MeshSubMesh> submeshes;
+		ImageArr textures;
+		std::vector<uint32_t> localToGlobalFace;
+		std::vector<uint32_t> globalFaceToLocal;
+		std::vector<uint32_t> globalFaceToSubMesh;
+		uint32_t totalFaces{0};
+
+		// Cameras (rebuilt only when camera display settings change)
+		std::unique_ptr<VAO> cameraVAO;
+		std::unique_ptr<VBO> cameraVBO;
+		std::unique_ptr<VBO> cameraColorVBO;
+		std::unique_ptr<VBO> cameraEBO;
+		size_t cameraPointIndexCount{0};
+		size_t cameraLineIndexCount{0};
+		float uploadedCameraDepth{-1.f};
+		bool uploadedCameraLookAt{false};
+		bool uploadedCameraJet{false};
+		Point3f uploadedCameraColor{0.f, 0.f, 0.f};
+		bool uploadedCameraDots{false};
+
+		uint32_t MapPointToBuffer(uint32_t originalIdx) const {
+			return originalToChunkPoint.empty() ? originalIdx : (originalIdx < originalToChunkPoint.size() ? originalToChunkPoint[originalIdx] : NO_ID);
+		}
+		uint32_t MapBufferToPoint(uint32_t bufferIdx) const {
+			return chunkToOriginalPoint.empty() ? bufferIdx : (bufferIdx < chunkToOriginalPoint.size() ? chunkToOriginalPoint[bufferIdx] : NO_ID);
+		}
+	};
+
+	struct SubMeshRef {
+		uint32_t layerID{NO_ID};
+		size_t localSubMeshIdx{0};
+	};
+
 	// Uniform Buffer Objects
 	std::unique_ptr<UBO> viewProjectionUBO;
 	std::unique_ptr<UBO> lightingUBO;
 
-	// Point cloud rendering
+	// Cached camera/viewport/origin state (eliminates synchronous glGet* calls)
+	Eigen::Vector3d sceneOrigin{0.0, 0.0, 0.0};
+	cv::Rect currentViewport{0, 0, 1, 1};
+	Eigen::Matrix4f currentViewProj{Eigen::Matrix4f::Identity()};
+	Frustum currentFrustum;
+	bool lastFrameUsedLOD{false};
+
+	// Per-layer GPU storage in layer display order
+	std::unordered_map<uint32_t, LayerGPUResources> layerResources;
+	std::vector<uint32_t> layerOrder;
+	std::vector<SubMeshRef> flatSubMeshes; // flat index list matching Window::meshSubMeshVisible
+	std::vector<uint32_t> layerPassFilter; // compare view pass filter (empty = draw all)
+
+	// Shaders
 	std::unique_ptr<Shader> pointCloudShader;
 	std::unique_ptr<Shader> pointCloudNormalsShader;
-	std::unique_ptr<VAO> pointCloudVAO;
-	std::unique_ptr<VBO> pointCloudVBO, pointCloudColorVBO; // positions (3 floats), RGB + quantized confidence (4 bytes)
-	std::unique_ptr<VAO> pointCloudNormalsVAO;
-	std::unique_ptr<VBO> pointCloudNormalsVBO;
-	size_t pointCount;
-	size_t pointNormalCount;
-	struct LayerPrimitiveRef
-	{
-		uint32_t layerID{NO_ID};
-		uint32_t localIndex{NO_ID};
-	};
-	struct LayerIndexRange
-	{
-		uint32_t layerID{NO_ID};
-		size_t offset{0};
-		size_t count{0};
-		size_t normalOffset{0}; // normal-line vertex sub-range (points only)
-		size_t normalCount{0};
-		Eigen::Vector2f confidenceWindow{-1.f, 2.f}; // points only: PointConfidenceFilter::ShaderWindow()
-	};
-	std::vector<LayerIndexRange> pointLayerRanges;
-	// Compare split view: scene passes draw only these layers (empty = draw all)
-	std::vector<uint32_t> layerPassFilter;
-
-	// Mesh rendering
 	std::unique_ptr<Shader> meshShader;
 	std::unique_ptr<Shader> meshTexturedShader;
-	std::unique_ptr<VAO> meshVAO;
-	std::unique_ptr<VBO> meshVBO, meshEBO, meshNormalVBO, meshTexCoordVBO;
-	std::vector<unsigned> meshFaceCounts; // number of faces till each sub-mesh (subtract the previous to get count per sub-mesh)
-	ImageArr meshTextures;
-	std::vector<uint32_t> meshTextureIndices; // texture index per sub-mesh (NO_ID for untextured sub-meshes)
-	std::vector<uint32_t> meshSubMeshLayerIDs; // owning layer ID per sub-mesh
-	struct LayerFaceMap
-	{
-		uint32_t layerID{NO_ID};
-		std::vector<uint32_t> localToGlobalFace;
-	};
-	std::vector<LayerFaceMap> meshLayerFaceMaps;
-	std::vector<LayerPrimitiveRef> faceRefs;
-	std::vector<uint32_t> globalFaceSubMeshIndices;
-
-	// Geometry selection highlighting (for SelectionController)
 	std::unique_ptr<Shader> geometrySelectionShader;
+	std::unique_ptr<Shader> cameraShader;
+	std::unique_ptr<Shader> imageOverlayShader;
+	std::unique_ptr<Shader> selectionShader;
+	std::unique_ptr<Shader> selectionOverlayShader;
+	std::unique_ptr<Shader> boundsShader;
+	std::unique_ptr<Shader> axesShader;
+	std::unique_ptr<Shader> gizmoShader;
+	std::unique_ptr<Shader> pickerMeshShader;
+	std::unique_ptr<Shader> pickerPointsShader;
+	std::unique_ptr<Shader> edlShader;
+
+	// Batched selection highlighting EBOs
 	std::unique_ptr<VBO> selectedPointsEBO;
 	std::unique_ptr<VBO> selectedFacesEBO;
 	uint64_t selectedGeomRevision = 0;
@@ -121,81 +200,51 @@ private:
 	uint32_t selectedPointsDrawCount = 0;
 	uint32_t selectedFacesIndexCount = 0;
 
-	// Camera frustum rendering
-	std::unique_ptr<Shader> cameraShader;
-	std::unique_ptr<VAO> cameraVAO;
-	std::unique_ptr<VBO> cameraVBO, cameraEBO, cameraColorVBO;
-	size_t cameraPointIndexCount;
-	size_t cameraLineIndexCount;
-	struct CameraLayerRange
-	{
-		uint32_t layerID{NO_ID};
-		size_t pointIndexOffset{0}; // sub-range in the point block of the camera EBO
-		size_t pointIndexCount{0};
-		size_t lineIndexOffset{0}; // sub-range in the line block of the camera EBO
-		size_t lineIndexCount{0};
-	};
-	std::vector<CameraLayerRange> cameraLayerRanges;
-
-	// Image overlay rendering: the photo of a camera is a static unit mesh placed at the camera by the
-	// shader's model matrix; the pinhole image is the unit quad, the spherical one the unit sphere of its rays.
-	// Vertices are 3D position + texture coordinate (5 floats), drawn with the image overlay shader.
+	// Image overlay static unit meshes
 	struct OverlayMesh {
 		std::unique_ptr<VAO> vao;
 		std::unique_ptr<VBO> vbo;
 		std::unique_ptr<VBO> ebo;
 		size_t indexCount = 0;
 	};
-	std::unique_ptr<Shader> imageOverlayShader;
-	OverlayMesh imageOverlayQuad; // (u,v,1) with texture coordinate (u,v), the image plane at unit depth
+	OverlayMesh imageOverlayQuad;
 	OverlayMesh imageOverlaySphere;
 
-	// Selection rendering
-	std::unique_ptr<Shader> selectionShader;
+	// Primary selection highlight lines (instanced screen-space quads)
 	std::unique_ptr<VAO> selectionVAO;
 	std::unique_ptr<VBO> selectionVBO;
-	size_t selectionPrimitiveCount;
-	size_t neighborSelectionPrimitiveCount;
+	size_t selectionPrimitiveCount = 0;
+	size_t neighborSelectionPrimitiveCount = 0;
 
 	// Selection overlay rendering (2D screen space)
-	std::unique_ptr<Shader> selectionOverlayShader;
 	std::unique_ptr<VAO> selectionOverlayVAO;
 	std::unique_ptr<VBO> selectionOverlayVBO;
-	size_t selectionOverlayVertexCount;
+	size_t selectionOverlayVertexCount = 0;
 
-	// Bounds rendering
-	std::unique_ptr<Shader> boundsShader;
+	// Bounds & bounding-box edit handles
 	std::unique_ptr<VAO> boundsVAO;
 	std::unique_ptr<VBO> boundsVBO;
-	size_t boundsPrimitiveCount;
-
-	// Bounding-box edit handles (8 corner points; reuses boundsShader)
+	size_t boundsPrimitiveCount = 0;
 	std::unique_ptr<VAO> bboxHandleVAO;
 	std::unique_ptr<VBO> bboxHandleVBO;
 
 	// Coordinate axes
-	std::unique_ptr<Shader> axesShader;
 	std::unique_ptr<VAO> axesVAO;
 	std::unique_ptr<VBO> axesVBO, axesColorVBO;
 
-	// Arcball gizmos (combined buffer for circles and center axes)
-	std::unique_ptr<Shader> gizmoShader;
+	// Arcball gizmos & OBB rotation rings
 	std::unique_ptr<VAO> gizmoVAO;
 	std::unique_ptr<VBO> gizmoVBO, gizmoEBO;
-	size_t gizmoCircleIndexCount = 0; // Circle rendering indices
-	size_t gizmoCenterAxesBaseVertex = 0; // Starting vertex for center axes
-	size_t gizmoCenterAxesVertexCount = 0; // Number of center axes vertices
+	size_t gizmoCircleIndexCount = 0;
+	size_t gizmoCenterAxesBaseVertex = 0;
+	size_t gizmoCenterAxesVertexCount = 0;
 
-	// Picker FBO (ID-only rendering)
-	std::unique_ptr<Shader> pickerMeshShader;
-	std::unique_ptr<Shader> pickerPointsShader;
-	GLuint pickFBO;
-	GLuint pickIDTex; // GL_R32UI texture storing primitive ids
-	GLuint pickDepthRBO; // depth renderbuffer
-	cv::Size pickFBOSize;
+	// Fixed tiny sub-frustum picker FBO (32x32, ~8 KB VRAM)
+	GLuint pickFBO = 0;
+	GLuint pickIDTex = 0;
+	GLuint pickDepthRBO = 0;
 
 	// Eye-Dome Lighting (EDL) offscreen pass (optional MSAA FBO resolved into single-sample textures)
-	std::unique_ptr<Shader> edlShader;
 	GLuint edlMSAARFBO = 0;
 	GLuint edlMSAAColorRBO = 0;
 	GLuint edlMSAADepthRBO = 0;
@@ -214,18 +263,20 @@ public:
 	void Release();
 	void Reset();
 
-	// Data upload
-	void UploadLayers(const Scene& sceneController, const Window& window);
+	// Incremental layer synchronization and targeted uploads
+	void SyncLayers(const Scene& sceneController, const Window& window, bool forceRebuild = false);
+	void UploadLayers(const Scene& sceneController, const Window& window) { SyncLayers(sceneController, window, true); }
 	void UploadPointClouds(const Scene& sceneController, float normalLength);
-	void SetPointConfidence(uint32_t layerID, const PointConfidenceFilter& filter); // no re-upload: the window is a uniform
+	void SetPointConfidence(uint32_t layerID, const PointConfidenceFilter& filter);
 	void UploadCameras(const Window& window);
 	void UploadSelection(const Window& window);
 	void UploadBounds(const MVS::Scene& scene);
+	void SetSceneOrigin(const Eigen::Vector3d& origin) { sceneOrigin = origin; }
+	const Eigen::Vector3d& GetSceneOrigin() const { return sceneOrigin; }
+	void SetCurrentViewport(const cv::Rect& viewport) { currentViewport = viewport; }
 
 	// Rendering
 	void BeginFrame(const Camera& camera, const Eigen::Vector4f& clearColor);
-	// Re-prime the cached view-projection matrices; called by the compare view to
-	// render each side with its own camera (BeginFrame primes the main camera)
 	void UpdateViewProjection(const Camera& camera);
 	void SetLighting(const Eigen::Vector3f& direction, float intensity, const Eigen::Vector3f& color);
 
@@ -233,16 +284,11 @@ public:
 	void RenderPointCloudNormals(const Window& window);
 	void RenderMesh(const Window& window);
 	void RenderCameras(const Window& window);
-	// the loaded panoramas on the globes of their cameras, and the photo of the camera view mode
-	// (the latter only in the pass showing the active layer)
 	void RenderImageOverlays(const Window& window, bool bActiveLayerPass);
 	void RenderSelection(const Window& window);
 	void RenderSelectionOverlay(const Window& window);
 	void RenderSelectedGeometry(const Window& window);
 	void RenderBounds();
-	// Render the interactive bounding-box edit gizmos: 8 corner point handles,
-	// 6 face center handles and 3 rotation rings around the OBB center.
-	// hoverAxisIdx < 0 means no rotation ring is hovered; hoverCornerIdx / hoverFaceIdx < 0 means no corner/face hover.
 	void RenderBoundingBoxGizmos(const OBB3f& obb,
 	                             int hoverCornerIdx = -1,
 	                             int hoverFaceIdx = -1,
@@ -250,32 +296,25 @@ public:
 	void RenderCoordinateAxes(const Camera& camera);
 	void RenderArcballGizmos(const Camera& camera, const class ArcballControls& controls);
 
-	struct PickResult {
-		uint32_t index{NO_ID};
-		uint32_t layerID{NO_ID};
-		Point3f points[3];
-		bool isPoint{false};
-		bool IsValid() const { return index != NO_ID && layerID != NO_ID; }
-	};
-	PickResult PickPrimitiveAt(const Point2f& screenPos, int radius, const Window& window);
-
 	void BeginEDLPass(const cv::Size& vpSize, const Eigen::Vector4f& clearColor, int msaaSamples);
 	void EndEDLPassAndComposite(const Camera& camera, float strength);
-	bool HasPointCloud() const { return pointCount > 0; }
+	bool HasPointCloud() const;
+	bool DidUseLODLastFrame() const { return lastFrameUsedLOD; }
+
+	PickResult PickPrimitiveAt(const Point2f& screenPos, int radius, const Window& window);
+
 	void EndFrame();
 
 	// Getters
-	size_t GetMeshSubMeshCount() const { return meshFaceCounts.size(); }
-	uint32_t GetMeshSubMeshLayerID(size_t submeshIdx) const
-	{
-		return submeshIdx < meshSubMeshLayerIDs.size() ? meshSubMeshLayerIDs[submeshIdx] : NO_ID;
+	size_t GetMeshSubMeshCount() const { return flatSubMeshes.size(); }
+	uint32_t GetMeshSubMeshLayerID(size_t submeshIdx) const {
+		return submeshIdx < flatSubMeshes.size() ? flatSubMeshes[submeshIdx].layerID : NO_ID;
 	}
 
-	// Compare split view: restrict the scene render passes to a subset of layers (empty = all)
+	// Compare split view: restrict scene passes to a subset of layers (empty = all)
 	void SetLayerPassFilter(std::vector<uint32_t> layerIDs) { layerPassFilter = std::move(layerIDs); }
 	void ClearLayerPassFilter() { layerPassFilter.clear(); }
-	bool IsLayerInPass(uint32_t layerID) const
-	{
+	bool IsLayerInPass(uint32_t layerID) const {
 		return layerPassFilter.empty() ||
 			std::find(layerPassFilter.begin(), layerPassFilter.end(), layerID) != layerPassFilter.end();
 	}
@@ -283,14 +322,16 @@ public:
 private:
 	void CreateShaders();
 	void CreateBuffers();
-	void UpdateLighting();
-	void UploadMeshes(const Scene& sceneController);
+	void RebuildFlatSubMeshList();
+	void UploadLayerPoints(LayerGPUResources& res, const MVS::PointCloud& pointcloud, const PointConfidenceFilter& confFilter, bool hasConfidence);
+	void UploadLayerMesh(LayerGPUResources& res, const MVS::Mesh& mesh);
+	void UploadLayerCameras(LayerGPUResources& res, const MVS::Scene& scene, const ImageArr& images,
+		float depth, bool displayDots, bool showLookAt, bool useJetColor, const Point3f& solidColor);
+	void BuildSelectionEBOs(const Window& window, const LayerGPUResources& res, uint32_t layerID, size_t subMeshHash);
+	bool IsSubMeshVisible(const Window& window, uint32_t layerID, size_t localIdx, size_t flatBaseIdx) const;
+	size_t FindLayerFlatSubMeshBase(uint32_t layerID) const;
+	Eigen::Matrix4d BuildShiftedViewMatrix(const Camera& camera) const;
 
-	// Utility methods
-	void SetupPointCloudBuffers();
-	void SetupPointCloudNormalsBuffers();
-	void SetupMeshBuffers();
-	void SetupCameraBuffers();
 	void SetupImageOverlayBuffers();
 	void SetupSelectionBuffers();
 	void SetupSelectionOverlayBuffers();
@@ -299,28 +340,15 @@ private:
 	void SetupAxesBuffers();
 	void SetupGizmoBuffers();
 
-	// Reusable unit-circle line-list builder. Generates XY-plane vertices for a
-	// closed line-loop of 'numSegments' segments with given radius, and matching
-	// line-pair indices. Used by gizmo circles (arcball + OBB rotation rings).
-	// Vertices are appended as {x,y,z} triples. Indices are offset by baseIndex
-	// so callers can append multiple shapes into the same buffer.
 	static void BuildCircleLineSegments(int numSegments, float radius,
 	                                    std::vector<float>& vertices,
 	                                    std::vector<uint32_t>& indices,
 	                                    uint32_t baseIndex = 0);
 
-	// Ensure pick FBO matches requested size (creates or recreates textures/renderbuffers)
-	void EnsurePickFBOSize(int width, int height);
-	// Release picker buffers (textures, renderbuffers, FBO)
+	void EnsurePickFBO();
 	void ReleasePickerBuffers();
 	void EnsureEDLBuckets(int width, int height, int samples);
 	void ReleaseEDLBuffers();
-
-	const LayerIndexRange* FindPointLayerRange(uint32_t layerID) const;
-	const LayerFaceMap* FindMeshLayerMap(uint32_t layerID) const;
-	bool MapGlobalPoint(size_t globalIndex, uint32_t& layerID, uint32_t& localIndex) const;
-	bool MapGlobalFace(size_t globalIndex, uint32_t& layerID, uint32_t& localIndex) const;
-	bool MapLocalFace(uint32_t layerID, uint32_t localIndex, uint32_t& globalIndex) const;
 };
 /*----------------------------------------------------------------*/
 

@@ -195,7 +195,8 @@ public:
 		WF_DENSIFY,
 		WF_RECONSTRUCT,
 		WF_REFINE,
-		WF_TEXTURE
+		WF_TEXTURE,
+		WF_LOAD_LAYER
 	};
 	enum ExportGeometry {
 		EXPORT_ALL = 0,
@@ -206,6 +207,13 @@ public:
 	std::atomic<WorkflowType> currentWorkflowType;
 	std::atomic<bool> geometryModified;
 	std::atomic<unsigned> pendingImageLoads;
+	std::atomic<unsigned> pendingLayerLoads{0};
+	struct PendingLoadedLayer {
+		Layer layer;
+		bool makeActive{true};
+	};
+	SEACAVE::CriticalSection pendingLayersMutex;
+	std::vector<PendingLoadedLayer> pendingLoadedLayers;
 	double workflowStartTime;
 	SEACAVE::CriticalSection workflowMutex;
 
@@ -238,6 +246,8 @@ public:
 	bool Open(const String& fileName, String geometryFileName = {});
 	bool OpenFiles(const std::vector<String>& fileNames, bool replaceExisting = true);
 	bool AddLayer(const String& fileName, String geometryFileName = {}, bool makeActive = true);
+	bool LoadLayer(Layer& layer, const String& fileName, String geometryFileName = {});
+	bool QueueLayerLoad(const String& fileName, String geometryFileName = {}, bool makeActive = true);
 	bool RemoveLayer(size_t layerIndex);
 	bool Save(const String& fileName = String(), bool bRescaleImages = false);
 	bool SaveModifiedLayers();
@@ -255,7 +265,8 @@ public:
 	// Workflow state management
 	bool IsWorkflowRunning() const { return workflowState.load() == WF_STATE_RUNNING; }
 	bool HasPendingImageLoads() const { return pendingImageLoads.load() != 0; }
-	bool HasBackgroundWork() const { return workflowState.load() != WF_STATE_IDLE || HasPendingImageLoads(); }
+	bool HasPendingLayerLoads() const { return pendingLayerLoads.load() != 0; }
+	bool HasBackgroundWork() const { return workflowState.load() != WF_STATE_IDLE || HasPendingImageLoads() || HasPendingLayerLoads(); }
 	WorkflowState GetWorkflowState() const { return workflowState.load(); }
 	WorkflowType GetCurrentWorkflowType() const { return currentWorkflowType.load(); }
 	static const char* GetWorkflowName(WorkflowType type, bool shortName = false);
@@ -343,7 +354,6 @@ public:
 	void OnSelectPointsByCamera(bool highlightCameraVisiblePoints);
 
 private:
-	bool LoadLayer(Layer& layer, const String& fileName, String geometryFileName = {});
 	void RefreshLayerState(Layer& layer, bool rebuildImages = true);
 	void RefreshLayerBounds(Layer& layer);
 	void UpdateWindowTitle();
@@ -370,6 +380,7 @@ private:
 
 	// Workflow finalization (called from main thread after workflow completes)
 	void FinalizeWorkflow(bool success);
+	void DrainPendingLoadedLayers();
 
 	static void* ThreadWorker(void*);
 };

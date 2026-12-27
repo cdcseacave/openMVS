@@ -108,6 +108,7 @@ private:
 	int windowedX, windowedY, windowedWidth, windowedHeight;
 	int msaaSamples;
 	bool fpsMouseCaptured;
+	bool pendingLODRefine;
 
 public:
 	// Selection state
@@ -237,6 +238,7 @@ public:
 	void SetVisible(bool visible);
 	void SetVSync(bool enable);
 	void SetFPSMouseCapture(bool capture);
+	bool IsInteracting() const;
 	int GetMSAASamples() const { return msaaSamples; }
 	void ConfirmClose(); // close without another unsaved-changes prompt
 	void RequestAttention(); // request window attention (flash in taskbar)
