@@ -96,21 +96,6 @@ UI::~UI() {
 	Release();
 }
 
-
-namespace {
-const char* ImGuiGetClipboardText(void* glfwWindow) {
-	if (glfwWindow == nullptr)
-		return "";
-	const char* clipboard = glfwGetClipboardString(static_cast<GLFWwindow*>(glfwWindow));
-	return clipboard != nullptr ? clipboard : "";
-}
-void ImGuiSetClipboardText(void* glfwWindow, const char* text) {
-	if (glfwWindow == nullptr)
-		return;
-	glfwSetClipboardString(static_cast<GLFWwindow*>(glfwWindow), text != nullptr ? text : "");
-}
-} // namespace
-
 bool UI::Initialize(Window& window, const String& glslVersion) {
 	// Setup Dear ImGui context
 	#ifndef _RELEASE
@@ -119,9 +104,6 @@ bool UI::Initialize(Window& window, const String& glslVersion) {
 	ImGui::CreateContext();
 	ImGuiIO& io = ImGui::GetIO();
 	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-	io.GetClipboardTextFn = ImGuiGetClipboardText;
-	io.SetClipboardTextFn = ImGuiSetClipboardText;
-	io.ClipboardUserData = window.GetGLFWWindow();
 	iniPath = Util::getApplicationFolder() + "Viewer.ini";
 	io.IniFilename = iniPath.c_str();
 
@@ -1531,9 +1513,10 @@ void UI::ShowConsoleOverlay(Window& window)
 
 	ImGui::SetNextWindowPos(window_pos, ImGuiCond_Always, window_pos_pivot);
 	ImGui::SetNextWindowBgAlpha(0.35f);
-	ImGui::SetNextWindowSizeConstraints(ImVec2(400, 100), ImVec2(
-		MINF(window.GetSize().width*0.8f, 800*window.userFontScale),
-		MINF(window.GetSize().height*0.4f, 200*window.userFontScale)));
+	const float uiScale = window.GetUIScale();
+	ImGui::SetNextWindowSizeConstraints(
+		ImVec2(MINF(work_size.x * 0.8f, 400.f * uiScale), MINF(work_size.y * 0.4f, 100.f * uiScale)),
+		ImVec2(MINF(work_size.x * 0.8f, 800.f * uiScale), MINF(work_size.y * 0.4f, 200.f * uiScale)));
 
 	if (ImGui::Begin("Console", &showConsoleOverlay, window_flags)) {
 		// use the last item's rect (the child) in screen coordinates — this anchors the buttons
@@ -1570,7 +1553,7 @@ void UI::ShowConsoleOverlay(Window& window)
 			btn_width.y = style.ItemSpacing.y * 2.f;
 			return btn_width;
 		};
-		static const ImVec2 btn_width = CalcButtonWidth();
+		const ImVec2 btn_width = CalcButtonWidth();
 
 		// move cursor to absolute screen position and render buttons (they will be drawn on top)
 		ImVec2 btn_pos;
@@ -1788,11 +1771,17 @@ void UI::ShowEmptySceneOverlay(const Window& window) {
 		// Message text below icon1
 		ImVec2 text_pos1(win_pos.x + (win_size.x - text_size1.x) * 0.5f, icon_pos.y + icon_h + spacing_after_icon);
 		ImGui::SetCursorScreenPos(text_pos1);
+		#if IMGUI_VERSION_NUM >= 19200
+		ImGui::PushFont(NULL, ImGui::GetStyle().FontSizeBase * font_mult);
+		ImGui::TextUnformatted(msg1);
+		ImGui::PopFont();
+		#else
 		ImGui::SetWindowFontScale(font_mult);
 		ImGui::TextUnformatted(msg1);
+		ImGui::SetWindowFontScale(1.f);
+		#endif
 		ImVec2 text_pos2(win_pos.x + (win_size.x - text_size2.x) * 0.5f, icon_pos.y + icon_h + spacing_after_icon*2 + text_size1.y);
 		ImGui::SetCursorScreenPos(text_pos2);
-		ImGui::SetWindowFontScale(1.f);
 		ImGui::TextUnformatted(msg2);
 
 		// Open button
@@ -2585,6 +2574,9 @@ void UI::UpdateFrameStats(double frameDeltaTime) {
 
 void UI::SetupStyle() {
 	ImGuiStyle& style = ImGui::GetStyle();
+	// Reset to defaults so repeated calls to ScaleAllSizes() do not accumulate drift
+	style = ImGuiStyle();
+	ImGui::StyleColorsDark(&style);
 
 	// Color scheme
 	ImVec4* colors = style.Colors;
@@ -2602,14 +2594,27 @@ void UI::SetupStyle() {
 	style.FrameRounding = 3.f;
 }
 
-void UI::SetUserFontScale(float scale) {
-	float& currentScale = Window::GetCurrentWindow().userFontScale;
-	const float ratio = scale / currentScale;
-	if (ratio != 1.f)
-		ImGui::GetStyle().ScaleAllSizes(ratio);
-	ImGui::GetIO().FontGlobalScale = currentScale = scale;
+void UI::UpdateScale(const Window& window) {
+	if (!ImGui::GetCurrentContext())
+		return;
+	ASSERT(window.GetDisplayScale() > 0.f && window.userFontScale > 0.f);
+	const float scale = window.GetUIScale();
 	SetupStyle();
+	ImGuiStyle& style = ImGui::GetStyle();
+	style.ScaleAllSizes(scale);
+	#if IMGUI_VERSION_NUM >= 19200
+	style.FontScaleDpi = window.GetDisplayScale();
+	style.FontScaleMain = window.userFontScale;
+	#else
+	ImGui::GetIO().FontGlobalScale = scale;
+	#endif
 	Window::RequestRedraw();
+}
+
+void UI::SetUserFontScale(float scale) {
+	Window& window = Window::GetCurrentWindow();
+	window.userFontScale = CLAMP(scale, 0.5f, 4.f);
+	UpdateScale(window);
 }
 
 void UI::ShowRenderingControls(Window& window) {
@@ -2901,7 +2906,7 @@ bool UI::IsMouseNearMenuArea() const {
 	// Check if mouse position is valid and near the top of the screen
 	if (io.MousePos.x < 0 || io.MousePos.y < 0) return false;
 
-	return io.MousePos.y <= menuTriggerHeight;
+	return io.MousePos.y <= menuTriggerHeight * Window::GetCurrentWindow().GetUIScale();
 }
 
 bool UI::IsMenuInUse() const {
@@ -3108,6 +3113,20 @@ void UI::ShowDensifyWorkflowWindow(Window& window) {
 	ImGui::TextUnformatted("Generate a dense point-cloud from the current scene.");
 	ImGui::Separator();
 
+	// the defaults of the views and iterations depend on the device: set when the window opens first, and when
+	// a device of another type is selected
+	static bool deviceChanged(true);
+	static DeviceType device(DeviceType::AUTO);
+	if (deviceChanged && !workflowRunning) {
+		deviceChanged = false;
+		const DeviceType newDevice(MVS::SelectDevice());
+		if (device != newDevice) {
+			device = newDevice;
+			opts.numViews = MVS::DefaultNumViews(device);
+			opts.estimationIters = MVS::DefaultEstimationIters(device);
+		}
+	}
+
 	int resolutionLevel = (int)opts.resolutionLevel;
 	if (ImGui::SliderInt("Resolution Level", &resolutionLevel, 0, 6))
 		opts.resolutionLevel = (unsigned)MAXF(resolutionLevel, 0);
@@ -3215,15 +3234,16 @@ void UI::ShowDensifyWorkflowWindow(Window& window) {
 	ImGui::DragFloat("ROI Border (%)", &opts.borderROI, 0.1f, -100.f, 100.f, "%.2f");
 	if (ImGui::IsItemHovered())
 		ImGui::SetTooltip("Percentage to expand (positive) or shrink (negative) the ROI border.\nUseful to include context or tighten the bounds.");
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
-	static char gpuDeviceBuf[64] = {};
-	if (gpuDeviceBuf[0] == '\0')
-		strncpy(gpuDeviceBuf, SEACAVE::CUDA::desiredDeviceIDs.c_str(), sizeof(gpuDeviceBuf)-1);
-	if (ImGui::InputText("GPU Device(s)", gpuDeviceBuf, sizeof(gpuDeviceBuf)))
-		SEACAVE::CUDA::desiredDeviceIDs = gpuDeviceBuf;
+	static char deviceBuf[64] = {};
+	if (deviceBuf[0] == '\0')
+		strncpy(deviceBuf, deviceSelection.ToString().c_str(), sizeof(deviceBuf)-1);
+	// applied once valid
+	ImGui::BeginDisabled(workflowRunning);
+	if (ImGui::InputText("Device", deviceBuf, sizeof(deviceBuf)) && deviceSelection.Set(deviceBuf))
+		deviceChanged = true;
+	ImGui::EndDisabled();
 	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("GPU device(s) for depth-map estimation\n(comma-separated IDs, -1 for best GPU, empty for CPU)");
-	#endif
+		ImGui::SetTooltip("Device estimating the depth-maps:\n- auto: the first one available of CUDA, Metal, OpenCL and CPU\n- cuda, metal, opencl or cpu: only the named one (the CPU if it is not available)\nAppend an index to choose among several CUDA or OpenCL GPUs, ex. cuda:1");
 
 	ImGui::Separator();
 	const bool canRun = scene.IsOpen() && hasImages;

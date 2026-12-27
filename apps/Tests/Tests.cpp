@@ -246,22 +246,22 @@ int main(int argc, LPCTSTR* argv)
 				return false;
 			if (!MVS::DMapCacheKeepsRequestedImageTest())
 				return false;
-			if (!MVS::SyntheticDepthBaselineTest())
+			if (!MVS::SyntheticDepthBaselineTest(forceCPU))
 				return false;
-			if (!MVS::SyntheticSphericalTest())
+			if (!MVS::SyntheticSphericalTest(forceCPU))
+				return false;
+			if (!MVS::SyntheticSphericalGPUTest(forceCPU))
+				return false;
+			if (!MVS::GPUConfidenceTest(forceCPU))
 				return false;
 			#ifdef _USE_METAL
 			if (!MVS::MetalModelMathTest(forceCPU))
 				return false;
 			#endif
-			if (!MVS::SyntheticSphericalGPUTest(forceCPU))
+			#ifdef _USE_OPENCL
+			if (!MVS::OpenCLModelMathTest(forceCPU))
 				return false;
-			if (!MVS::SyntheticMixedGPUTest(forceCPU))
-				return false;
-			if (!MVS::GPUConfidenceTest(forceCPU))
-				return false;
-			if (!MVS::SyntheticSphericalFusionTest())
-				return false;
+			#endif
 		}
 		return true;
 	}();

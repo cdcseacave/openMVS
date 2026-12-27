@@ -16,7 +16,7 @@
  *
  * Both kernels are templated on a reference-map accessor so the same code serves two layouts:
  *   RefLinearAcc -- the standalone/fallback path: reference depth/normal/conf uploaded from host
- *                   as linear buffers (RunConfidenceCUDA, unchanged semantics).
+ *                   as linear buffers (RunConfidenceCUDA).
  *   RefPackedAcc -- the fused path (resident-buffer reuse): reference depth+normal read from
  *                   PatchMatch's resident Point4 estimates and raw conf derived from its resident
  *                   ZNCC cost buffer (RunConfidenceFusedCUDA); nothing reference-sized is uploaded.

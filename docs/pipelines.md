@@ -83,12 +83,12 @@ graph TD
 - Input: `DepthData` with reference + neighbor images
 - Processing:
   - CPU: `DepthEstimator` iterates pixels in zigzag scan order; for each pixel: random depth/normal initialization; propagation from neighbors; NCC/ZNCC photo-consistency score; sub-pixel refinement
-  - CUDA: `PatchMatchCUDA` runs GPU-parallel random init + checkerboard propagation
+  - GPU (CUDA/HIP, Metal or OpenCL, selected by `--device`): random init + checkerboard propagation
   - `InitDepthMap()`: projects sparse point cloud to initialize depth from SFM points
   - `nEstimationGeometricIters` (default 1): geometry-consistent iteration uses neighbor depth maps to constrain
 - Output: `DepthData::depthMap`, `normalMap`, `confMap`
 - Config: `OPTDENSE::nResolutionLevel`, `nMinResolution`, `OPTDENSE::nEstimationGeometricIters`
-- Parallelism: 2 worker threads via event queue; CUDA GPU when available
+- Parallelism: 2 worker threads via event queue, or one more than the depth-maps estimated in parallel on the GPU
 
 **Step 3: Depth Map Filtering**
 
@@ -109,7 +109,7 @@ graph TD
 |-------|-------|--------|-------------|
 | View Selection | Pointcloud + cameras | DepthData view lists | OpenMP |
 | InitViews | DepthData | Warped neighbor images at ref scale | Single thread |
-| Depth Estimation | Warped images | DepthMap + NormalMap + ConfMap | CUDA GPU or 2 CPU threads |
+| Depth Estimation | Warped images | DepthMap + NormalMap + ConfMap | GPU or CPU threads |
 | Geometric Refine | Depth maps from neighbors | Improved depth maps | Same threads |
 | Fusion | All depth maps | Dense point cloud | Single thread |
 
@@ -463,8 +463,8 @@ dMin, dMax: float           — depth range from SFM sparse points
 
 | Feature | Flag | Default | Effect |
 |---------|------|---------|--------|
-| CUDA PatchMatch | `_USE_CUDA` + `desiredDeviceID >= 0` | disabled | GPU depth estimation |
-| CUDA Mesh Refine | `_USE_CUDA` | disabled | GPU gradient computation |
+| GPU PatchMatch | `_USE_CUDA` (also set by HIP), `_USE_METAL` or `_USE_OPENCL`, and `--device` | `auto`: the first one available, else the CPU | GPU depth estimation |
+| GPU Mesh Refine | `_USE_CUDA` and `--device` | `auto` | GPU gradient computation |
 | Ceres BA | `_USE_CERES` | enabled | Non-linear optimization |
 | OpenMP | `_USE_OPENMP` | enabled | Multi-threaded image loops |
 | Geometric-consistency iterations | `OPTDENSE::nEstimationGeometricIters > 0` | 1 | Geometry-consistent depth |

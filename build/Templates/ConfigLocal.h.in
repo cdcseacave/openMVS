@@ -51,8 +51,6 @@
 
 // OpenCL support
 #cmakedefine _USE_OPENCL
-#cmakedefine _USE_OPENCL_STATIC
-#cmakedefine _USE_OPENCL_SVM
 
 // NVidia Cuda Runtime API
 #cmakedefine _USE_CUDA

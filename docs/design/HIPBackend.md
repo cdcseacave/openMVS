@@ -33,7 +33,7 @@ when the HIP runtime header has not defined it itself (it does when hipcc compil
 No macro maps a CUDA name: nothing rewrites the tokens of the translation units that include the header,
 and no reserved name (`__expf`, ...) is redefined. A host translation unit sees the aliases as ordinary
 declarations, as a CUDA build sees the CUDA runtime's (`UtilCUDA.h` is included by `Common/Types.h`), and no
-CUDA-named macro beyond OpenMVS's own `CUDA_CHECK`. ROCm provides the device intrinsics the kernels use under
+CUDA-named macro beyond OpenMVS's own `CUDA_TRY`. ROCm provides the device intrinsics the kernels use under
 their CUDA names: `__expf` (`__builtin_amdgcn_exp2f`), `__fdividef` (a plain division), `__ldg` (`hip_ldg.h`,
 float/float2/float4), `__syncthreads_or`, `tex2D`, `surf2Dread/Write` (byte x coordinate, as CUDA), the `_rn`
 arithmetic, 64-bit `atomicMin`.
@@ -50,7 +50,7 @@ headers included, through `ConfigLocal.h`, like `_USE_CUDA`, which a HIP build a
 |---|---|---|---|
 | `cudaGraphInstantiate` forwarder | `(exec, graph, flags)` | `hipGraphInstantiateWithFlags` | `hipGraphInstantiate` takes an error-log buffer instead of the flags |
 | `FULL_WARP_MASK` (`SceneRefineCUDA.cu`) | 32-bit `0xffffffffu` | 64-bit `0xffffffffull` | ROCm 7 `*_sync` intrinsics static-assert a 64-bit mask |
-| device check (`UtilCUDA.cpp` `_initDevice`) | compute capability vs. the compiled SASS/PTX | `gcnArchName` processor vs. `CMAKE_HIP_ARCHITECTURES` | a GPU without code is reported and the CPU used, on both |
+| device check (`UtilCUDA.cpp` `_queryDevice`) | compute capability vs. the compiled SASS/PTX | `gcnArchName` processor vs. `CMAKE_HIP_ARCHITECTURES` | a GPU without code is reported and the CPU used, on both |
 | refine init (`MeshRefineCUDA::InitKernels`) | — | device must run 32-lane wavefronts | the ballot packs a warp into one 32-bit word, the block scan works on 32-lane warps; a wave64 device (`Device::warpSize`) falls back to the CPU refinement, and `MeshRefineSyntheticTest` skips its GPU run there |
 
 Everything else in the kernels is the same code on both. The pinhole textures of `PatchMatchCUDA`

@@ -70,6 +70,9 @@ private:
 
 	// Device pixel ratio for Retina/high-DPI displays
 	Eigen::Vector2d devicePixelRatio;
+	// OS display content scale applied to the UI, excluding framebuffer DPI scaling
+	// already handled by devicePixelRatio
+	float displayScale;
 
 	// Window framebuffer size (decoupled from the camera viewport size, which can be
 	// half the window while the compare split view is active)
@@ -223,6 +226,8 @@ public:
 	void RequestAttention(); // request window attention (flash in taskbar)
 	void Focus(); // bring window to front and give it focus
 	const Eigen::Vector2d& GetDevicePixelRatio() const { return devicePixelRatio; }
+	float GetDisplayScale() const { return displayScale; }
+	float GetUIScale() const { return displayScale * userFontScale; }
 	const cv::Size& GetSize() const { return windowSize; }
 	void SetSceneBounds(const Point3f& center, const Point3f& size);
 	void RequestScreenshot(const String& filename, bool includeUI = false, bool quitAfter = false);
@@ -240,6 +245,9 @@ public:
 private:
 	// GLFW callbacks
 	static void FramebufferSizeCallback(GLFWwindow* window, int width, int height);
+	#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 3)
+	static void ContentScaleCallback(GLFWwindow* window, float xscale, float yscale);
+	#endif
 	static void MouseCallback(GLFWwindow* window, double xpos, double ypos);
 	static void MouseButtonCallback(GLFWwindow* window, int button, int action, int mods);
 	static void ScrollCallback(GLFWwindow* window, double xoffset, double yoffset);

@@ -30,9 +30,7 @@
 */
 
 /*
-* Metal compute backend for PatchMatch dense densification (Apple Silicon) contributed by leNeo.
-* Mirrors the public interface of MVS::CUDA::PatchMatch so SceneDensify can
-* drive either backend through the same call shape.
+* Metal compute backend of the PatchMatch depth-map estimation (Apple Silicon), contributed by leNeo.
 *
 * Pure-C++ PIMPL header: no Metal/Objective-C types leak here, so plain C++
 * translation units (SceneDensify.cpp) can hold and call this class. The
@@ -83,7 +81,7 @@ struct ModelMathSample {
 };
 static_assert(sizeof(ModelMathSample) == 82*sizeof(float), "ModelMathSample must match the shader's layout");
 
-class MVS_API PatchMatch {
+class MVS_API PatchMatch : public GPUPatchMatch {
 public:
 	struct Params {
 		int   nNumViews = 5;
@@ -97,21 +95,13 @@ public:
 	};
 
 	PatchMatch();
-	~PatchMatch();
+	~PatchMatch() override;
 
-	// returns true if a Metal device was found and pipelines were built
-	bool IsValid() const;
-
-	void Init(bool bGeomConsistency);
-	void Release();
-
-	// estimate the depth-map; given a confidence request (the last geometric-consistency iteration),
-	// also recalibrate its confidence-map from the estimates still on the GPU (confRequest->done)
-	void EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* confRequest=NULL);
-
-	// recalibrate the confidence-map of a reference from its host maps and the request's neighbors
-	// (the epilogue when the fused recalibration did not run); false if the kernels did not run
-	bool AdjustConfidence(DepthData&, const ConfAdjustRequest&) const;
+	bool IsValid() const override;
+	void Init(bool bGeomConsistency) override;
+	void Release() override;
+	bool EstimateDepthMap(const PlatformArr&, DepthData&, ConfAdjustRequest* pConfRequest = nullptr) override;
+	bool AdjustConfidence(DepthData&, const ConfAdjustRequest&) override;
 
 	// evaluate the shader's camera-model math on the given samples' inputs (TestModelMath kernel),
 	// for the unit test against CameraModels.h; false if the kernel did not run

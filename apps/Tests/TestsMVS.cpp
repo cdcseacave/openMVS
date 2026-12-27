@@ -2978,11 +2978,8 @@ static bool MeshVertexColorsArchiveRoundTripTest(const Scene& scene)
 bool PipelineTest(bool forceCPU, bool verbose)
 {
 	TD_TIMER_START();
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
-	// force CPU for testing even if a GPU backend is available
 	if (forceCPU)
-		SEACAVE::CUDA::desiredDeviceIDs.clear();
-	#endif
+		deviceSelection.type = DeviceType::CPU;
 	Scene scene;
 	if (!scene.Load(MAKE_PATH("scene.mvs"))) {
 		VERBOSE("ERROR: TestDataset failed loading the scene!");
@@ -3421,13 +3418,14 @@ bool MeshRefineSyntheticTest(bool forceCPU, bool verbose)
 
 	// --- CUDA run, unit scale, fresh copy of the same fixture ---
 	#ifdef _USE_CUDA
+	const bool bCUDA(!forceCPU && IsDeviceAvailable(DeviceType::CUDA));
 	#ifdef _USE_HIP
 	// AMD devices running 64-lane wavefronts refine on the CPU (MeshRefineCUDA::InitKernels)
-	if (!forceCPU && SEACAVE::CUDA::isEnabled() && SEACAVE::CUDA::devices[0].warpSize != 32)
-		VERBOSE("MeshRefineSyntheticTest: GPU run skipped, the HIP device runs %d-lane wavefronts", SEACAVE::CUDA::devices[0].warpSize);
+	if (bCUDA && SEACAVE::CUDA::device.warpSize != 32)
+		VERBOSE("MeshRefineSyntheticTest: GPU run skipped, the HIP device runs %d-lane wavefronts", SEACAVE::CUDA::device.warpSize);
 	else
 	#endif
-	if (!forceCPU && SEACAVE::CUDA::isEnabled()) {
+	if (bCUDA) {
 		Scene sceneCUDA(1);
 		Mesh gtMeshCUDA;
 		BuildRefineSyntheticScene(sceneCUDA, gtMeshCUDA, dir, sceneScaleUnit);

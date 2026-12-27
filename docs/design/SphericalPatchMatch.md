@@ -10,7 +10,7 @@ Metal PatchMatch (`libs/MVS/PatchMatchMetal.metal`). Each resolves the model of 
 per (pixel, hypothesis, view), so pinhole, Brown and spherical views can be mixed. The models are in
 `CameraModels.md`; Brown images are undistorted on load.
 
-Scope: depth-maps (CPU with `--gpu-device -2`, CUDA, Metal), the photometric confidence, and the fusion of
+Scope: depth-maps (CPU, CUDA/HIP and Metal; OpenCL leaves the spherical views to the CPU), the photometric confidence, and the fusion of
 the depth-maps into the dense cloud (CPU). Not supported for a scene with spherical images, with a clear
 error: SGM (`--fusion-mode` < 0) and the neighbor views selected from a mesh. The tower mode
 (`Scene::InitTowerScene`) sees its points through the image cameras and runs on spherical images as on pinhole ones.
@@ -203,8 +203,7 @@ reject a file whose flag disagrees with the view's model.
 - Kernels are compiled from source at runtime, with `ConfidenceMetal.metal` into one library; macOS caches
   the library and the pipelines across processes. CMake also compiles both offline (target
   `PatchMatchMetalCheck`) when the toolchain has a working Metal compiler.
-- `DensifyPointCloud` gives Metal builds the CUDA defaults (`--number-views` 8, `--iters` 4); a CPU run in a
-  GPU build (`--gpu-device cpu`) keeps the CPU defaults for the options not given explicitly.
+- `DensifyPointCloud` uses the same defaults on every GPU (`--number-views` 8, `--iters` 4), and 5 and 3 on the CPU.
 
 ### Fusion, filters and other consumers of the depth-maps
 

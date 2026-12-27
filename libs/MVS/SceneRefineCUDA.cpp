@@ -290,13 +290,13 @@ MeshRefineCUDA::~MeshRefineCUDA()
 bool MeshRefineCUDA::InitKernels()
 {
 	// initialize CUDA device if needed
-	if (!SEACAVE::CUDA::isEnabled() && SEACAVE::CUDA::initDevices(SEACAVE::CUDA::desiredDeviceIDs) != CUDA_SUCCESS)
+	if (!SEACAVE::CUDA::initDevice(deviceSelection.index))
 		return false;
 	#ifdef _USE_HIP
 	// the kernels store a warp's ballot in one 32-bit word (kernelProjectMesh) and scan in 32-lane
 	// warps (blockScanExclusive): AMD devices running 64-lane wavefronts cannot run them
-	if (SEACAVE::CUDA::devices[0].warpSize != 32) {
-		VERBOSE("HIP device %d: mesh refinement needs 32-lane wavefronts (wave32), the device runs %d", SEACAVE::CUDA::devices[0].ID, SEACAVE::CUDA::devices[0].warpSize);
+	if (SEACAVE::CUDA::device.warpSize != 32) {
+		VERBOSE("HIP device %d: mesh refinement needs 32-lane wavefronts (wave32), the device runs %d", SEACAVE::CUDA::device.ID, SEACAVE::CUDA::device.warpSize);
 		return false;
 	}
 	#endif

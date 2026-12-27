@@ -71,7 +71,7 @@ Key components:
 - **Threading:** `BS::light_thread_pool`, `Thread`, `CriticalSection`, `RWLock`, `EventQueue`
 - **Memory:** `CSharedPtr<T>` (ref-counted), `CAutoPtr<T>` (unique)
 - **Utilities:** `String`, `File`, `Random`, `MemFile`, `HalfFloat`, `RunningAverage`
-- **CUDA helpers:** `UtilCUDA`, `UtilCUDADevice`
+- **Device helpers:** `UtilDevice` (`--device`), `UtilCUDA`, `UtilCUDADevice`, `UtilMetal`
 - **Config system:** `DEFVAR_*` macros for runtime parameter binding
 
 File count: ~40 `.h`/`.inl` files
@@ -107,7 +107,7 @@ File count: ~11 `.h`/`.cpp` files (plus the `LMFit/` subdirectory)
 
 Full MVS pipeline from sparse SFM output to textured mesh.
 
-Key components: Dense depth estimation (CPU PatchMatch + CUDA PatchMatchCUDA + SGM), depth fusion (multi-view consistency), CGAL mesh reconstruction, mesh refinement (CPU + CUDA), texture mapping (LBP face selection + atlas packing + seam leveling), quality assessment, DMapCache disk caching.
+Key components: Dense depth estimation (PatchMatch on the CPU, CUDA/HIP, Metal or OpenCL, and SGM), depth fusion (multi-view consistency), CGAL mesh reconstruction, mesh refinement (CPU + CUDA), texture mapping (LBP face selection + atlas packing + seam leveling), quality assessment, DMapCache disk caching.
 
 File count: ~20 `.h`/`.cpp`/`.cu` files (plus `CUDA/` subdirectory)
 
@@ -273,8 +273,10 @@ Executables land in `make/bin/Debug/` or `make/bin/Release/`.
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `OpenMVS_USE_CUDA` | Enable CUDA GPU acceleration | Off (requires CUDA Toolkit) |
-| `OpenMVS_USE_CERES` | Enable Ceres Solver for BA | On |
+| `OpenMVS_USE_CUDA` | Enable CUDA GPU acceleration | On (requires CUDA Toolkit) |
+| `OpenMVS_USE_HIP` | Compile the CUDA code for AMD GPUs (ROCm), instead of CUDA | Off |
+| `OpenMVS_USE_OPENCL` | Enable the OpenCL depth estimation, also beside CUDA or HIP | Off |
+| `OpenMVS_USE_CERES` | Enable Ceres Solver for BA | Off |
 | `OpenMVS_USE_OPENMP` | Enable OpenMP parallelism | On |
 | `_USE_PNG` | Enable PNG image format | On (libpng) |
 | `_USE_JPG` | Enable JPEG image format | On (libjpeg) |
@@ -313,18 +315,18 @@ Executables land in `make/bin/Debug/` or `make/bin/Release/`.
 
 ## GPU Acceleration
 
-OpenMVS has optional GPU acceleration at six points in the pipeline. All are disabled by default and require the `_USE_CUDA` build flag.
+The dense depth estimation runs on CUDA (or HIP: the same code compiled for AMD), Metal or OpenCL GPUs, the mesh refinement on CUDA (or HIP). A build can contain several backends; `--device` selects one at runtime (`libs/Common/UtilDevice.h`): by default the first one available of CUDA, Metal and OpenCL, else the CPU.
 
 | Module | File | What It Accelerates |
 |--------|------|---------------------|
-| PatchMatchCUDA | `libs/MVS/PatchMatchCUDA.cu` | Dense depth estimation via GPU-parallel PatchMatch (AMHMVS) with checkerboard propagation |
-| SceneRefineCUDA | `libs/MVS/SceneRefineCUDA.cu` | Mesh refinement — GPU-parallel face projection and photometric gradient computation |
-| Common CUDA utils | `libs/Common/UtilCUDA.cpp` | Device management, memory transfer, capability detection |
+| PatchMatchGPU | `libs/MVS/PatchMatchGPU.h` | The interface of the depth estimation backends below |
+| PatchMatchCUDA, ConfidenceCUDA | `libs/MVS/PatchMatchCUDA.cu`, `ConfidenceCUDA.cu` | Depth estimation by PatchMatch (AMHMVS) with checkerboard propagation, and confidence recalibration, on CUDA or HIP |
+| PatchMatchMetal | `libs/MVS/PatchMatchMetal.metal`, `ConfidenceMetal.metal` | The same on Apple GPUs |
+| PatchMatchCL | `libs/MVS/PatchMatchCL.cl`, `ConfidenceCL.cl` | The same on OpenCL 1.2 GPUs, pinhole cameras only |
+| SceneRefineCUDA | `libs/MVS/SceneRefineCUDA.cu` | Mesh refinement: face projection and photometric gradient computation |
 | MVS Camera CUDA | `libs/MVS/CUDA/Camera.h` | GPU-side camera views of the depth estimation, confidence and mesh refinement kernels: intrinsics read through the `CameraModels.h` models, pose, image size |
 
-CUDA requirements:
-- Minimum compute capability: 5.0 (Maxwell)
-- Device selection: `desiredDeviceID` parameter (-1 disables CUDA)
+CUDA requires a GPU of compute capability 5.0 (Maxwell) or newer. See `docs/wiki/Building.md` for the build options, and `docs/design/HIPBackend.md` and `docs/design/OpenCLBackend.md`.
 
 ---
 
@@ -358,7 +360,7 @@ Used in MVS dense depth estimation for managing the depth estimation pipeline:
 
 ### 4. GPU Parallelism
 
-CUDA kernels run on the GPU while the CPU pipeline continues. GPU synchronization happens at well-defined handoff points (depth map readback, mesh gradient readback).
+The kernels run on the GPU while the CPU pipeline continues. GPU synchronization happens at well-defined handoff points (depth map readback, mesh gradient readback).
 
 ### Threading Summary
 
@@ -367,7 +369,7 @@ CUDA kernels run on the GPU while the CPU pipeline continues. GPU synchronizatio
 | OpenMP | Any `.cpp` | Data-parallel image/face loops |
 | `BS::light_thread_pool` | `Common/BS_thread_pool.hpp` | Task parallelism, pair matching, cluster processing |
 | `EventQueue` | `Common/EventQueue.h/.cpp` | MVS depth estimation pipeline |
-| CUDA kernels | `*.cu` files | GPU-accelerated algorithms |
+| GPU kernels | `*.cu`, `*.metal`, `*.cl` files | GPU-accelerated algorithms |
 
 ---
 

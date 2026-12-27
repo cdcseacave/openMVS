@@ -847,6 +847,36 @@ macro(ConfigLibrary)
 		set(INSTALL_BIN_DIR "${INSTALL_BIN_DIR}/${PROJECT_NAME}")
 	endif()
 	set(INSTALL_INCLUDE_DIR "${INSTALL_INCLUDE_DIR}/${PROJECT_NAME}")
+
+	if(UNIX AND NOT ANDROID)
+		# Ensure installed binaries and shared libraries find OpenMVS shared libraries
+		# (e.g. libMVS.so in <prefix>/lib/OpenMVS) and any external non-system link paths
+		# without requiring manual ldconfig or LD_LIBRARY_PATH configuration.
+		set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
+		if(IS_ABSOLUTE "${INSTALL_LIB_DIR}")
+			set(_openmvs_rpath_lib "${INSTALL_LIB_DIR}")
+			if(APPLE)
+				list(APPEND CMAKE_INSTALL_RPATH "@loader_path" "${_openmvs_rpath_lib}")
+			else()
+				list(APPEND CMAKE_INSTALL_RPATH "\$ORIGIN" "${_openmvs_rpath_lib}")
+			endif()
+		else()
+			file(RELATIVE_PATH _openmvs_rel_lib_dir "/${INSTALL_BIN_DIR}" "/${INSTALL_LIB_DIR}")
+			if(APPLE)
+				# @loader_path for sibling libs, @loader_path/<rel> for CLI apps in INSTALL_BIN_DIR,
+				# and @loader_path/../../../<rel> for Viewer.app/Contents/MacOS/Viewer in INSTALL_BIN_DIR.
+				list(APPEND CMAKE_INSTALL_RPATH
+					"@loader_path"
+					"@loader_path/${_openmvs_rel_lib_dir}"
+					"@loader_path/../../../${_openmvs_rel_lib_dir}")
+			else()
+				list(APPEND CMAKE_INSTALL_RPATH
+					"\$ORIGIN"
+					"\$ORIGIN/${_openmvs_rel_lib_dir}")
+			endif()
+		endif()
+		list(REMOVE_DUPLICATES CMAKE_INSTALL_RPATH)
+	endif()
 endmacro()
 
 # find_exported_dependency(<package> [find_package arguments])

@@ -101,6 +101,12 @@
       "dependencies": [
         "boost-python"
       ]
+    },
+    "opencl": {
+      "description": "OpenCL compute backend for OpenMVS",
+      "dependencies": [
+        "opencl"
+      ]
     }
   }
 }

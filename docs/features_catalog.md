@@ -113,13 +113,13 @@ OpenMVS is a comprehensive photogrammetry library implementing a complete pipeli
 - **Algorithms:**
   - `Scene::DenseReconstruction()`: full pipeline — view selection, depth estimation, filtering, fusion
   - `DepthMapsData::SelectViews()`: scores candidate neighbors by angle, scale, shared visible points; keeps up to 12 neighbors
-  - `EstimateDepthMap()`: CPU PatchMatch or GPU PatchMatchCUDA dispatch
+  - `EstimateDepthMap()`: PatchMatch on the CPU or on the GPU backend selected by `--device`
   - `RemoveSmallSegments()`, `GapInterpolation()`: depth map post-processing
   - **Fusion modes:** `FUSE_FILTER` (default, multi-view consistency), `FUSE_NOFILTER` (simple merge), `FUSE_DENSEFILTER` (denser)
   - Optional `EstimatePointColors()` and `EstimatePointNormals()`
   - Optional depth map deletion after fusion
 - **Configuration:** `OPTDENSE` namespace — `nResolutionLevel`, `nMinResolution`, `nEstimationGeometricIters` (1), `fDepthDiffThreshold`, `nFusionMode`
-- **GPU Support:** Yes (PatchMatchCUDA)
+- **GPU Support:** Yes (CUDA/HIP, Metal or OpenCL)
 - **Threading:** 2 worker threads via EventQueue; OpenMP for image loading
 - **Dependencies:** OpenCV, nanoflann, CUDA (optional)
 
@@ -135,23 +135,23 @@ OpenMVS is a comprehensive photogrammetry library implementing a complete pipeli
   - `InitDepthMap()`: projects SFM sparse points to initialize depth range
   - `nEstimationGeometricIters`: geometry-consistent iteration using neighbor depth maps
 - **Key Data:** `DepthData` — `ViewDataArr images`, `DepthMap depthMap`, `NormalMap normalMap`, `ConfidenceMap confMap`, `float dMin/dMax`
-- **GPU Support:** No (CPU only; GPU variant is PatchMatchCUDA)
+- **GPU Support:** No (CPU only; GPU variants below)
 - **Threading:** 2 worker threads via EventQueue
 - **Dependencies:** OpenCV, Common
 
-### PatchMatch CUDA (GPU Depth Estimation)
+### PatchMatch CUDA, Metal and OpenCL (GPU Depth Estimation)
 
-- **Files:** `libs/MVS/PatchMatchCUDA.h`, `libs/MVS/PatchMatchCUDA.cpp`, `libs/MVS/PatchMatchCUDA.cu`, `libs/MVS/PatchMatchCUDA.inl`
+- **Files:** `libs/MVS/PatchMatchGPU.h` (common interface), `libs/MVS/PatchMatchCUDA.{h,inl,cpp,cu}`, `libs/MVS/PatchMatchMetal.{h,mm,metal}`, `libs/MVS/PatchMatchCL.{h,cpp,cl}`
 - **Algorithms:**
   - GPU-parallel random initialization
   - Checkerboard (red-black) propagation pattern
   - Multi-hypothesis depth/normal candidates per pixel
   - `lowDepths` prior mechanism (blend depth-prior cost in textureless regions)
   - AMHMVS algorithm
-  - Requires CUDA compute capability 5.0+
-- **GPU Support:** Yes (CUDA required)
-- **Threading:** GPU parallelism; configurable `desiredDeviceID`
-- **Dependencies:** CUDA Toolkit, Common
+  - Requires CUDA compute capability 5.0+, or HIP, Metal or OpenCL 1.2 (pinhole cameras only)
+- **GPU Support:** Yes (required)
+- **Threading:** GPU parallelism; up to `--gpu-workers` depth-maps at a time on the GPU selected by `--device`
+- **Dependencies:** CUDA Toolkit, ROCm, Metal or OpenCL, Common
 
 ### Semi-Global Matcher
 

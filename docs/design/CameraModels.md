@@ -73,7 +73,8 @@ own state and call the models. The depth-map algorithms built on the models are 
   hand mirror of `CameraModels.h` and `DepthGeometry.h` (with the pinhole closed forms of
   `InterpolatePlaneDepth` and `NormalFromDepthGradient`), covered by a unit test that evaluates the
   mirror against the C++ models (`SphericalPatchMatch.md`, Metal estimator); its `Camera` holds the
-  same four fields and `AsPinhole`/`AsSpherical` build the models.
+  same four fields and `AsPinhole`/`AsSpherical` build the models. OpenCL C can not either:
+  `libs/MVS/CameraModelsCL.cl` mirrors the pinhole model for the OpenCL kernels (`OpenCLModelMathTest`).
 
 ### Resampling (`libs/Math/Camera/CameraUndistort.h/.cpp`)
 
@@ -130,7 +131,7 @@ own state and call the models. The depth-map algorithms built on the models are 
   `UndistortedK(lens.K, lens.distortion, lens.size)` (alpha 0.6). `Image::ReadPixels` remaps the image
   through `GetCameraUndistortMaps` before any resize, `Image::LoadMask` remaps a mask with nearest
   sampling, and `DepthEstimatorBase::ImportIgnoreMask` ANDs the validity mask into the ignore mask
-  (CPU, CUDA and Metal densify). Observations are undistorted into `K'` on load and distorted back on
+  (CPU and GPU densify). Observations are undistorted into `K'` on load and distorted back on
   save, and the camera is saved as it was read. A spherical camera is loaded only with the angular `K`
   of its image size. `Scene::LoadDMAP` gives a standalone `.dmap` the camera model of its `SPHERICAL` flag.
 - The native boost archive carries the observations (`PointCloud::pointObservations`) and the model and

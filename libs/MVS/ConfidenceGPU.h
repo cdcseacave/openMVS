@@ -2,7 +2,7 @@
  * ConfidenceGPU.h
  *
  * Backend-neutral host descriptors of the GPU confidence recalibration (the CUDA launchers of
- * ConfidenceCUDA.h and the Metal PatchMatch of PatchMatchMetal.h): the neighbor views a reference
+ * ConfidenceCUDA.h, and the PatchMatch of PatchMatchMetal.h and PatchMatchCL.h): the neighbor views a reference
  * confirms its depths against, and the request the dispatch layer hands to the estimation for the
  * fused launch. Plain POD/STL types only, so any translation unit can include it.
  */

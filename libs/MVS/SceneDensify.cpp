@@ -34,10 +34,10 @@
 #include "SceneDensify.h"
 #include "PatchMatchCUDA.h"
 #include "PatchMatchMetal.h"
+#include "PatchMatchCL.h"
 #include "DMapCache.h"
 #include "ConfidenceRefine.h"
 #include "ConfidenceGPU.h"
-#include "ConfidenceCUDA.h"
 
 using namespace MVS;
 
@@ -183,14 +183,6 @@ DepthMapsData::DepthMapsData(Scene& _scene)
 	scene(_scene),
 	arrDepthData(_scene.images.GetSize()),
 	imageCache([&images = _scene.images, &platforms = _scene.platforms](IIndex idxImage, cv::Mat& image) { return DecodeImageGray(images[idxImage], platforms, image); })
-	#ifdef _USE_CUDA
-	, pmCUDANextIdx((Thread::safe_t)-1)
-	, pmCUDAEpoch(0)
-	#endif // _USE_CUDA
-	#ifdef _USE_METAL
-	, pmMetalNextIdx((Thread::safe_t)-1)
-	, pmMetalEpoch(0)
-	#endif // _USE_METAL
 {
 } // constructor
 
@@ -225,71 +217,133 @@ size_t DepthMapsData::ComputeImageCacheMemory(const IIndexArr& images) const
 	return maxMemory >= MINF(allImages, allImages / images.size() * 8) ? maxMemory : 0;
 } // ComputeImageCacheMemory
 
-#ifdef _USE_CUDA
-bool DepthMapsData::AllocateCudaPool(unsigned poolSize)
+bool MVS::IsDeviceAvailable(DeviceType type)
 {
-	ASSERT(pmCUDAPool.empty());
-	if (poolSize == 0)
-		poolSize = 1;
-	if (!SEACAVE::CUDA::isEnabled() && SEACAVE::CUDA::initDevices(SEACAVE::CUDA::desiredDeviceIDs) != CUDA_SUCCESS)
-		return false;
-	pmCUDAPool.reserve(poolSize);
-	for (unsigned k = 0; k < poolSize; ++k) {
-		auto pm = std::make_unique<MVS::CUDA::PatchMatch>();
-		pm->Init(false);
-		pmCUDAPool.emplace_back(std::move(pm));
+	switch (type) {
+	#ifdef _USE_CUDA
+	case DeviceType::CUDA:
+		return SEACAVE::CUDA::initDevice(deviceSelection.index);
+	#endif
+	#ifdef _USE_METAL
+	case DeviceType::METAL:
+		return SEACAVE::METAL::isRuntimeAvailable();
+	#endif
+	#ifdef _USE_OPENCL
+	case DeviceType::OPENCL:
+		return CL::IsDeviceAvailable();
+	#endif
+	case DeviceType::CPU:
+		return true;
+	default:
+		return false; // its backend is not in this build
 	}
-	pmCUDANextIdx = (Thread::safe_t)-1;
-	return true;
 }
 
-void DepthMapsData::ReinitCudaPoolForGeom()
+DeviceType MVS::SelectDevice()
 {
-	for (auto& pm : pmCUDAPool) {
-		pm->Release();
-		pm->Init(true);
-	}
-	pmCUDANextIdx = (Thread::safe_t)-1;
-	Thread::safeInc(pmCUDAEpoch);
+	for (const DeviceType type: {DeviceType::CUDA, DeviceType::METAL, DeviceType::OPENCL})
+		if (deviceSelection.Allows(type) && IsDeviceAvailable(type))
+			return type;
+	if (deviceSelection.type != DeviceType::AUTO && deviceSelection.type != DeviceType::CPU)
+		VERBOSE("WARNING: device '%s' is not available, using the CPU", deviceSelection.ToString().c_str());
+	return DeviceType::CPU;
 }
-#endif // _USE_CUDA
+/*----------------------------------------------------------------*/
 
-#ifdef _USE_METAL
-bool DepthMapsData::AllocateMetalPool(unsigned poolSize)
+#ifdef _USE_OPENCL
+// the device buffers that hold any depth-map of the given images with a pinhole reference (the spherical
+// ones are estimated on the CPU); numImages is 0 if there is none
+static CL::Capacity ComputeCLCapacity(const ImageArr& sceneImages, const IIndexArr& images, const DepthDataArr& arrDepthData)
 {
-	ASSERT(pmMetalPool.empty());
-	if (poolSize == 0)
-		poolSize = 1;
-	auto probe = std::make_unique<MVS::METAL::PatchMatch>();
-	if (!probe->IsValid())
+	CL::Capacity capacity;
+	for (IIndex idxImage: images) {
+		const DepthData& depthData = arrDepthData[idxImage];
+		const Image& imageRef = sceneImages[idxImage];
+		if (depthData.neighbors.IsEmpty() || imageRef.IsSpherical())
+			continue;
+		// the neighbors InitViews loads, at the scale it loads them
+		capacity.Extend(CL::Capacity{imageRef.GetSize(), imageRef.GetSize()});
+		const float fMinScore(MAXF(depthData.neighbors.First().score*OPTDENSE::fViewMinScoreRatio, OPTDENSE::fViewMinScore));
+		int numImages(1);
+		for (const ViewScore& neighbor: depthData.neighbors) {
+			if ((OPTDENSE::nNumViews && numImages > (int)OPTDENSE::nNumViews) || neighbor.score < fMinScore)
+				break;
+			const Image& imageTrg = sceneImages[neighbor.ID];
+			capacity.Extend(CL::Capacity{DepthData::ViewData::NeedScaleImage(neighbor.scale) ?
+				Image::ComputeResize(imageTrg.GetSize(), neighbor.scale, imageTrg.IsSpherical()) : imageTrg.GetSize()});
+			++numImages;
+		}
+		capacity.numImages = MAXF(capacity.numImages, numImages);
+	}
+	capacity.bGeomConsistency = OPTDENSE::nEstimationGeometricIters > 0;
+	capacity.bConfidence = capacity.bGeomConsistency && OPTDENSE::bEstimateConfidenceGPU &&
+		(OPTDENSE::nOptimize & (OPTDENSE::ADJUST_CONFIDENCE_AUTO|OPTDENSE::ADJUST_CONFIDENCE)) != 0;
+	return capacity;
+}
+#endif // _USE_OPENCL
+
+// an instance of the GPU PatchMatch on the given device
+static std::unique_ptr<GPUPatchMatch> CreateGPUPatchMatch(DeviceType device)
+{
+	switch (device) {
+	#ifdef _USE_CUDA
+	case DeviceType::CUDA:
+		return std::unique_ptr<GPUPatchMatch>(new MVS::CUDA::PatchMatch);
+	#endif
+	#ifdef _USE_METAL
+	case DeviceType::METAL:
+		return std::unique_ptr<GPUPatchMatch>(new MVS::METAL::PatchMatch);
+	#endif
+	#ifdef _USE_OPENCL
+	case DeviceType::OPENCL:
+		return std::unique_ptr<GPUPatchMatch>(new CL::PatchMatch);
+	#endif
+	default:
+		ASSERT("not a GPU device" == NULL);
+		std::abort();
+	}
+}
+
+// defined below, beside the memory the estimation takes
+static unsigned DenseWorkerPoolSize(DeviceType device, unsigned requested, const ImageArr& sceneImages, const IIndexArr& images, const DepthDataArr& arrDepthData, size_t reservedMemory);
+
+bool DepthMapsData::AllocateGPUPool(const IIndexArr& images, unsigned maxWorkers)
+{
+	ASSERT(maxWorkers > 0 && gpuPool.Empty());
+	device = SelectDevice();
+	if (device == DeviceType::CPU)
 		return false;
-	probe->Init(false);
-	pmMetalPool.reserve(poolSize);
-	pmMetalPool.emplace_back(std::move(probe));
-	for (unsigned k = 1; k < poolSize; ++k) {
-		auto pm = std::make_unique<MVS::METAL::PatchMatch>();
-		// the probe proved the device + pipelines build; an additional instance
-		// failing is unexpected (e.g. resource exhaustion), so stop growing rather
-		// than add an invalid worker that would silently produce empty depth-maps
-		if (!pm->IsValid())
+	const unsigned poolSize(DenseWorkerPoolSize(device, MINF(MAXF(OPTDENSE::nGPUWorkers, 1u), maxWorkers),
+		scene.images, images, arrDepthData, imageCache.GetFreeMemory()));
+	#ifdef _USE_OPENCL
+	const CL::Capacity capacity(device == DeviceType::OPENCL ? ComputeCLCapacity(scene.images, images, arrDepthData) : CL::Capacity());
+	#endif
+	while (gpuPool.Size() < poolSize) {
+		std::unique_ptr<GPUPatchMatch> instance(CreateGPUPatchMatch(device));
+		// once the device ran out of resources, the instances created so far do the work
+		if (!instance->IsValid())
 			break;
-		pm->Init(false);
-		pmMetalPool.emplace_back(std::move(pm));
+		instance->Init(false);
+		#ifdef _USE_OPENCL
+		if (capacity.numImages > 1)
+			static_cast<CL::PatchMatch*>(instance.get())->Reserve(capacity);
+		#endif
+		gpuPool.Add(std::move(instance));
 	}
-	pmMetalNextIdx = (Thread::safe_t)-1;
-	return true;
-}
+	if (gpuPool.Empty()) {
+		VERBOSE("WARNING: the %s depth-map estimation can not start, using the CPU", GetDeviceName(device));
+		device = DeviceType::CPU;
+	}
+	return !gpuPool.Empty();
+} // AllocateGPUPool
 
-void DepthMapsData::ReinitMetalPoolForGeom()
+void DepthMapsData::ReinitGPUPoolForGeom()
 {
-	for (auto& pm : pmMetalPool) {
-		pm->Release();
-		pm->Init(true);
+	for (const auto& instance: gpuPool.GetInstances()) {
+		instance->Release();
+		instance->Init(true);
 	}
-	pmMetalNextIdx = (Thread::safe_t)-1;
-	Thread::safeInc(pmMetalEpoch);
-}
-#endif // _USE_METAL
+} // ReinitGPUPoolForGeom
 /*----------------------------------------------------------------*/
 
 // compute visibility for the reference image (the first image in "images")
@@ -660,7 +714,7 @@ void* STCALL DepthMapsData::EndDepthMapTmp(void* arg)
 		float& conf = estimator.confMap0(x);
 		// check if the score is good enough
 		// and that the cross-estimates is close enough to the current estimate
-		if (depth <= 0 || conf >= OPTDENSE::fNCCThresholdKeep) {
+		if (depth <= 0 || conf >= estimator.fNCCThresholdKeep) {
 			conf = 0;
 			depth = 0;
 			estimator.normalMap0(x) = Normal::ZERO;
@@ -741,7 +795,7 @@ DepthData DepthMapsData::ScaleDepthData(const DepthData& inputDeptData, float sc
 // In order to ensure some smoothness while locally estimating each pixel, a bonus is added to the NCC score if the estimate for this pixel is close to the estimates for the neighbor pixels.
 // Optionally, the occluded pixels can be detected by extending the described iterations to the target image and removing the estimates that do not have similar values in both views.
 // - nGeometricIter: current geometric-consistent estimation iteration (-1 - normal patch-match)
-// single-precision parameter snapshot, shared by the CPU sweep and the CUDA kernel; epsConf is the
+// single-precision parameter snapshot, shared by the CPU sweep and the GPU kernels; epsConf is the
 // half-width of the soft GATE-4 smoothstep around minConfidence (MAXF guards fNCCThresholdKeep==1)
 static ConfRefine::Params MakeConfRefineParams()
 {
@@ -751,7 +805,6 @@ static ConfRefine::Params MakeConfRefineParams()
 	p.epsConf = MAXF(0.5f*p.minConfidence, 1e-6f);
 	return p;
 }
-#if defined(_USE_CUDA) || defined(_USE_METAL)
 // defined alongside AdjustConfidenceGPU below
 static bool MakeConfAdjustRequest(const DepthData& depthDataRef, ConfAdjustRequest& request);
 
@@ -765,37 +818,16 @@ static bool IsFusedConfidenceIteration(int nGeometricIter)
 		(OPTDENSE::nOptimize & OPTDENSE::OPTIMIZE) == 0 &&
 		OPTDENSE::bEstimateConfidenceGPU;
 }
-#endif // _USE_CUDA || _USE_METAL
 
 bool DepthMapsData::HasGPUConfidence() const
 {
-	if (!OPTDENSE::bEstimateConfidenceGPU)
-		return false;
-	#ifdef _USE_CUDA
-	if (!pmCUDAPool.empty())
-		return true;
-	#endif
-	#ifdef _USE_METAL
-	if (!pmMetalPool.empty())
-		return true;
-	#endif
-	return false;
+	return OPTDENSE::bEstimateConfidenceGPU && !gpuPool.Empty();
 }
 
 bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 {
-	#ifdef _USE_CUDA
-	if (!pmCUDAPool.empty()) {
-		// claim a pool slot for this worker thread; epoch invalidates the claim
-		// across phase boundaries so re-used OS threads pick a fresh slot. also
-		// re-claim when a thread reused across DepthMapsData instances holds a slot
-		// now out of range for a smaller pool (epochs can collide at the value 0)
-		static thread_local int s_slot = -1;
-		static thread_local Thread::safe_t s_epoch = (Thread::safe_t)-1;
-		if (!ISINSIDE(s_slot, 0, (int)pmCUDAPool.size()) || s_epoch != pmCUDAEpoch) {
-			s_slot = (int)(Thread::safeInc(pmCUDANextIdx) % (Thread::safe_t)pmCUDAPool.size());
-			s_epoch = pmCUDAEpoch;
-		}
+	std::unique_lock<std::mutex> lockCPUFallback(mtxCPUFallback, std::defer_lock);
+	if (!gpuPool.Empty()) {
 		DepthData& depthData(arrDepthData[idxImage]);
 		// resident-buffer reuse: on the last geometric-consistency iteration run the
 		// confidence recalibration fused into the estimation itself, reusing the device-resident
@@ -806,38 +838,15 @@ bool DepthMapsData::EstimateDepthMap(IIndex idxImage, int nGeometricIter)
 		ConfAdjustRequest confRequest;
 		ConfAdjustRequest* const pConfRequest(IsFusedConfidenceIteration(nGeometricIter) &&
 			MakeConfAdjustRequest(depthData, confRequest) ? &confRequest : NULL);
-		pmCUDAPool[s_slot]->EstimateDepthMap(scene.platforms, depthData, pConfRequest);
-		if (pConfRequest)
-			depthData.bConfAdjusted = confRequest.done;
-		return true;
-	}
-	#endif // _USE_CUDA
-
-	#ifdef _USE_METAL
-	if (!pmMetalPool.empty()) {
-		// runs both photometric (nGeometricIter < 0) and geometric-consistency passes;
-		// the pool's bGeomConsistency state (Init/ReinitMetalPoolForGeom) selects the mode
-		static thread_local int s_slotM = -1;
-		static thread_local Thread::safe_t s_epochM = (Thread::safe_t)-1;
-		// re-claim a slot when uninitialized, after a phase boundary (epoch bump), or
-		// when a thread reused across DepthMapsData instances holds a slot that is now
-		// out of range for a smaller pool (epochs can collide at the initial value 0)
-		if (!ISINSIDE(s_slotM, 0, (int)pmMetalPool.size()) || s_epochM != pmMetalEpoch) {
-			s_slotM = (int)(Thread::safeInc(pmMetalNextIdx) % (Thread::safe_t)pmMetalPool.size());
-			s_epochM = pmMetalEpoch;
+		// the lease ends with the condition: the GPU serves the other workers during a CPU fallback
+		if (gpuPool.Acquire()->EstimateDepthMap(scene.platforms, depthData, pConfRequest)) {
+			if (pConfRequest)
+				depthData.bConfAdjusted = confRequest.done;
+			return true;
 		}
-		// the fused confidence recalibration, as for CUDA above
-		DepthData& depthData(arrDepthData[idxImage]);
-		ConfAdjustRequest confRequest;
-		ConfAdjustRequest* const pConfRequest(IsFusedConfidenceIteration(nGeometricIter) &&
-			MakeConfAdjustRequest(depthData, confRequest) ? &confRequest : NULL);
-		pmMetalPool[s_slotM]->EstimateDepthMap(scene.platforms, depthData, pConfRequest);
-		if (pConfRequest)
-			depthData.bConfAdjusted = confRequest.done;
-		return true;
+		++numCPUFallbacks;
+		lockCPUFallback.lock();
 	}
-	#endif // _USE_METAL
-
 	if (arrDepthData[idxImage].GetView().IsSpherical())
 		return EstimateDepthMapCPU<Spherical>(idxImage, nGeometricIter);
 	return EstimateDepthMapCPU<Pinhole>(idxImage, nGeometricIter);
@@ -997,13 +1006,11 @@ bool DepthMapsData::EstimateDepthMapCPU(IIndex idxImage, int nGeometricIter)
 	DepthData& depthData(fullResDepthData);
 	// remove all estimates with too big score and invert confidence map
 	{
-		const float fNCCThresholdKeep(OPTDENSE::fNCCThresholdKeep);
-		if (nGeometricIter < 0 && OPTDENSE::nEstimationGeometricIters)
-			OPTDENSE::fNCCThresholdKeep *= 1.2f;
+		const float fNCCThresholdKeep(DepthEstimator::GetThresholdKeepCost(0, 0, nGeometricIter >= 0));
 		// create working threads
 		idxPixel = -1;
 		ASSERT(estimators.empty());
-		while (estimators.size() < nMaxThreads)
+		while (estimators.size() < nMaxThreads) {
 			estimators.emplace_back(0, depthData, idxPixel, pending.get(),
 				#if DENSE_NCC == DENSE_NCC_WEIGHTED
 				weightMap0,
@@ -1011,6 +1018,8 @@ bool DepthMapsData::EstimateDepthMapCPU(IIndex idxImage, int nGeometricIter)
 				imageSum0,
 				#endif
 				coords);
+			estimators.Last().fNCCThresholdKeep = fNCCThresholdKeep;
+		}
 		ASSERT(estimators.size() == threads.size()+1);
 		FOREACH(i, threads)
 			threads[i].start(EndDepthMapTmp<DepthEstimator>, &estimators[i]);
@@ -1019,7 +1028,6 @@ bool DepthMapsData::EstimateDepthMapCPU(IIndex idxImage, int nGeometricIter)
 		FOREACHPTR(pThread, threads)
 			pThread->join();
 		estimators.clear();
-		OPTDENSE::fNCCThresholdKeep = fNCCThresholdKeep;
 	}
 
 	DEBUG_EXTRA("Depth-map for image %3u %s: %dx%d (%s)", depthData.images.front().GetID(),
@@ -1418,12 +1426,12 @@ const ConfidenceMap& DepthMapsData::GetIntraMapPrior(DepthData& depthData, bool 
 // (CONF_FLOOR) of its photometric confidence instead of zero, limiting that erosion.
 //
 // COST: O(pixels x neighbors), a single lookup per neighbor -- no full neighbor-map reprojection
-// and no extra full-resolution maps in RAM (unlike the removed Merrell-style implementation).
+// and no extra full-resolution maps in RAM.
 //
 // HOW IT RUNS (resolved in Scene::ComputeDepthMaps, see ADJUST_CONFIDENCE_AUTO):
-// * FUSED (the default whenever CUDA estimates the depth-maps): the recalibration runs on the GPU
+// * FUSED (the default whenever a GPU estimates the depth-maps): the recalibration runs on the GPU
 //   inside the last geometric-consistency iteration itself, off the already-resident device
-//   buffers (~3ms/map, see ConfidenceCUDA.cu); the EVT_SAVEDEPTHMAP epilogue (GPU re-upload,
+//   buffers (~3ms/map on CUDA); the EVT_SAVEDEPTHMAP epilogue (GPU re-upload,
 //   then this CPU sweep) is only its error fallback.
 // * STANDALONE (--postprocess-dmaps 8): this sweep runs as its own phase over up to nMaxThreads
 //   CPU workers -- the path for CPU estimation, where an in-estimation epilogue would bottleneck
@@ -1609,7 +1617,6 @@ bool DepthMapsData::AdjustConfidence(DepthData& depthDataRef)
 } // AdjustConfidence (integrated)
 /*----------------------------------------------------------------*/
 
-#if defined(_USE_CUDA) || defined(_USE_METAL)
 // Build the per-neighbor fused projection transforms + host map pointers consumed by the GPU
 // confidence launchers, from this reference's private depthDataRef.images[] (the raw
 // previous-iteration snapshots loaded by InitViews' loadDepthMaps==2 -- the raw-neighbor-conf
@@ -1663,12 +1670,11 @@ static bool MakeConfAdjustRequest(const DepthData& depthDataRef, ConfAdjustReque
 	request.params = MakeConfRefineParams();
 	return true;
 }
-#endif // _USE_CUDA || _USE_METAL
 
 // GPU counterpart of the integrated AdjustConfidence(DepthData&) above -- the SAME neighbor
 // build (this reference's private depthDataRef.images[] loaded by InitViews' loadDepthMaps==2), but
-// the per-pixel intra-map prior + one-hop confirmation sweep run on the estimating GPU (CUDA:
-// ConfidenceCUDA.cu's RunConfidenceCUDA, Metal: ConfidenceMetal.metal) instead of the CPU
+// the per-pixel intra-map prior + one-hop confirmation sweep run on the estimating GPU
+// (ConfidenceCUDA.cu, ConfidenceMetal.metal or ConfidenceCL.cl) instead of the CPU
 // AdjustConfidenceSweep. The neighbor depth/normal/conf are already resident in host memory from
 // this iteration's geometric-consistency scoring, so this costs no extra disk read; the launcher
 // uploads them, runs the two kernels, and returns the recalibrated confidence, written to
@@ -1680,7 +1686,6 @@ bool DepthMapsData::AdjustConfidenceGPU(DepthData& depthDataRef)
 {
 	ASSERT(HasGPUConfidence());
 	ASSERT(depthDataRef.IsValid() && !depthDataRef.IsEmpty());
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
 	const DepthMap& depthMapRef = depthDataRef.depthMap;
 	const NormalMap& normalMapRef = depthDataRef.normalMap;
 	const ConfidenceMap& confMapRef = depthDataRef.confMap;
@@ -1698,26 +1703,7 @@ bool DepthMapsData::AdjustConfidenceGPU(DepthData& depthDataRef)
 		request.refTrig.resize(W + H);
 		ComputeSphericalTrig(depthDataRef.GetView().camera.Model<Spherical<double>>(), depthMapRef.size(), request.refTrig.data(), request.refTrig.data() + W);
 	}
-	#ifdef _USE_CUDA
-	if (!pmCUDAPool.empty()) {
-		ConfidenceMap newConfMap(depthMapRef.size());
-		if (!MVS::CUDA::RunConfidenceCUDA(W, H,
-				depthMapRef.ptr<float>(), normalMapRef.empty() ? NULL : normalMapRef.ptr<float>(), confMapRef.ptr<float>(),
-				request.fx, request.fy, request.cx, request.cy, request.refTrig.empty() ? NULL : request.refTrig.front().data(),
-				request.neighbors.data(), (int)request.neighbors.size(), request.params,
-				newConfMap.ptr<float>()))
-			return false;
-		depthDataRef.confMap = std::move(newConfMap);
-		return true;
-	}
-	#endif
-	#ifdef _USE_METAL
-	// any instance of the pool: the kernels share nothing with the estimations it runs meanwhile
-	if (!pmMetalPool.empty())
-		return pmMetalPool.front()->AdjustConfidence(depthDataRef, request);
-	#endif
-	#endif // _USE_CUDA || _USE_METAL
-	return false;
+	return gpuPool.Acquire()->AdjustConfidence(depthDataRef, request);
 } // AdjustConfidenceGPU
 /*----------------------------------------------------------------*/
 
@@ -1748,7 +1734,7 @@ static bool AdjustConfidenceSweep(DepthMapsData& depthMapsData, DepthData& depth
 	const ConfidenceMap& confMapRef = depthDataRef.confMap;
 	const bool bHasRefNormal(!normalMapRef.empty());
 
-	// the parameter snapshot the CUDA kernel receives, and the same gate/posterior helpers, so CPU and
+	// the parameter snapshot the GPU kernels receive, and the same gate/posterior helpers, so CPU and
 	// GPU evaluate the identical closed form; the confirmation tolerances are the calibrated
 	// ConfRefine constants (see CONFIRM_DEPTH), NOT fusion's clustering thresholds
 	const ConfRefine::Params crp(MakeConfRefineParams());
@@ -3085,11 +3071,11 @@ bool Scene::DenseReconstruction(int nFusionMode, bool bCrop2ROI, float fBorderRO
 // - the reference depth, normal, confidence and views maps
 // and, once per worker, the backend staging buffers mirroring the images, the
 // neighbor depth-maps and the packed depth+normal estimates
-unsigned DenseWorkerPoolSize(unsigned requested, unsigned maxWorkers,
+static unsigned DenseWorkerPoolSize(DeviceType device, unsigned requested,
 	const ImageArr& sceneImages, const IIndexArr& images, const DepthDataArr& arrDepthData,
 	size_t reservedMemory)
 {
-	ASSERT(requested > 0 && maxWorkers > 0);
+	ASSERT(device != DeviceType::CPU && requested > 0);
 	size_t area(0);
 	IIndex numViews(0);
 	for (IIndex idxImage: images) {
@@ -3103,7 +3089,7 @@ unsigned DenseWorkerPoolSize(unsigned requested, unsigned maxWorkers,
 			depthData.neighbors.GetSize()) + 1);
 	}
 	if (area == 0 || numViews < 2)
-		return MINF(requested, maxWorkers);
+		return requested;
 	const size_t sizeEstimate(4*sizeof(float)); // packed depth+normal, as the backends stage it
 	const size_t hostImages(numViews * area * sizeof(float));
 	const size_t hostDepthMaps((numViews - 1) * area * sizeof(float));
@@ -3117,31 +3103,39 @@ unsigned DenseWorkerPoolSize(unsigned requested, unsigned maxWorkers,
 	const Util::MemoryInfo memInfo(Util::GetMemoryInfo());
 	const size_t safetyMemory(ComputeSafetyMemory(memInfo) + reservedMemory);
 	const size_t freeMemory(memInfo.freePhysical > safetyMemory ? memInfo.freePhysical - safetyMemory : 0);
-	unsigned poolSize(MINF(requested, maxWorkers));
-	const unsigned hostWorkers(MAXF((unsigned)(freeMemory / hostWorker), 1u));
-	if (hostWorkers < poolSize) {
-		VERBOSE("Depth-map estimation limited to %u workers (%u requested): %.1fGB free, %.1fGB needed per worker",
-			hostWorkers, poolSize, (double)freeMemory/(1024*1024*1024), (double)hostWorker/(1024*1024*1024));
-		poolSize = hostWorkers;
-	}
+	unsigned poolSize(requested);
+	const auto limitWorkers([&poolSize](size_t freeMemory, size_t workerMemory, LPCTSTR memory) {
+		const unsigned numWorkers(MAXF((unsigned)(freeMemory / workerMemory), 1u));
+		if (numWorkers >= poolSize)
+			return;
+		VERBOSE("Depth-map estimation limited to %u workers (%u requested): %.1fGB of %s memory available, %.1fGB needed per worker",
+			numWorkers, poolSize, (double)freeMemory/(1024*1024*1024), memory, (double)workerMemory/(1024*1024*1024));
+		poolSize = numWorkers;
+	});
+	limitWorkers(freeMemory, hostWorker, _T("host"));
+	[[maybe_unused]] size_t freeDevice(0), totalDevice(0);
 	#ifdef _USE_CUDA
 	// same for the device: each worker owns the image and depth textures, the
 	// depth+normal estimates, their costs, the selected views and the RNG states
-	size_t freeDevice(0), totalDevice(0);
-	if (cudaMemGetInfo(&freeDevice, &totalDevice) == cudaSuccess) {
+	if (device == DeviceType::CUDA && cudaMemGetInfo(&freeDevice, &totalDevice) == cudaSuccess) {
 		const size_t deviceWorker(area * (
 			numViews * sizeof(float)/*image arrays*/ +
 			(numViews - 1) * sizeof(float)/*depth arrays*/ +
 			sizeEstimate/*estimates*/ + sizeof(float)/*costs*/ +
 			sizeof(unsigned)/*selected views*/ + sizeof(curandState)));
-		const unsigned deviceWorkers(MAXF((unsigned)(freeDevice * 4 / 5 / deviceWorker), 1u));
-		if (deviceWorkers < poolSize) {
-			VERBOSE("Depth-map estimation limited to %u workers (%u requested): %.1fGB free on device, %.1fGB needed per worker",
-				deviceWorkers, poolSize, (double)freeDevice/(1024*1024*1024), (double)deviceWorker/(1024*1024*1024));
-			poolSize = deviceWorkers;
+		limitWorkers(freeDevice * 4 / 5, deviceWorker, _T("device"));
+	}
+	#endif
+	#ifdef _USE_OPENCL
+	// same for the device, less a margin for the driver
+	if (device == DeviceType::OPENCL) {
+		const CL::Capacity capacity(ComputeCLCapacity(sceneImages, images, arrDepthData));
+		if (capacity.numImages > 1 && CL::DeviceMemory(freeDevice, totalDevice)) {
+			const size_t deviceMargin(totalDevice / 20 + ((size_t)64 << 20));
+			limitWorkers(freeDevice > deviceMargin ? freeDevice - deviceMargin : 0, capacity.DeviceMemory(), _T("device"));
 		}
 	}
-	#endif // _USE_CUDA
+	#endif
 	return poolSize;
 } // DenseWorkerPoolSize
 /*----------------------------------------------------------------*/
@@ -3380,42 +3374,23 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 				imageCache.GetMaxMemory()/1024/1024, allImagesMemory/1024/1024, TD_TIMER_GET_FMT().c_str());
 	}
 
-	#if defined(_USE_CUDA) || defined(_USE_METAL)
-	// One PatchMatch instance per worker thread; host-side prep (image upload,
-	// depth-prior packing, result unpack) parallelizes across the worker pool while
-	// the backend serializes the kernel launches as needed (CUDA via the cudaEvent_t
-	// chain). The GPU backend (CUDA on Windows/Linux, Metal on Apple) is selected by
-	// the shared --gpu-device param (-1 GPU, -2/cpu/empty CPU).
-	if (!SEACAVE::CUDA::isCpuRequested(SEACAVE::CUDA::desiredDeviceIDs) && data.nFusionMode >= 0) {
-		const unsigned poolSize = (nMaxThreads > 1)
-			? DenseWorkerPoolSize(MAXF(OPTDENSE::nPatchMatchCUDAInstances, 1u), nMaxThreads, images, data.images, data.depthMaps.arrDepthData, data.depthMaps.imageCache.GetFreeMemory())
-			: 1u;
-		#ifdef _USE_CUDA
-		const bool bAllocatedPool = data.depthMaps.AllocateCudaPool(poolSize);
-		if (!bAllocatedPool)
-			VERBOSE("WARNING: no usable CUDA device; using CPU depth-map estimation");
-		#else
-		const bool bAllocatedPool = SEACAVE::METAL::isRuntimeAvailable() && data.depthMaps.AllocateMetalPool(poolSize);
-		if (!bAllocatedPool)
-			VERBOSE("WARNING: Metal runtime health check failed; using CPU depth-map estimation");
-		#endif
-		if (bAllocatedPool) {
-			// raise the in-flight semaphore so all pool workers can run
-			// EstimateDepthMap concurrently
-			data.sem.Clear(poolSize);
-			data.nDenseWorkers = poolSize;
-			#ifdef _USE_CUDA
-			VERBOSE("Using CUDA compute backend for depth-map estimation (%u workers)", poolSize);
-			#else
-			VERBOSE("Using Metal compute backend for depth-map estimation (%u workers)", poolSize);
-			#endif
+	// estimate the depth-maps on the device selected by --device
+	if (data.nFusionMode >= 0) {
+		if (data.depthMaps.AllocateGPUPool(data.images, nMaxThreads)) {
+			// one estimation per instance at a time, and one more host thread to load and save the views
+			// meanwhile (accounted for by DenseWorkerPoolSize: two DepthData per worker)
+			const unsigned numWorkers(data.depthMaps.gpuPool.Size());
+			data.sem.Clear(numWorkers);
+			data.nDenseWorkers = nMaxThreads > 1 ? numWorkers + 1 : 1;
+			VERBOSE("Estimating the depth-maps on %s (%u workers)", GetDeviceName(data.depthMaps.device), numWorkers);
+		} else {
+			VERBOSE("Estimating the depth-maps on the CPU");
 		}
 	}
-	#endif // _USE_CUDA || _USE_METAL
 
 	// resolve the ADJUST_CONFIDENCE_AUTO default now that the estimation backend is known: the
 	// confidence recalibration is enabled by default only when it is nearly free, i.e. when a GPU
-	// (CUDA or Metal) estimates the depth-maps and the sweep runs fused into the last geometric-
+	// (CUDA, Metal, or OpenCL) estimates the depth-maps and the sweep runs fused into the last geometric-
 	// consistency iteration off the already-resident device buffers. Anywhere else (CPU estimation,
 	// GPU build without a usable device, geometric iterations disabled, or bEstimateConfidenceGPU forced off)
 	// it would cost a separate full-resolution sweep, so the default is OFF and the user opts in with
@@ -3436,71 +3411,49 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 			bCheapConfidence ? "enabled" : "disabled", bCheapConfidence ? "GPU" : "CPU");
 	}
 
-	// initialize the queue of images to be processed
+	// the depth-maps are optimized only by the last pass
 	const int nOptimize(OPTDENSE::nOptimize);
 	if (OPTDENSE::nEstimationGeometricIters && data.nFusionMode >= 0)
 		OPTDENSE::nOptimize = 0;
-	data.idxImage = 0;
-	data.nClosing = 0;
-	ASSERT(data.events.IsEmpty());
-	data.events.AddEvent(new EVTProcessImage(0));
-	// start working threads
-	data.progress = new Util::Progress("Estimated depth-maps", data.images.GetSize());
-	GET_LOGCONSOLE().Pause();
-	if (nMaxThreads > 1) {
-		// data.nDenseWorkers is set to the CUDA pool size (or kept at the
-		// constructor default of 2 for the CPU path) before we get here.
-		cList<SEACAVE::Thread> threads(data.nDenseWorkers);
-		FOREACHPTR(pThread, threads)
-			pThread->start(DenseReconstructionEstimateTmp, (void*)&data);
-		FOREACHPTR(pThread, threads)
-			pThread->join();
-	} else {
-		// single-thread execution
-		DenseReconstructionEstimate((void*)&data);
-	}
-	GET_LOGCONSOLE().Play();
-	// the balanced shutdown leaves the queue empty on success; anything left is a
-	// genuine worker failure (e.g. a propagated EVTFail)
-	if (!data.events.IsEmpty())
+	// estimate all the depth-maps once; returns false on failure
+	const auto estimateDepthMaps([&](LPCTSTR name) {
+		data.idxImage = 0;
+		data.nClosing = 0;
+		ASSERT(data.events.IsEmpty());
+		data.events.AddEvent(new EVTProcessImage(0));
+		data.progress = new Util::Progress(name, data.images.GetSize());
+		GET_LOGCONSOLE().Pause();
+		if (nMaxThreads > 1) {
+			// data.nDenseWorkers follows the GPU pool size, or is the constructor default of 2 for the CPU
+			cList<SEACAVE::Thread> threads(data.nDenseWorkers);
+			FOREACHPTR(pThread, threads)
+				pThread->start(DenseReconstructionEstimateTmp, (void*)&data);
+			FOREACHPTR(pThread, threads)
+				pThread->join();
+		} else {
+			// single-thread execution
+			DenseReconstructionEstimate((void*)&data);
+		}
+		GET_LOGCONSOLE().Play();
+		// the balanced shutdown leaves the queue empty on success; anything left is a
+		// genuine worker failure (e.g. a propagated EVTFail)
+		if (!data.events.IsEmpty())
+			return false;
+		data.progress.Release();
+		return true;
+	});
+	if (!estimateDepthMaps("Estimated depth-maps"))
 		return false;
-	data.progress.Release();
 
 	if (data.nFusionMode >= 0) {
-		#ifdef _USE_CUDA
-		if (!data.depthMaps.pmCUDAPool.empty() && OPTDENSE::nEstimationGeometricIters)
-			data.depthMaps.ReinitCudaPoolForGeom();
-		#endif // _USE_CUDA
-		#ifdef _USE_METAL
-		if (!data.depthMaps.pmMetalPool.empty() && OPTDENSE::nEstimationGeometricIters)
-			data.depthMaps.ReinitMetalPoolForGeom();
-		#endif // _USE_METAL
+		if (OPTDENSE::nEstimationGeometricIters)
+			data.depthMaps.ReinitGPUPoolForGeom();
 		while (++data.nEstimationGeometricIter < (int)OPTDENSE::nEstimationGeometricIters) {
 			// initialize the queue of images to be geometric processed
 			if (data.nEstimationGeometricIter+1 == (int)OPTDENSE::nEstimationGeometricIters)
 				OPTDENSE::nOptimize = nOptimize;
-			data.idxImage = 0;
-			data.nClosing = 0;
-			ASSERT(data.events.IsEmpty());
-			data.events.AddEvent(new EVTProcessImage(0));
-			// start working threads
-			data.progress = new Util::Progress("Geometric-consistent estimated depth-maps", data.images.GetSize());
-			GET_LOGCONSOLE().Pause();
-			if (nMaxThreads > 1) {
-				// same worker count as the depth-map phase
-				cList<SEACAVE::Thread> threads(data.nDenseWorkers);
-				FOREACHPTR(pThread, threads)
-					pThread->start(DenseReconstructionEstimateTmp, (void*)&data);
-				FOREACHPTR(pThread, threads)
-					pThread->join();
-			} else {
-				// single-thread execution
-				DenseReconstructionEstimate((void*)&data);
-			}
-			GET_LOGCONSOLE().Play();
-			if (!data.events.IsEmpty())
+			if (!estimateDepthMaps("Geometric-consistent estimated depth-maps"))
 				return false;
-			data.progress.Release();
 			// replace raw depth-maps with the geometric-consistent ones
 			for (IIndex idx: data.images) {
 				const DepthData& depthData(data.depthMaps.arrDepthData[idx]);
@@ -3512,6 +3465,9 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 			}
 		}
 		data.nEstimationGeometricIter = -1;
+		if (data.depthMaps.numCPUFallbacks > 0)
+			VERBOSE("WARNING: %u of the %u depth-map estimations fell back from %s to the CPU",
+				(unsigned)data.depthMaps.numCPUFallbacks, data.images.size()*(1+OPTDENSE::nEstimationGeometricIters), GetDeviceName(data.depthMaps.device));
 	}
 	// nothing reads the images any more, so give the memory they occupy back to
 	// the depth-map caches of the filtering and the fusion that follow
@@ -3596,14 +3552,9 @@ bool Scene::ComputeDepthMaps(DenseDepthMapData& data)
 		data.progress.Release();
 		VERBOSE("Confidence-maps adjusted: %u depth-maps (%s)", data.images.GetSize(), TD_TIMER_GET_FMT().c_str());
 	}
-	// the estimation is done: hand the GPU pools' pinned staging and device buffers back before the
+	// the estimation is done: hand the pinned staging and device buffers back before the
 	// fusion budgets its depth-map cache from the free memory
-	#ifdef _USE_CUDA
-	data.depthMaps.pmCUDAPool.clear();
-	#endif
-	#ifdef _USE_METAL
-	data.depthMaps.pmMetalPool.clear();
-	#endif
+	data.depthMaps.gpuPool.Clear();
 	return true;
 } // ComputeDepthMaps
 /*----------------------------------------------------------------*/
