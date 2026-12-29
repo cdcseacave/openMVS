@@ -51,7 +51,7 @@ fi
 
 DEBIAN_FRONTEND=noninteractive apt-get update -yq
 
-DEBIAN_FRONTEND=noninteractive apt-get -yq install build-essential git cmake libpng-dev libjpeg-dev libtiff-dev libglu1-mesa-dev libglew-dev libglfw3-dev && rm -rf /var/lib/apt/lists/*
+DEBIAN_FRONTEND=noninteractive apt-get -yq install build-essential git cmake libpng-dev libjpeg-dev libtiff-dev libglu1-mesa-dev libglew-dev libglfw3-dev
 
 # Eigen
 git clone https://gitlab.com/libeigen/eigen --branch 3.4
@@ -79,12 +79,26 @@ cd cgal_build &&\
 
 
 
+# nanoflann
+DEBIAN_FRONTEND=noninteractive apt-get -yq install libnanoflann-dev
+
+# JPEG-XL, required by the master branch only (not packaged in Ubuntu 22.04)
+if [[ "$MASTER" == "1" ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get -yq install libjxl-dev
+fi
+
 # Python
 DEBIAN_FRONTEND=noninteractive apt-get -yq install python3-dev
+
+# Remove the package lists only after the last install
+rm -rf /var/lib/apt/lists/*
 
 # Build from stable openMVS release or the latest commit from the develop branch
 if [[ "$MASTER" == "1" ]]; then
     git clone https://github.com/cdcseacave/openMVS.git --branch master
+    # the master branch still needs VCGLib
+    git clone https://github.com/cdcseacave/VCG.git vcglib
+    OPENMVS_BUILD_ARG="$OPENMVS_BUILD_ARG -DVCG_ROOT=$PWD/vcglib"
 else
     git clone https://github.com/cdcseacave/openMVS.git --branch develop
 fi
@@ -94,11 +108,13 @@ cd openMVS_build &&\
     cmake . ../openMVS -DCMAKE_BUILD_TYPE=Release $OPENMVS_BUILD_ARG
 
 # Install OpenMVS library
-make -j4 &&\
-    make install &&\
-    cd .. && rm -rf openMVS_build
+make -j4
+make install
+cd .. && rm -rf openMVS_build
 
 # Set permissions such that the output files can be accessed by the current user (optional)
 echo "Setting permissions for user $USER_ID:$GROUP_ID"
+# ubuntu:24.04 ships an "ubuntu" user on 1000:1000, which the host user usually has too
+userdel -r ubuntu 2>/dev/null || true
 addgroup --gid $GROUP_ID user &&\
     adduser --disabled-password --gecos '' --uid $USER_ID --gid $GROUP_ID user
