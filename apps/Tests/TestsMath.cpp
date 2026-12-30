@@ -201,7 +201,7 @@ bool TestTetraFlow()
 			for (const FlowTestEdge& e : g.edges)
 				solver.AddEdge(e.u, e.v, e.capUV, e.capVU);
 		}
-		const double flow = solver.ComputeMaxFlow();
+		const double flow = solver.ComputeMaxFlow(1 + iter % 11); // solved at once or in blocks
 		if (!solver.CheckMaxFlow()) {
 			VERBOSE("error: TetraFlow iteration %d: an augmenting path remains", iter);
 			return false;

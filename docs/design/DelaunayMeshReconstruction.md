@@ -78,6 +78,16 @@ cosine of the angle between the facet's plane and its two incident cells' circum
 `maxCap = FLT_MAX * 1e-4` before `ComputeMaxFlow()`; `IsNodeOnSrcSide` gives the per-cell side,
 after which the solver is released (it is the reconstruction's memory peak).
 
+With more than one thread the graph is solved in blocks of about 256K consecutive cells (at most
+256 blocks), in parallel, and groups of four neighbor blocks are merged and solved again until the
+last pass sees the entire graph. The cells are numbered by the spatially sorted insertion, so the
+blocks are compact and few facets cross them. Only the camera cells are sources, hence a block
+assumes that every arc entering it can supply its full capacity and passes the flow it drew to the
+neighbor block as sink capacity; this changes the cost of every cut by the same amount, so the
+minimum cuts are those of the original graph. Cells on the sink side of a block despite the assumed
+supply are on the sink side of the final cut and are skipped by the later passes. The result
+depends on the number of blocks, not on the number of threads.
+
 ### 2.3 Surface extraction
 
 A face is emitted for every internal facet whose two adjacent cells land on opposite sides of the
