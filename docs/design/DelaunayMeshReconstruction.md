@@ -22,14 +22,22 @@ their own design documents and are out of scope here.
 Points are inserted into a CGAL Delaunay triangulation in spatial-sort order. If
 `distInsert > 0`, a candidate point is merged into the nearest existing vertex instead of inserted
 as its own vertex when, in every one of its views, it projects within `distInsert` pixels of that
-vertex at a similar depth; `distInsert = 0` inserts every point. Each vertex accumulates the union
-of the views that contributed to it (`vert_info_t::InsertViews`); a view's vote weight is 1 unless
+vertex at a similar depth; `distInsert = 0` inserts every point. When built with TBB (`CGAL_LINKED_WITH_TBB`) and running on multiple threads with at least 4096
+points, `distInsert > 0` clouds are ordered by `CGAL::hilbert_sort<CGAL::Parallel_tag>` into
+disjoint 3D spatial chunks and deduplicated in parallel with a two-level spatial hash grid before
+multiscale `CGAL::spatial_sort<CGAL::Parallel_tag>` and concurrent insertion via
+`CGAL::Parallel_tag` and `CGAL::Spatial_lock_grid_3` (`distInsert = 0` runs `spatial_sort` and
+concurrent insertion directly); single-threaded runs and small clouds use the serial incremental
+insertion directly. Each vertex accumulates the union of the views that
+contributed to it (`vert_info_t::InsertViews`); a view's vote weight is 1 unless
 the point cloud carries `pointWeights`, in which case the weight is that view's per-view confidence
 — the `ReconstructMesh` app implements `--constant-weight` by releasing `pointcloud.pointWeights`
 before calling into the library, so the library itself has no such switch.
 
-**Scale.** `medianEdge`, the median length over all finite Delaunay edges, is measured once and
-used two ways:
+**Scale.** `medianEdge`, the median length over all finite Delaunay edges, and (when
+`bAdaptiveSigma` is on) each vertex's local median incident edge length are measured in a single
+parallel pass over `finite_incident_edges_threadsafe` (deduplicating global edges by lower vertex
+index and taking facet counts from Euler's relation). `medianEdge` is used two ways:
 - **Canonical rescale** (`bCanonicalRescale`, `coord_rescale_t`): if `medianEdge` falls outside
   `[2^-10, 2^10]`, the whole triangulation is rescaled in place by a power of two so it lands near
   1. The ray-walk `orientation()` predicate tests an *unnormalized* determinant (grows as edge
@@ -72,11 +80,14 @@ for the 4-regular Delaunay cell graph: one node per cell, `NodeID = uint32_t`, c
 directly into the solver's own node storage (`EdgeCapacity`/`SourceCapacity`/`SinkCapacity`/
 `LinkEdge`), no separate per-cell weight array. Before linking, each internal facet's arc
 capacities get a quality term added on both sides —
-`q = (1 - min(computePlaneSphereAngle(f), computePlaneSphereAngle(mirror(f)))) * kQual`, the
+`q = (1 - min(cos(f), cos(mirror(f)))) * kQual`, the
 cosine of the angle between the facet's plane and its two incident cells' circumscribed spheres, a
-β-skeleton-style regularizer favoring round, well-formed cells. Sink capacities are clamped to
-`maxCap = FLT_MAX * 1e-4` before `ComputeMaxFlow()`; `IsNodeOnSrcSide` gives the per-cell side,
-after which the solver is released (it is the reconstruction's memory peak).
+β-skeleton-style regularizer favoring round, well-formed cells. `FinalizeAndLinkGraphParallel`
+computes each finite cell's circumcenter once in parallel, clamps sink capacities to
+`maxCap = FLT_MAX * 1e-4`, adds the quality weights, and links `TetraFlow` slots in parallel via
+`TetraFlow::SetSlot`. `IsNodeOnSrcSide` gives the per-cell side,
+after which the solver is released (it is the reconstruction's memory peak), and surface extraction
+maps Delaunay vertices to output indices via a flat array indexed by `vert_info_t::idx`.
 
 ### 2.3 Surface extraction
 
