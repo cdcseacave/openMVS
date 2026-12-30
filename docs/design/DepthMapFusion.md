@@ -34,8 +34,13 @@ processes need; the colour images stay resident when they fit in the free memory
 to load (corrupt or truncated) is logged and left out: as a reference it is skipped, as a neighbour it
 is never walked into. For the chosen reference map:
 
-1. **Seeding.** Every pixel is visited once, in raster order, via the `FusePoint` lambda.
-   A pixel with no depth, already consumed by an earlier cluster (`useMask`), or below the confidence
+1. **Seeding.** Rows of the reference map are dispatched across OpenMP worker threads
+   (`schedule(dynamic, 16)`) with thread-local output buffers merged in thread order after each
+   reference map; with `--max-threads 1` a single thread visits every pixel in raster order.
+   A per-view 1-bit-per-pixel atomic mask (`AtomicUseMask`) claims each pixel via `fetch_or` so
+   concurrent clusters cannot share a pixel, while a pre-extracted per-view snapshot (`FastView`)
+   caches the raw map pointers, pinhole projection/rotation matrices and active neighbor list.
+   A pixel with no depth, already consumed by an earlier cluster, or below the confidence
    floor is skipped; otherwise it seeds a new cluster and becomes its reference point and normal. The
    floor follows the scale of the map's confidence: `ConfRefine::FUSE_MIN_CONF` (0.07) on a
    recalibrated map (`DepthData::bConfAdjusted`), the estimation's own `1 − fNCCThresholdKeep` on a
