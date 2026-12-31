@@ -2606,8 +2606,58 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
 {
 	TD_TIMER_STARTD();
 
-	typedef SEACAVE::BitMatrix UseMask;
-	typedef CLISTDEFIDX(UseMask,IIndex) UseMaskArr;
+	// 1-bit-per-pixel atomic visited mask: allows row-parallel fusion across OpenMP threads
+	// without data races while keeping the exact 1-bit memory footprint of BitMatrix
+	struct AtomicUseMask {
+		int width = 0, height = 0;
+		std::unique_ptr<std::atomic<uint32_t>[]> words;
+		bool empty() const { return !words; }
+		void create(const cv::Size& sz) {
+			width = sz.width; height = sz.height;
+			const size_t numWords = ((size_t)width * (size_t)height + 31u) >> 5;
+			words.reset(new std::atomic<uint32_t>[numWords]);
+			for (size_t k = 0; k < numWords; ++k)
+				words[k].store(0u, std::memory_order_relaxed);
+		}
+		inline bool test(const ImageRef& x) const {
+			const size_t idx = (size_t)x.y * (size_t)width + (size_t)x.x;
+			return (words[idx >> 5].load(std::memory_order_relaxed) & (1u << (idx & 31u))) != 0u;
+		}
+		inline bool trySet(const ImageRef& x) {
+			const size_t idx = (size_t)x.y * (size_t)width + (size_t)x.x;
+			const uint32_t bit = 1u << (idx & 31u);
+			return (words[idx >> 5].fetch_or(bit, std::memory_order_relaxed) & bit) == 0u;
+		}
+		inline void unset(const ImageRef& x) {
+			const size_t idx = (size_t)x.y * (size_t)width + (size_t)x.x;
+			words[idx >> 5].fetch_and(~(1u << (idx & 31u)), std::memory_order_relaxed);
+		}
+	};
+	struct FastView {
+		const Depth* depth = NULL;
+		const Normal* normal = NULL;
+		const float* conf = NULL;
+		const Pixel8U* color = NULL;
+		const Camera* pCamera = NULL;
+		int width = 0, height = 0;
+		float minConf = 0.f;
+		float dMin = 0.f, dMax = 0.f;
+		bool isSpherical = false;
+		double P[12];
+		double Rt[9];
+		double C[3];
+		double invFx = 0, invFy = 0, cx = 0, cy = 0;
+		std::vector<IIndex> activeNbrs;
+	};
+	struct MapPixel { IIndex ID; ImageRef x; };
+	struct ThreadFuseOut {
+		std::vector<PointCloud::Point> points;
+		std::vector<PointCloud::ViewArr> pointViews;
+		std::vector<PointCloud::WeightArr> pointWeights;
+		std::vector<PointCloud::Normal> normals;
+		std::vector<PointCloud::Color> colors;
+		size_t nDepths = 0;
+	};
 
 	// fuse all depth-maps, processing the best connected images first
 	const unsigned nMinViewsFuse(MINF(OPTDENSE::nMinViewsFuse, arrDepthData.size()));
@@ -2619,7 +2669,7 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
 	const float maxReprojErrorSq(SQUARE(OPTDENSE::fDepthReprojectionErrorThreshold));
 	const bool bEstimateNormal(true); // always estimate normals as they are needed for the fusion
 	size_t nDepths(0);
-	UseMaskArr arrUseMask(arrDepthData.size());
+	std::vector<AtomicUseMask> arrUseMask(arrDepthData.size());
 	// read once: hand the pixels of a cluster the keep-rule drops back to the pool, so that a later
 	// seed or probe can use what a doomed cluster would otherwise lock away for good; with it off
 	// no member is recorded and every site below is dead
@@ -2643,136 +2693,18 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
 	DMapCache cacheDMaps(arrDepthData, depthDataLoadFlags, cacheSetup.cacheMemory, cacheSetup.pCachedImages, &scene.platforms);
 	unsigned totalNumImageNeighborsInCache = 0, totalNumImagesInCache = 0;
 	BoolArr neighbors(arrDepthData.size());
-	PointCloud::Point refPoint;
-	PointCloud::Normal refNormal;
-	CLISTDEF0IDX(float, unsigned) fusedPoints[3];
-	PointCloud::ViewArr fusedViews;
-	FloatArr fusedWeights;
-	Point3d fusedNormal;
-	Pixel32F fusedColor;
-	// contradiction guard of the keep-rule (see OPTDENSE::nFuseViolationMax): the DISTINCT views that
-	// contradict the point being accumulated -- fusedContraViews see a surface well behind it
-	// (free-space violation) or agree with its depth and reprojection but dispute its normal, the
-	// latter also listed in fusedNormViews. Unlike a view with no usable pixel (out of frame, empty,
-	// low confidence, consumed), both are evidence against the point. Deduplicated because the
-	// flood-fill can re-reach a view through several parents before its useMask is set, and one view
-	// can contradict in both ways through different probes; reset alongside fusedViews
-	PointCloud::ViewArr fusedContraViews, fusedNormViews;
-	// the pixels the cluster currently being accumulated consumed, one entry per join: the list a
-	// DROPPED cluster walks to hand them back (bFuseRecycleDropped). In lockstep with fusedPoints,
-	// hence bounded by nMaxPointsFuse too, and reset alongside fusedViews et al.
-	struct MapPixel { IIndex ID; ImageRef x; };
-	CLISTDEFIDX(MapPixel,IIndex) clusterMembers;
-	const auto FusePoint = [&](IIndex ID, const ImageRef& x, unsigned fuseDepth) -> void {
-		const auto lambda = [&](IIndex ID, const ImageRef& x, unsigned fuseDepth, const auto& FusePointImpl) -> void {
-			const DepthData& depthData = arrDepthData[ID];
-			if (!Image8U::isInside(x, depthData.size))
-				return;
-			// ignore pixel if not estimated
-			ASSERT(depthData.depthMap.size() == depthData.size);
-			const Depth depth = depthData.depthMap(x);
-			if (depth <= Depth(0))
-				return;
-			ASSERT(ISINSIDE(depth, depthData.dMin * 0.95f, depthData.dMax * 1.05f));
-			// ignore pixel if already fused
-			UseMask& useMask = arrUseMask[ID];
-			if (useMask(x))
-				return;
-			// ignore pixel if not confident
-			const float conf(depthData.confMap.empty() ? 1.f : depthData.confMap(x));
-			if (conf < (depthData.bConfAdjusted ? ConfRefine::FUSE_MIN_CONF : minConfidenceRaw))
-				return;
-			const DepthData::ViewData& image = depthData.GetView();
-			const Camera& camera(image.camera);
-			// if the fusion depth is greater than zero, the initial reference pixel
-			// has already been added and we need to check for consistency
-			PointCloud::Normal normal;
-			if (fuseDepth > 0) {
-				// project reference point into current view
-				const auto [pt, depthProj] = camera.ProjectPointP(refPoint);
-				// check if depth agrees with current depth
-				ASSERT(depthProj > Depth(0) || !IsDepthSimilar(depth, depthProj, OPTDENSE::fDepthDiffThreshold));
-				if (!IsDepthSimilar(depth, depthProj, OPTDENSE::fDepthDiffThreshold)) {
-					// free-space violation: this view's OWN depth at x lies well BEHIND the point
-					// (depthProj>0: the point is in front of the view), so its ray passes through it;
-					// same test as the recalibration's, at fusion's own depth tolerance
-					if (depthProj > Depth(0) && depth > depthProj * (1.f + ConfRefine::VIOLATION_MARGIN * OPTDENSE::fDepthDiffThreshold))
-						fusedContraViews.InsertSortUnique(ID);
-					return;
-				}
-				// check reprojection error of the reference point in the current view
-				const Point2f diff(camera.ColumnOffset(pt.x, float(x.x), depthData.size.width), pt.y - float(x.y));
-				if (normSq(diff) > maxReprojErrorSq)
-					return;
-				// check if normals agree
-				normal = image.camera.R.t() * Cast<REAL>(depthData.normalMap(x));
-				ASSERT(ISEQUAL(norm(normal), 1.f, 1e-2f), "Norm = ", norm(normal));
-				if (refNormal.dot(normal) < normalError) {
-					fusedNormViews.InsertSortUnique(ID);
-					fusedContraViews.InsertSortUnique(ID);
-					return;
-				}
-			} else {
-				normal = image.camera.R.t() * Cast<REAL>(depthData.normalMap(x));
-				ASSERT(ISEQUAL(norm(normal), 1.f, 1e-2f), "Norm = ", norm(normal));
-			}
-			// set the current pixel as visited
-			useMask.set(x);
-			if (bRecycleDropped)
-				clusterMembers.push_back(MapPixel{ID, x});
-			// compute 3D location of the current depth
-			const PointCloud::Point X(camera.TransformPointI2W(Point2(REAL(x.x), REAL(x.y)), REAL(depth)));
-			// accumulate statistics for fused point
-			{
-				fusedPoints[0].push_back(X(0));
-				fusedPoints[1].push_back(X(1));
-				fusedPoints[2].push_back(X(2));
-				// persist the plain [0,1] confidence as this view's weight: point positions are medians
-				// (weights are never used to average here), so the stored weight only serves downstream
-				// consumers (Interface Vertex::View::confidence, ReconstructMesh weighted visibility)
-				// which expect a dimensionless, calibrated value at the constant-weight scale (<=1);
-				// pixels merged from the same view are correlated observations of the same surface,
-				// so combine them with max, not a sum (a sum is unbounded and unit-dependent)
-				const auto it(fusedViews.InsertSortUnique(ID));
-				if (it.second)
-					fusedWeights[it.first] = MAXF(fusedWeights[it.first], conf);
-				else
-					fusedWeights.InsertAt(it.first, conf);
-				if (bEstimateNormal)
-					fusedNormal += Cast<double>(normal);
-				if (bEstimateColor && !image.pImageData->image.empty())
-					fusedColor += Cast<float>(image.pImageData->image(x));
-			}
-			// remember the first pixel as the reference.
-			if (fuseDepth == 0) {
-				refPoint = X;
-				refNormal = normal;
-			}
-			// do not traverse the graph infinitely in one branch and
-			// limit the maximum number of pixels fused in one point
-			// to avoid stack overflow
-			if (++fuseDepth >= OPTDENSE::nMaxFuseDepth || fusedPoints[0].size() >= OPTDENSE::nMaxPointsFuse)
-				return;
-			// traverse the neighbors graph by projecting the point into other views
-			for (const ViewScore& neighbor : image.pImageData->neighbors) {
-				const IIndex nextID(neighbor.ID);
-				ASSERT(nextID != ID);
-				if (!neighbors[nextID])
-					continue;
-				const DepthData& nextDepthData = arrDepthData[nextID];
-				const Camera& nextCamera(nextDepthData.GetView().camera);
-				ImageRef nextx;
-				if (!nextCamera.GetPixel(std::get<0>(nextCamera.ProjectPointP(X)), nextDepthData.size, nextx))
-					continue;
-				FusePointImpl(nextID, nextx, fuseDepth, FusePointImpl);
-			}
-		};
-		lambda(ID, x, fuseDepth, lambda);
-	};
+	std::vector<FastView> fastViews(arrDepthData.size());
 	// optional intra-map geometric prior of the reference depth-map (recomputed per image): it grants
 	// fractional "virtual" view/pixel support so that an inlier lying on a locally coherent surface but
 	// confirmed by too few views/pixels is still kept (same prior used by AdjustConfidence); empty when off
 	const bool bUsePrior(OPTDENSE::fFusePriorWeight > 0);
+	#ifdef DENSE_USE_OPENMP
+	const int numThreads = scene.nMaxThreads > 1 ? MAXF(1, (int)MINF((unsigned)omp_get_max_threads(), scene.nMaxThreads)) : 1;
+	#else
+	const int numThreads = 1;
+	#endif
+	std::vector<ThreadFuseOut> threadOuts((size_t)numThreads);
+
 	// loop over each depth-map
 	IIndex numDMapsFused = 0;
 	while (true) {
@@ -2780,7 +2712,7 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
 		// find the best depth-map to fuse next as the one with the most neighbors already in cache
 		const auto [idxImage, numImageNeighborsInCache, numImagesInCache] = FetchBestNextDMapIndex(arrDepthData, cacheDMaps, fusedDMaps);
 		if (idxImage == NO_ID)
-			break; // no more depth-maps to fuse (only invalid depth-maps left)
+			break;
 		totalNumImageNeighborsInCache += numImageNeighborsInCache;
 		totalNumImagesInCache += numImagesInCache;
 		++numDMapsFused;
@@ -2789,7 +2721,7 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
 		DepthData& depthData(arrDepthData[idxImage]); // non-const: GetIntraMapPrior caches into depthData.priorMap
 		ASSERT(depthData.GetView().GetLocalID(scene.images) == idxImage);
 		if (depthData.IsEmpty()) {
-			fusedDMaps[idxImage] = true; // unreadable depth-map file (logged by the cache): nothing to fuse
+			fusedDMaps[idxImage] = true;
 			continue;
 		}
 		cacheDMaps.SkipMemoryCheckIdxImage(idxImage);
@@ -2820,11 +2752,9 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
 			if (depthDataB.IsEmpty())
 				continue;
 			neighbors[neighbor.ID] = true;
-			UseMask& useMask = arrUseMask[neighbor.ID];
-			if (!useMask.empty())
-				continue;
-			useMask.create(depthDataB.depthMap.size());
-			useMask.memset(0);
+			AtomicUseMask& useMask = arrUseMask[neighbor.ID];
+			if (useMask.empty())
+				useMask.create(depthDataB.depthMap.size());
 			if (++numNeighbors >= OPTDENSE::nMaxViewsFuse) {
 				#ifdef DENSE_USE_OPENMP
 				bAbort = true;
@@ -2838,68 +2768,308 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
 		[[maybe_unused]] const Image& imageData = *depthData.images.front().pImageData;
 		ASSERT(&imageData-scene.images.data() == idxImage);
 		ASSERT(depthData.depthMap.size() == depthData.size && imageData.GetSize() == depthData.size);
-		UseMask& useMask = arrUseMask[idxImage];
-		if (useMask.empty()) {
-			useMask.create(depthData.size);
-			useMask.memset(0);
+		AtomicUseMask& useMaskRef = arrUseMask[idxImage];
+		if (useMaskRef.empty())
+			useMaskRef.create(depthData.size);
+
+		// snapshot active views' raw pointers, cameras, and cached neighbor lists once per reference image
+		std::vector<IIndex> activeIDs;
+		activeIDs.reserve(numNeighbors + 1);
+		activeIDs.push_back(idxImage);
+		for (const ViewScore& neighbor: depthData.neighbors)
+			if (neighbors[neighbor.ID])
+				activeIDs.push_back(neighbor.ID);
+		for (IIndex id: activeIDs) {
+			const DepthData& dd = arrDepthData[id];
+			ASSERT(!dd.IsEmpty() && dd.depthMap.isContinuous() && dd.normalMap.isContinuous());
+			const DepthData::ViewData& vd = dd.GetView();
+			const Camera& cam = vd.camera;
+			FastView& fv = fastViews[id];
+			fv.depth = dd.depthMap.ptr<Depth>();
+			fv.normal = dd.normalMap.ptr<Normal>();
+			fv.conf = dd.confMap.empty() ? NULL : dd.confMap.ptr<float>();
+			fv.color = (bEstimateColor && !vd.pImageData->image.empty()) ? vd.pImageData->image.ptr<Pixel8U>() : NULL;
+			fv.pCamera = &cam;
+			fv.width = dd.size.width;
+			fv.height = dd.size.height;
+			fv.minConf = dd.bConfAdjusted ? ConfRefine::FUSE_MIN_CONF : minConfidenceRaw;
+			fv.dMin = dd.dMin * 0.95f;
+			fv.dMax = dd.dMax * 1.05f;
+			fv.isSpherical = cam.IsSpherical();
+			if (!fv.isSpherical) {
+				memcpy(fv.P, cam.P.val, sizeof(fv.P));
+				fv.invFx = 1.0 / (double)cam.K(0, 0);
+				fv.invFy = 1.0 / (double)cam.K(1, 1);
+				fv.cx = (double)cam.K(0, 2);
+				fv.cy = (double)cam.K(1, 2);
+			}
+			for (int r = 0; r < 3; ++r)
+				for (int c = 0; c < 3; ++c)
+					fv.Rt[r * 3 + c] = (double)cam.R(c, r);
+			fv.C[0] = (double)cam.C.x;
+			fv.C[1] = (double)cam.C.y;
+			fv.C[2] = (double)cam.C.z;
+			fv.activeNbrs.clear();
+			for (const ViewScore& nb: vd.pImageData->neighbors)
+				if (neighbors[nb.ID])
+					fv.activeNbrs.push_back(nb.ID);
 		}
-		// try to fuse each depth estimate
+
+		// try to fuse each depth estimate (parallel across rows when nMaxThreads > 1)
 		const size_t nNumPointsPrev(pointcloud.points.size());
-		for (int i=0; i<depthData.size.height; ++i) {
-			for (int j=0; j<depthData.size.width; ++j) {
-				FusePoint(idxImage, ImageRef(j,i), 0);
-				// the intra-map prior of the seed pixel (j,i) contributes fractional virtual support: a seed
-				// lying on a locally coherent surface partially satisfies the view and pixel minimums, so an
-				// inlier that fusion would otherwise drop for want of cross-view confirmation is recovered.
-				// the prior measures agreement with same-depth-map neighbors, which nMinPixelsFuse explicitly
-				// counts; the !fusedViews.empty() guard ensures at least the real seed exists so the prior can
-				// never fabricate a point out of nothing (when disabled, virtualSupport==0 => identical output)
-				const float virtualSupport(bUsePrior ? OPTDENSE::fFusePriorWeight * depthData.priorMap(i,j) : 0.f);
-				bool bClusterKept(false);
-				if (!fusedViews.empty() &&
-					(float)fusedPoints[0].size() + virtualSupport >= (float)OPTDENSE::nMinPixelsFuse &&
-					(float)fusedViews.size() + virtualSupport >= (float)nMinViewsFuse) {
-					// contradiction guard (nFuseViolationMax<0 disables it): a point kept ONLY thanks to
-					// virtualSupport is "rescued", worth keeping only when its missing support is a lack of
-					// evidence, so at most nFuseViolationMax views may contradict it; a point kept on real
-					// support is dropped only when the views disputing its normal outnumber its own views
-					const bool rescued = fusedPoints[0].size() < OPTDENSE::nMinPixelsFuse ||
-										  fusedViews.size() < nMinViewsFuse;
-					if (OPTDENSE::nFuseViolationMax < 0 || (rescued ?
-						fusedContraViews.size() <= (unsigned)OPTDENSE::nFuseViolationMax :
-						fusedNormViews.size() <= fusedViews.size())) {
-						bClusterKept = true;
-						// create the corresponding 3D point
-						pointcloud.points.emplace_back(
-							fusedPoints[0].GetMedian(),
-							fusedPoints[1].GetMedian(),
-							fusedPoints[2].GetMedian()
-						);
-						ASSERT(fusedViews.size() == fusedWeights.size());
-						PointCloud::WeightArr& weights = pointcloud.pointWeights.AddEmpty();
-						for (float weight: fusedWeights)
-							weights.push_back(weight);
-						pointcloud.pointViews.emplace_back(fusedViews);
-						if (bEstimateNormal)
-							pointcloud.normals.emplace_back(normalized(fusedNormal));
-						if (bEstimateColor)
-							pointcloud.colors.emplace_back((fusedColor/static_cast<float>(fusedPoints[0].size())).cast<uint8_t>());
+		const IIndex idxRef(idxImage); // structured bindings can not be captured by an OpenMP region (clang)
+		const int refHeight(depthData.size.height);
+		const int refWidth(depthData.size.width);
+		const float* const priorPtr(bUsePrior ? depthData.priorMap.ptr<float>() : NULL);
+		for (ThreadFuseOut& out: threadOuts) {
+			out.points.clear();
+			out.pointViews.clear();
+			out.pointWeights.clear();
+			out.normals.clear();
+			out.colors.clear();
+			out.nDepths = 0;
+		}
+
+		#ifdef DENSE_USE_OPENMP
+		#pragma omp parallel num_threads(numThreads) if(numThreads > 1)
+		#endif
+		{
+			#ifdef DENSE_USE_OPENMP
+			const int tid = numThreads > 1 ? omp_get_thread_num() : 0;
+			#else
+			const int tid = 0;
+			#endif
+			ThreadFuseOut& out = threadOuts[(size_t)tid];
+			PointCloud::Point refPoint;
+			PointCloud::Normal refNormal;
+			CLISTDEF0IDX(float, unsigned) fusedPoints[3];
+			PointCloud::ViewArr fusedViews;
+			FloatArr fusedWeights;
+			Point3d fusedNormal(Point3d::ZERO);
+			Pixel32F fusedColor(Pixel32F::BLACK);
+			// contradiction guard of the keep-rule (see OPTDENSE::nFuseViolationMax): the DISTINCT views that
+			// contradict the point being accumulated -- fusedContraViews see a surface well behind it
+			// (free-space violation) or agree with its depth and reprojection but dispute its normal, the
+			// latter also listed in fusedNormViews. Unlike a view with no usable pixel (out of frame, empty,
+			// low confidence, consumed), both are evidence against the point. Deduplicated because the
+			// flood-fill can re-reach a view through several parents before its useMask is set, and one view
+			// can contradict in both ways through different probes; reset alongside fusedViews
+			PointCloud::ViewArr fusedContraViews, fusedNormViews;
+			// the pixels the cluster currently being accumulated consumed, one entry per join: the list a
+			// DROPPED cluster walks to hand them back (bFuseRecycleDropped). In lockstep with fusedPoints,
+			// hence bounded by nMaxPointsFuse too, and reset alongside fusedViews et al.
+			CLISTDEFIDX(MapPixel, IIndex) clusterMembers;
+
+			const auto FusePoint = [&](IIndex ID, const ImageRef& x, unsigned fuseDepth) -> void {
+				const auto lambda = [&](IIndex ID, const ImageRef& x, unsigned fuseDepth, const auto& FusePointImpl) -> void {
+					const FastView& fv = fastViews[ID];
+					if ((unsigned)x.x >= (unsigned)fv.width || (unsigned)x.y >= (unsigned)fv.height)
+						return;
+					const size_t pixIdx = (size_t)x.y * (size_t)fv.width + (size_t)x.x;
+					// ignore pixel if not estimated
+					const Depth depth = fv.depth[pixIdx];
+					if (depth <= Depth(0))
+						return;
+					ASSERT(ISINSIDE(depth, fv.dMin, fv.dMax));
+					// ignore pixel if already fused
+					AtomicUseMask& useMask = arrUseMask[ID];
+					if (useMask.test(x))
+						return;
+					// ignore pixel if not confident
+					const float conf(fv.conf ? fv.conf[pixIdx] : 1.f);
+					if (conf < fv.minConf)
+						return;
+					// if the fusion depth is greater than zero, the initial reference pixel
+					// has already been added and we need to check for consistency
+					PointCloud::Normal normal;
+					if (fuseDepth > 0) {
+						// project reference point into current view
+						Point2f pt;
+						Depth depthProj;
+						if (!fv.isSpherical) {
+							const double* const p = fv.P;
+							const double qx = p[0] * refPoint.x + p[1] * refPoint.y + p[2] * refPoint.z + p[3];
+							const double qy = p[4] * refPoint.x + p[5] * refPoint.y + p[6] * refPoint.z + p[7];
+							const double qz = p[8] * refPoint.x + p[9] * refPoint.y + p[10] * refPoint.z + p[11];
+							depthProj = (Depth)qz;
+							const float invZ = INVERT(depthProj);
+							pt = Point2f((float)qx * invZ, (float)qy * invZ);
+						} else {
+							std::tie(pt, depthProj) = fv.pCamera->ProjectPointP(refPoint);
+						}
+						// check if depth agrees with current depth
+						ASSERT(depthProj > Depth(0) || !IsDepthSimilar(depth, depthProj, OPTDENSE::fDepthDiffThreshold));
+						if (!IsDepthSimilar(depth, depthProj, OPTDENSE::fDepthDiffThreshold)) {
+							// free-space violation: this view's OWN depth at x lies well BEHIND the point
+							// (depthProj>0: the point is in front of the view), so its ray passes through it;
+							// same test as the recalibration's, at fusion's own depth tolerance
+							if (depthProj > Depth(0) && depth > depthProj * (1.f + ConfRefine::VIOLATION_MARGIN * OPTDENSE::fDepthDiffThreshold))
+								fusedContraViews.InsertSortUnique(ID);
+							return;
+						}
+						// check reprojection error of the reference point in the current view
+						const Point2f diff(fv.isSpherical ? fv.pCamera->ColumnOffset(pt.x, float(x.x), fv.width) : (pt.x - float(x.x)), pt.y - float(x.y));
+						if (normSq(diff) > maxReprojErrorSq)
+							return;
+						// check if normals agree
+						const Normal& nLoc = fv.normal[pixIdx];
+						const double* const Rt = fv.Rt;
+						normal = PointCloud::Normal(
+							(float)(Rt[0] * nLoc.x + Rt[1] * nLoc.y + Rt[2] * nLoc.z),
+							(float)(Rt[3] * nLoc.x + Rt[4] * nLoc.y + Rt[5] * nLoc.z),
+							(float)(Rt[6] * nLoc.x + Rt[7] * nLoc.y + Rt[8] * nLoc.z));
+						ASSERT(ISEQUAL(norm(normal), 1.f, 1e-2f), "Norm = ", norm(normal));
+						if (refNormal.dot(normal) < normalError) {
+							fusedNormViews.InsertSortUnique(ID);
+							fusedContraViews.InsertSortUnique(ID);
+							return;
+						}
+					} else {
+						const Normal& nLoc = fv.normal[pixIdx];
+						const double* const Rt = fv.Rt;
+						normal = PointCloud::Normal(
+							(float)(Rt[0] * nLoc.x + Rt[1] * nLoc.y + Rt[2] * nLoc.z),
+							(float)(Rt[3] * nLoc.x + Rt[4] * nLoc.y + Rt[5] * nLoc.z),
+							(float)(Rt[6] * nLoc.x + Rt[7] * nLoc.y + Rt[8] * nLoc.z));
+						ASSERT(ISEQUAL(norm(normal), 1.f, 1e-2f), "Norm = ", norm(normal));
 					}
-				}
-				if (bRecycleDropped) {
-					// a DROPPED cluster hands its pixels back to the pool, so that a later cluster can
-					// use what this one would otherwise have locked away for good. A recycled pixel of
-					// this map that lies later in the seed order is seed-visited again -- intended: it
-					// then joins a different cluster or re-forms one, deterministically either way.
-					// A pixel can therefore be consumed more than once, so the fused-depth count
-					// reported below counts consumptions, not distinct depths
-					if (!bClusterKept)
-						for (const MapPixel& member: clusterMembers)
-							arrUseMask[member.ID].unset(member.x);
-					clusterMembers.clear();
-				}
-				if (!fusedViews.empty()) {
-					nDepths += fusedViews.size();
+					// atomically claim pixel
+					if (!useMask.trySet(x))
+						return;
+					if (bRecycleDropped)
+						clusterMembers.push_back(MapPixel{ID, x});
+					// compute 3D location of the current depth
+					PointCloud::Point X;
+					if (!fv.isSpherical) {
+						const double d = (double)depth;
+						const double xc = ((double)x.x - fv.cx) * d * fv.invFx;
+						const double yc = ((double)x.y - fv.cy) * d * fv.invFy;
+						const double* const Rt = fv.Rt;
+						X = PointCloud::Point(
+							(float)(Rt[0] * xc + Rt[1] * yc + Rt[2] * d + fv.C[0]),
+							(float)(Rt[3] * xc + Rt[4] * yc + Rt[5] * d + fv.C[1]),
+							(float)(Rt[6] * xc + Rt[7] * yc + Rt[8] * d + fv.C[2]));
+					} else {
+						X = fv.pCamera->TransformPointI2W(Point2(REAL(x.x), REAL(x.y)), REAL(depth));
+					}
+					// accumulate statistics for fused point
+					{
+						fusedPoints[0].push_back(X(0));
+						fusedPoints[1].push_back(X(1));
+						fusedPoints[2].push_back(X(2));
+						// persist the plain [0,1] confidence as this view's weight: point positions are medians
+						// (weights are never used to average here), so the stored weight only serves downstream
+						// consumers (Interface Vertex::View::confidence, ReconstructMesh weighted visibility)
+						// which expect a dimensionless, calibrated value at the constant-weight scale (<=1);
+						// pixels merged from the same view are correlated observations of the same surface,
+						// so combine them with max, not a sum (a sum is unbounded and unit-dependent)
+						const auto it(fusedViews.InsertSortUnique(ID));
+						if (it.second)
+							fusedWeights[it.first] = MAXF(fusedWeights[it.first], conf);
+						else
+							fusedWeights.InsertAt(it.first, conf);
+						if (bEstimateNormal)
+							fusedNormal += Cast<double>(normal);
+						if (fv.color)
+							fusedColor += Cast<float>(fv.color[pixIdx]);
+					}
+					// remember the first pixel as the reference.
+					if (fuseDepth == 0) {
+						refPoint = X;
+						refNormal = normal;
+					}
+					// do not traverse the graph infinitely in one branch and
+					// limit the maximum number of pixels fused in one point
+					// to avoid stack overflow
+					if (++fuseDepth >= OPTDENSE::nMaxFuseDepth || fusedPoints[0].size() >= OPTDENSE::nMaxPointsFuse)
+						return;
+					// traverse the neighbors graph by projecting the point into other views
+					for (const IIndex nextID : fv.activeNbrs) {
+						ASSERT(nextID != ID);
+						const FastView& nextFv = fastViews[nextID];
+						ImageRef nextx;
+						if (!nextFv.isSpherical) {
+							const double* const p = nextFv.P;
+							const double qz = p[8] * X.x + p[9] * X.y + p[10] * X.z + p[11];
+							const float invZ = INVERT((float)qz);
+							const double qx = p[0] * X.x + p[1] * X.y + p[2] * X.z + p[3];
+							const double qy = p[4] * X.x + p[5] * X.y + p[6] * X.z + p[7];
+							const int ix = ROUND2INT((float)qx * invZ);
+							const int iy = ROUND2INT((float)qy * invZ);
+							if ((unsigned)ix >= (unsigned)nextFv.width || (unsigned)iy >= (unsigned)nextFv.height)
+								continue;
+							nextx = ImageRef(ix, iy);
+						} else {
+							if (!nextFv.pCamera->GetPixel(std::get<0>(nextFv.pCamera->ProjectPointP(X)), cv::Size(nextFv.width, nextFv.height), nextx))
+								continue;
+						}
+						FusePointImpl(nextID, nextx, fuseDepth, FusePointImpl);
+					}
+				};
+				lambda(ID, x, fuseDepth, lambda);
+			};
+
+			#ifdef DENSE_USE_OPENMP
+			#pragma omp for schedule(dynamic, 16)
+			#endif
+			for (int i = 0; i < refHeight; ++i) {
+				const float* const priorRow = priorPtr ? (priorPtr + (size_t)i * (size_t)refWidth) : NULL;
+				for (int j = 0; j < refWidth; ++j) {
+					FusePoint(idxRef, ImageRef(j, i), 0);
+					if (fusedViews.empty())
+						continue;
+					// the intra-map prior of the seed pixel (j,i) contributes fractional virtual support: a seed
+					// lying on a locally coherent surface partially satisfies the view and pixel minimums, so an
+					// inlier that fusion would otherwise drop for want of cross-view confirmation is recovered.
+					// the prior measures agreement with same-depth-map neighbors, which nMinPixelsFuse explicitly
+					// counts; the !fusedViews.empty() guard ensures at least the real seed exists so the prior can
+					// never fabricate a point out of nothing (when disabled, virtualSupport==0 => identical output)
+					const float virtualSupport(priorRow ? OPTDENSE::fFusePriorWeight * priorRow[j] : 0.f);
+					bool bClusterKept(false);
+					if ((float)fusedPoints[0].size() + virtualSupport >= (float)OPTDENSE::nMinPixelsFuse &&
+						(float)fusedViews.size() + virtualSupport >= (float)nMinViewsFuse) {
+						// contradiction guard (nFuseViolationMax<0 disables it): a point kept ONLY thanks to
+						// virtualSupport is "rescued", worth keeping only when its missing support is a lack of
+						// evidence, so at most nFuseViolationMax views may contradict it; a point kept on real
+						// support is dropped only when the views disputing its normal outnumber its own views
+						const bool rescued = fusedPoints[0].size() < OPTDENSE::nMinPixelsFuse ||
+											  fusedViews.size() < nMinViewsFuse;
+						if (OPTDENSE::nFuseViolationMax < 0 || (rescued ?
+							fusedContraViews.size() <= (unsigned)OPTDENSE::nFuseViolationMax :
+							fusedNormViews.size() <= fusedViews.size())) {
+							bClusterKept = true;
+							// create the corresponding 3D point
+							out.points.emplace_back(
+								fusedPoints[0].GetMedian(),
+								fusedPoints[1].GetMedian(),
+								fusedPoints[2].GetMedian()
+							);
+							ASSERT(fusedViews.size() == fusedWeights.size());
+							out.pointWeights.emplace_back();
+							PointCloud::WeightArr& weights = out.pointWeights.back();
+							weights.Reserve(fusedWeights.size());
+							for (float weight : fusedWeights)
+								weights.push_back(weight);
+							out.pointViews.emplace_back(fusedViews);
+							if (bEstimateNormal)
+								out.normals.emplace_back(normalized(fusedNormal));
+							if (bEstimateColor)
+								out.colors.emplace_back((fusedColor / static_cast<float>(fusedPoints[0].size())).cast<uint8_t>());
+						}
+					}
+					if (bRecycleDropped) {
+						// a DROPPED cluster hands its pixels back to the pool, so that a later cluster can
+						// use what this one would otherwise have locked away for good. A recycled pixel of
+						// this map that lies later in the seed order is seed-visited again -- intended: it
+						// then joins a different cluster or re-forms one, deterministically so on a single thread.
+						// A pixel can therefore be consumed more than once, so the fused-depth count
+						// reported below counts consumptions, not distinct depths
+						if (!bClusterKept)
+							for (const MapPixel& member : clusterMembers)
+								arrUseMask[member.ID].unset(member.x);
+						clusterMembers.clear();
+					}
+					out.nDepths += fusedViews.size();
 					fusedPoints[0].clear();
 					fusedPoints[1].clear();
 					fusedPoints[2].clear();
@@ -2912,18 +3082,46 @@ void DepthMapsData::DenseFuseDepthMaps(PointCloud& pointcloud, bool bEstimateCol
 				}
 			}
 		}
+
+		// merge thread-local fused points into pointcloud in thread order
+		size_t totalNew = 0;
+		for (const ThreadFuseOut& out : threadOuts) {
+			totalNew += out.points.size();
+			nDepths += out.nDepths;
+		}
+		if (totalNew > 0) {
+			const size_t newSize = pointcloud.points.size() + totalNew;
+			pointcloud.points.reserve(newSize);
+			pointcloud.pointViews.reserve(newSize);
+			pointcloud.pointWeights.reserve(newSize);
+			if (bEstimateNormal)
+				pointcloud.normals.reserve(newSize);
+			if (bEstimateColor)
+				pointcloud.colors.reserve(newSize);
+			for (ThreadFuseOut& out : threadOuts) {
+				for (size_t k = 0; k < out.points.size(); ++k) {
+					pointcloud.points.push_back(out.points[k]);
+					pointcloud.pointViews.emplace_back(std::move(out.pointViews[k]));
+					pointcloud.pointWeights.emplace_back(std::move(out.pointWeights[k]));
+					if (bEstimateNormal)
+						pointcloud.normals.push_back(out.normals[k]);
+					if (bEstimateColor)
+						pointcloud.colors.push_back(out.colors[k]);
+				}
+			}
+		}
+
 		fusedDMaps[idxImage] = true;
 		ASSERT(pointcloud.points.size() == pointcloud.pointViews.size() && pointcloud.points.size() == pointcloud.pointWeights.size());
 		DEBUG_ULTIMATE("Depth-map for reference image %3u fused using %u depth-maps: %u new points, %u/%u cached images (%s)",
 			idxImage, depthData.images.size() - 1, pointcloud.points.size() - nNumPointsPrev, numImageNeighborsInCache, numImagesInCache, TD_TIMER_GET_FMT().c_str());
 		progress.display(numDMapsFused);
-		// shrink the cache as the point-cloud grows, so it never takes the memory the next points need
 		cacheDMaps.SkipMemoryCheckIdxImage();
 		cacheDMaps.SetMaxMemory(cacheSetup.Budget(cacheDMaps.GetUsedMemory(), FusionMemoryReserve(pointcloud, nNumPointsPrev)));
 	}
 	GET_LOGCONSOLE().Play();
 	progress.close();
-	arrUseMask.Release();
+	arrUseMask.clear();
 	cacheDMaps.ClearCache();
 	if (!_bEstimateNormal)
 		pointcloud.normals.Release();
