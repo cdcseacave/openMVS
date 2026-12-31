@@ -16,7 +16,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 #include <vector>
 #if defined(__has_include)
 #if __has_include(<version>)
@@ -107,42 +106,30 @@ public:
 	TetraFlow() = default;
 	// same as Reset(numNodes)
 	explicit TetraFlow(size_t numNodes) { Reset(numNodes); }
+	TetraFlow(TetraFlow&&) = default;
+	TetraFlow& operator=(TetraFlow&&) = default;
 
 	// (re)allocate storage for numNodes nodes; all capacities zero; any previous state is discarded
 	void Reset(size_t numNodes) {
 		ASSERT(numNodes <= MAX_NODES);
-		nodes.clear();
+		storage.clear();
 		// reuse the buffer unless it is too small or wastefully large
-		if (nodes.capacity() < numNodes || nodes.capacity() > numNodes + numNodes/2) {
-			std::vector<Node>().swap(nodes);
-			nodes.reserve(numNodes);
+		if (storage.capacity() < numNodes || storage.capacity() > numNodes + numNodes/2) {
+			std::vector<Node>().swap(storage);
+			storage.reserve(numNodes);
 		}
-		nodes.resize(numNodes); // value-initialized: all zero
-		ASSERT(nodes.empty() || reinterpret_cast<uintptr_t>(nodes.data()) % alignof(Node) == 0);
-		frontierS.clear();
-		frontierT.clear();
-		scan.clear();
-		bucketHead.clear();
-		deficitQueue.clear();
+		storage.resize(numNodes); // value-initialized: all zero
+		ASSERT(storage.empty() || reinterpret_cast<uintptr_t>(storage.data()) % alignof(Node) == 0);
+		SetRange(storage.data(), 0, numNodes);
 		ResetSolverState();
 	}
 
 	// free all storage (the object can be reused with Reset())
-	void Release() {
-		std::vector<Node>().swap(nodes);
-		std::vector<NodeID>().swap(frontierS);
-		std::vector<NodeID>().swap(frontierT);
-		std::vector<NodeID>().swap(scan);
-		std::vector<NodeID>().swap(bucketHead);
-		std::vector<NodeID>().swap(pathT);
-		std::vector<std::vector<NodeID>>().swap(deficitQueue);
-		std::vector<NodeID>().swap(pendingFree);
-		ResetSolverState();
-	}
+	void Release() { *this = TetraFlow(); }
 
 	// accumulate terminal capacities of node n (may be called several times for the same node)
 	void AddNode(NodeID n, Cap capSource, Cap capSink) {
-		ASSERT(n < nodes.size());
+		ASSERT(n < last);
 		Node& node = nodes[n];
 		ASSERT(IsValidCapacitySum(node.excess, capSource));
 		ASSERT(IsValidCapacitySum(node.capSink, capSink));
@@ -153,7 +140,7 @@ public:
 	// add the undirected edge (u,v) with capacity capUV for u->v and capVU for v->u;
 	// called exactly once per edge; u != v; every node must end up with at most 4 edges
 	void AddEdge(NodeID u, NodeID v, Cap capUV, Cap capVU) {
-		ASSERT(u < nodes.size() && v < nodes.size() && u != v);
+		ASSERT(u < last && v < last && u != v);
 		ASSERT(IsValidCapacitySum(capUV, capVU));
 		Node& nu = nodes[u];
 		Node& nv = nodes[v];
@@ -174,7 +161,7 @@ public:
 	// link slot iu of node u with slot iv of node v; called exactly once per edge; u != v;
 	// the capacities of the two arcs are whatever EdgeCapacity() accumulated (and keeps accumulating)
 	void LinkEdge(NodeID u, unsigned iu, NodeID v, unsigned iv) {
-		ASSERT(u < nodes.size() && v < nodes.size() && u != v);
+		ASSERT(u < last && v < last && u != v);
 		ASSERT(iu < NUM_SLOTS && iv < NUM_SLOTS);
 		Node& nu = nodes[u];
 		Node& nv = nodes[v];
@@ -185,57 +172,44 @@ public:
 
 	// capacity of the arc leaving node n through slot i (construction only: zero after Reset(),
 	// assign or accumulate freely until ComputeMaxFlow(); an arc left unlinked is dropped by Init())
-	[[nodiscard]] Cap& EdgeCapacity(NodeID n, unsigned i) noexcept { ASSERT(n < nodes.size() && i < NUM_SLOTS); return nodes[n].rcap[i]; }
-	[[nodiscard]] Cap EdgeCapacity(NodeID n, unsigned i) const noexcept { ASSERT(n < nodes.size() && i < NUM_SLOTS); return nodes[n].rcap[i]; }
+	[[nodiscard]] Cap& EdgeCapacity(NodeID n, unsigned i) noexcept { ASSERT(n < last && i < NUM_SLOTS); return nodes[n].rcap[i]; }
+	[[nodiscard]] Cap EdgeCapacity(NodeID n, unsigned i) const noexcept { ASSERT(n < last && i < NUM_SLOTS); return nodes[n].rcap[i]; }
 	// source capacity of node n (construction only, same rules as EdgeCapacity())
-	[[nodiscard]] Cap& SourceCapacity(NodeID n) noexcept { ASSERT(n < nodes.size()); return nodes[n].excess; }
-	[[nodiscard]] Cap SourceCapacity(NodeID n) const noexcept { ASSERT(n < nodes.size()); return nodes[n].excess; }
+	[[nodiscard]] Cap& SourceCapacity(NodeID n) noexcept { ASSERT(n < last); return nodes[n].excess; }
+	[[nodiscard]] Cap SourceCapacity(NodeID n) const noexcept { ASSERT(n < last); return nodes[n].excess; }
 	// sink capacity of node n (construction only, same rules as EdgeCapacity())
-	[[nodiscard]] Cap& SinkCapacity(NodeID n) noexcept { ASSERT(n < nodes.size()); return nodes[n].capSink; }
-	[[nodiscard]] Cap SinkCapacity(NodeID n) const noexcept { ASSERT(n < nodes.size()); return nodes[n].capSink; }
+	[[nodiscard]] Cap& SinkCapacity(NodeID n) noexcept { ASSERT(n < last); return nodes[n].capSink; }
+	[[nodiscard]] Cap SinkCapacity(NodeID n) const noexcept { ASSERT(n < last); return nodes[n].capSink; }
 
-	// finalize the graph and compute the maximum flow; returns its value; call once
-	double ComputeMaxFlow() {
-		Init();
-		bool dirS = true;
-		for (;;) {
-			if (dirS) {
-				++levelS;
-				Grow<true>();
-			} else {
-				++levelT;
-				Grow<false>();
-			}
-			ResolveDeficits();
-			if (frontierT.empty())
-				ConvertPendingFree(); // T exhausted: the free deficit nodes become sinks, T may grow again
-			if (frontierS.empty() || frontierT.empty()) {
-				break;
-			}
-			// grow next the tree that produced fewer unique orphans so far; alternate on a tie
-			dirS = !((uniqOrphansT == uniqOrphansS && dirS) || uniqOrphansT < uniqOrphansS);
-		}
-		return flow;
+	// finalize the graph and compute the maximum flow; returns its value; call once;
+	// numBlocks > 1 solves the graph in blocks of consecutive node ids first, in parallel if OpenMP is
+	// enabled (see SolveBlocks()): worth it if neighbor nodes have mostly close ids; the result depends
+	// on the number of blocks (rounding of the flow, choice among equal cuts), not on the number of threads
+	double ComputeMaxFlow(size_t numBlocks = 1) {
+		ASSERT(IsValidGraph());
+		ASSERT(numBlocks > 0);
+		const double folded = FoldTerminals();
+		return folded + (numBlocks > 1 ? SolveBlocks(numBlocks) : Solve());
 	}
 
 	// true if node n is on the source side of the minimum cut (valid after ComputeMaxFlow):
 	// if T could not grow it is exactly the set of nodes that can still reach the sink and everything
 	// else is on the source side; otherwise S is exactly the set of nodes reachable from the source
 	[[nodiscard]] bool IsNodeOnSrcSide(NodeID n) const noexcept {
-		ASSERT(n < nodes.size());
+		ASSERT(n < last);
 		const Label label = nodes[n].label;
 		return label > 0 || (label == 0 && frontierT.empty());
 	}
 
 	// number of nodes
-	[[nodiscard]] size_t GetNumNodes() const noexcept { return nodes.size(); }
+	[[nodiscard]] size_t GetNumNodes() const noexcept { return last; }
 
 	// optimality check for tests: breadth-first search from all nodes with residual source capacity
 	// over residual arcs must not reach a node with residual sink capacity; O(N)
 	[[nodiscard]] bool CheckMaxFlow() const {
-		std::vector<uint8_t> marks(nodes.size(), 0);
+		std::vector<uint8_t> marks(last, 0);
 		std::vector<NodeID> queue;
-		for (size_t x = 0; x < nodes.size(); ++x) {
+		for (size_t x = 0; x < last; ++x) {
 			if (nodes[x].excess > 0) {
 				marks[x] = 1;
 				queue.push_back(NodeID(x));
@@ -293,6 +267,7 @@ private:
 	static_assert(sizeof(Node) == 64, "a node must occupy exactly one cache line");
 	static_assert(alignof(Node) == 64, "a node must be cache-line aligned");
 
+	static constexpr uint8_t SETTLED = 2; // value of isParentCurr marking a node settled by the block solver
 	enum : uint8_t { LIST_NONE = 0, LIST_ORPHAN = 1, LIST_BUCKET = 2 };
 	using AugTs = uint16_t; // wraps around: harmless, it only feeds the unique-orphan heuristic
 
@@ -320,14 +295,6 @@ private:
 		return i;
 		#endif
 	}
-	// the node array, with its alignment made known to the compiler
-	Node* NodeData() noexcept {
-		#if defined(__cpp_lib_assume_aligned) && __cpp_lib_assume_aligned >= 201811L
-		return std::assume_aligned<alignof(Node)>(nodes.data());
-		#else
-		return nodes.data();
-		#endif
-	}
 	// rev(x,i): slot of head[i] through which it sees x back
 	static unsigned Rev(const Node& node, unsigned i) noexcept { return (node.revSlots >> (2*i)) & 3u; }
 	static void SetRev(Node& node, unsigned i, unsigned j) noexcept { node.revSlots = uint8_t((node.revSlots & ~(3u << (2*i))) | (j << (2*i))); }
@@ -352,6 +319,9 @@ private:
 	uint64_t& UniqOrphans() noexcept { if constexpr (S) return uniqOrphansS; else return uniqOrphansT; }
 
 	void ResetSolverState() noexcept {
+		frontierS.clear();
+		frontierT.clear();
+		scan.clear();
 		orphanHead = orphanTail = NO_NODE;
 		bucketMaxLevel = 0;
 		for (std::vector<NodeID>& level: deficitQueue)
@@ -368,7 +338,7 @@ private:
 	// when flow moves between directions, and a node's total incident residual capacity bounds the
 	// largest deficit that can collect there during a batched source-side augmentation
 	bool IsValidGraph() const noexcept {
-		for (size_t x = 0; x < nodes.size(); ++x) {
+		for (size_t x = 0; x < last; ++x) {
 			const Node& node = nodes[x];
 			if (!IsValidCap(node.excess) || !IsValidCap(node.capSink))
 				return false;
@@ -377,7 +347,7 @@ private:
 				if (!(node.fill & Bit(i)))
 					continue;
 				const NodeID y = node.head[i];
-				if (y >= nodes.size() || y == x)
+				if (y >= last || y == x)
 					return false;
 				const unsigned j = Rev(node, i);
 				const Node& reverseNode = nodes[y];
@@ -395,38 +365,205 @@ private:
 		return true;
 	}
 
-	// fold the terminal capacities into the initial flow, create the tree roots, fill the unused slots
-	// with zero-capacity self-arcs and compute the reverse-residual bits (validating every capacity)
-	void Init() {
-		ASSERT(IsValidGraph());
-		frontierS.clear();
-		frontierT.clear();
-		scan.clear();
-		bucketHead.assign(4, NO_NODE);
-		ResetSolverState();
-		const size_t numNodes = nodes.size();
-		Node* const nodeData = NodeData();
-		for (size_t x = 0; x < numNodes; ++x) {
-			Node& node = nodeData[x];
+	// arc entering a block: from the outside node nodes[node].head[slot] to the inside node
+	struct CutArc {
+		NodeID node;
+		Slot slot;
+		Cap cap; // its residual capacity
+	};
+	void SetRange(Node* _nodes, size_t _first, size_t _last) noexcept { nodes = _nodes; first = _first; last = _last; }
+	bool IsInside(NodeID x) const noexcept { return x >= first && x < last; }
+	static bool IsSettled(const Node& node) noexcept { return node.isParentCurr == SETTLED; }
+
+	// fold the terminal capacities into the initial flow (returned) and fill the unused slots with
+	// zero-capacity self-arcs
+	double FoldTerminals() {
+		double folded = 0;
+		for (size_t x = first; x < last; ++x) {
+			Node& node = nodes[x];
 			for (unsigned i = 0; i < NUM_SLOTS; ++i) {
-				if (node.fill & Bit(i)) {
-					ASSERT(IsValidCap(node.rcap[i]));
+				if (node.fill & Bit(i))
 					continue;
-				}
 				node.head[i] = NodeID(x);
 				node.rcap[i] = 0;
 				SetRev(node, i, i);
 			}
 			const Cap capSource = node.excess;
 			const Cap capSink = node.capSink;
-			ASSERT(IsValidCap(capSource) && IsValidCap(capSink));
-			flow += double(std::min(capSource, capSink));
+			folded += double(std::min(capSource, capSink));
 			node.excess = capSource - capSink;
+			node.deficit = 0;
+			node.isParentCurr = 0;
+		}
+		return folded;
+	}
+
+	// Bottom-up block solver. The nodes are split in blocks of consecutive ids, each block is solved
+	// alone, and groups of FAN_IN neighbor blocks are merged and solved again until one is left; the
+	// last pass sees the entire graph, so the result is a maximum flow whatever the previous ones did.
+	//
+	// The reconstruction graph has sinks everywhere but only a few sources (the camera cells), so a
+	// block cannot wait for the flow to arrive from outside. It is solved as if the outside could
+	// supply every arc entering it at full capacity, and what it drew through each of these arcs then
+	// becomes a demand (sink capacity) at the outside node. Moving the terminal capacities along an arc
+	// like this changes the cost of every cut by the same amount, so the minimum cuts are preserved.
+	//
+	// The supply assumed by a block can only shrink in the later passes, so a node that is on the sink
+	// side despite it is there in the final cut as well: it is settled, and skipped from then on.
+	double SolveBlocks(size_t numBlocks) {
+		constexpr size_t FAN_IN = 4;
+		const size_t numNodes = last;
+		std::vector<TetraFlow> blocks(numBlocks);
+		#ifdef _OPENMP
+		#pragma omp parallel for schedule(dynamic)
+		#endif
+		for (int64_t b = 0; b < int64_t(numBlocks); ++b) {
+			blocks[b].SetRange(nodes, numNodes*b/numBlocks, numNodes*(b+1)/numBlocks);
+			blocks[b].CollectCutArcs();
+		}
+		std::vector<double> consumed;
+		double total = 0;
+		while (numBlocks > 1) {
+			consumed.assign(numBlocks, 0);
+			#ifdef _OPENMP
+			#pragma omp parallel for schedule(dynamic)
+			#endif
+			for (int64_t b = 0; b < int64_t(numBlocks); ++b)
+				consumed[b] = blocks[b].SolveBlock();
+			#ifdef _OPENMP
+			#pragma omp parallel for schedule(dynamic)
+			#endif
+			for (int64_t b = 0; b < int64_t(numBlocks); ++b)
+				consumed[b] += blocks[b].ExchangeDemands();
+			for (double c: consumed)
+				total += c; // summed in block order: independent of the number of threads
+			std::vector<TetraFlow> merged((numBlocks + FAN_IN - 1) / FAN_IN);
+			#ifdef _OPENMP
+			#pragma omp parallel for schedule(dynamic)
+			#endif
+			for (int64_t m = 0; m < int64_t(merged.size()); ++m) {
+				const size_t begin = m*FAN_IN, end = std::min(begin + FAN_IN, numBlocks);
+				merged[m].SetRange(nodes, blocks[begin].first, blocks[end-1].last);
+				for (size_t b = begin; b < end; ++b)
+					merged[m].AttachBlock(blocks[b]);
+			}
+			blocks.swap(merged);
+			numBlocks = blocks.size();
+		}
+		ASSERT(blocks.front().cutArcs.empty());
+		blocks.clear();
+		return total + Solve();
+	}
+	void CollectCutArcs() {
+		for (size_t x = first; x < last; ++x)
+			for (unsigned i = 0; i < NUM_SLOTS; ++i)
+				if (!IsInside(nodes[x].head[i]))
+					cutArcs.push_back(CutArc{NodeID(x), Slot(i), nodes[nodes[x].head[i]].rcap[Rev(nodes[x], i)]});
+	}
+	// call func(node, begin, end, supply) for each node with cut arcs [begin,end) and total capacity supply
+	template <typename FUNC>
+	void ForEachBorderNode(FUNC func) {
+		for (size_t begin = 0, end; begin < cutArcs.size(); begin = end) {
+			Cap supply = 0;
+			for (end = begin; end < cutArcs.size() && cutArcs[end].node == cutArcs[begin].node; ++end)
+				supply += cutArcs[end].cap;
+			func(nodes[cutArcs[begin].node], begin, end, supply);
+		}
+	}
+	// solve the block with the outside supplying every cut arc at full capacity; returns the source
+	// capacity consumed inside; the arcs leaving the block do not take part, their capacity (known to
+	// the block they enter) is replaced by the flow drawn through the opposite cut arc
+	double SolveBlock() {
+		double consumed = 0;
+		ForEachBorderNode([&](Node& node, size_t begin, size_t end, Cap supply) {
+			for (size_t a = begin; a < end; ++a)
+				node.rcap[cutArcs[a].slot] = 0;
+			if (node.excess < 0)
+				consumed += double(std::min(supply, -node.excess));
+			node.excess += supply;
+		});
+		consumed += Solve();
+		// the final S is exactly what the supply can reach, or the final T exactly what reaches a sink
+		const Label settledLabel = frontierT.empty() ? -1 : 0;
+		for (size_t x = first; x < last; ++x) {
+			Node& node = nodes[x];
+			if (node.deficit > 0)
+				FoldDeficit(node);
+			if (node.label <= settledLabel) {
+				node.label = -1;
+				node.isParentCurr = SETTLED;
+			}
+		}
+		ForEachBorderNode([&](Node& node, size_t begin, size_t end, Cap supply) {
+			// the node's own source capacity is used before the supply; if it is so large that it absorbs
+			// the supply in rounding, the full supply is drawn, which is as valid: the demand it creates
+			// outside comes with as much capacity from this node to satisfy it
+			const Cap left = std::max(node.excess, Cap(0));
+			const Cap ownLeft = std::max(left - supply, Cap(0));
+			Cap drawn = std::max(supply - (left - ownLeft), Cap(0));
+			if (left > 0)
+				node.excess = ownLeft;
+			consumed -= double(drawn);
+			for (size_t a = begin; a < end; ++a) {
+				const Cap d = std::min(drawn, cutArcs[a].cap);
+				node.rcap[cutArcs[a].slot] = d;
+				drawn -= d;
+			}
+		});
+		return consumed;
+	}
+	// turn what the other blocks drew from the nodes of this block into demand here, and take back what
+	// this block drew from a settled node, which has no supply; returns the source capacity consumed
+	double ExchangeDemands() {
+		double consumed = 0;
+		for (CutArc& arc: cutArcs) {
+			Node& node = nodes[arc.node];
+			const Node& outer = nodes[node.head[arc.slot]];
+			const Cap drawnIn = node.rcap[arc.slot];
+			const Cap drawnOut = outer.rcap[Rev(node, arc.slot)];
+			Cap demand = 0;
+			if (!IsSettled(node))
+				demand += drawnOut;
+			if (IsSettled(outer))
+				demand += drawnIn;
+			// no flow crosses an arc of a settled node anymore
+			arc.cap = IsSettled(node) || IsSettled(outer) ? Cap(0) : arc.cap - drawnIn + drawnOut;
+			if (node.excess > 0)
+				consumed += double(std::min(node.excess, demand));
+			node.excess -= demand;
+		}
+		return consumed;
+	}
+	// take over the cut arcs of a block merged in this one: those that are now inside become usual arcs
+	void AttachBlock(const TetraFlow& block) {
+		for (const CutArc& arc: block.cutArcs) {
+			const Node& node = nodes[arc.node];
+			const NodeID outer = node.head[arc.slot];
+			if (IsInside(outer))
+				nodes[outer].rcap[Rev(node, arc.slot)] = arc.cap;
+			else
+				cutArcs.push_back(arc);
+		}
+	}
+	// a node still holding a deficit is a sink worth the flow it pushed and never received
+	static void FoldDeficit(Node& node) noexcept {
+		ASSERT(node.deficit > 0 && node.excess == 0);
+		node.excess = -node.deficit;
+		node.deficit = 0;
+	}
+
+	// create the tree roots from the terminal residuals and compute the reverse-residual bits
+	void InitTrees() {
+		ResetSolverState();
+		bucketHead.assign(4, NO_NODE);
+		for (size_t x = first; x < last; ++x) {
+			Node& node = nodes[x];
+			if (IsSettled(node))
+				continue;
 			node.prev = NO_NODE;
 			node.next = NO_NODE;
 			node.parent = NO_NODE;
 			node.lastAugTs = 0;
-			node.deficit = 0;
 			node.parentSlot = NO_SLOT;
 			node.isParentCurr = 0;
 			node.children = 0;
@@ -442,10 +579,34 @@ private:
 			}
 			uint8_t revres = 0;
 			for (unsigned i = 0; i < NUM_SLOTS; ++i)
-				if (nodes[node.head[i]].rcap[Rev(node, i)] > 0)
+				if (IsInside(node.head[i]) && nodes[node.head[i]].rcap[Rev(node, i)] > 0)
 					revres |= Bit(i);
 			node.revres = revres;
 		}
+	}
+
+	// compute the maximum flow between the terminals of the nodes in range; returns the source capacity consumed
+	double Solve() {
+		InitTrees();
+		bool dirS = true;
+		for (;;) {
+			if (dirS) {
+				++levelS;
+				Grow<true>();
+			} else {
+				++levelT;
+				Grow<false>();
+			}
+			ResolveDeficits();
+			if (frontierT.empty())
+				ConvertPendingFree(); // T exhausted: the free deficit nodes become sinks, T may grow again
+			if (frontierS.empty() || frontierT.empty()) {
+				break;
+			}
+			// grow next the tree that produced fewer unique orphans so far; alternate on a tie
+			dirS = !((uniqOrphansT == uniqOrphansS && dirS) || uniqOrphansT < uniqOrphansS);
+		}
+		return flow;
 	}
 
 	// grow tree S/T by one level: scan the nodes of the current deepest level, attach their free
@@ -873,8 +1034,8 @@ private:
 			}
 		}
 		#ifndef NDEBUG
-		for (const Node& node: nodes)
-			ASSERT(node.label <= 0 || node.deficit == 0); // every tree deficit was drained (free nodes may keep one)
+		for (size_t x = first; x < last; ++x)
+			ASSERT(nodes[x].label <= 0 || nodes[x].deficit == 0); // every tree deficit was drained (free nodes may keep one)
 		#endif
 	}
 
@@ -956,7 +1117,10 @@ private:
 
 
 private:
-	std::vector<Node> nodes;
+	std::vector<Node> storage;      // the nodes (empty in the blocks, which work on the nodes of the entire graph)
+	Node* nodes = nullptr;          // node array, indexed by node id
+	size_t first = 0, last = 0;     // range of node ids to solve
+	std::vector<CutArc> cutArcs;    // arcs entering the range from outside, grouped by node
 	std::vector<NodeID> frontierS;  // nodes of the deepest S level, to be scanned by the next S growth
 	std::vector<NodeID> frontierT;  // same for T
 	std::vector<NodeID> scan;       // the level being scanned by the current growth pass

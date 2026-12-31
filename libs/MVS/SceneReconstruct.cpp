@@ -1299,7 +1299,14 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 			}
 		}
 		// find graph-cut solution
-		const float maxflow(graph.ComputeMaxFlow());
+		#ifdef DELAUNAY_USE_OPENMP
+		// the cells are created by the spatially sorted insertion, so close ids are mostly close in space
+		constexpr size_t nCellsPerBlock(256*1024);
+		const size_t nBlocks(omp_get_max_threads() > 1 ? CLAMP(graph.GetNumNodes()/nCellsPerBlock, size_t(1), size_t(256)) : size_t(1));
+		#else
+		const size_t nBlocks(1);
+		#endif
+		const float maxflow(graph.ComputeMaxFlow(nBlocks));
 		// keep only the side of each cell and release the solver: it is the memory peak of the
 		// reconstruction and the surface extraction needs only the sides
 		std::vector<bool> srcSide(delaunay.number_of_cells());
