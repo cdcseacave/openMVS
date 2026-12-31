@@ -38,6 +38,13 @@
 #include <CGAL/Triangulation_vertex_base_with_info_3.h>
 #include <CGAL/Triangulation_cell_base_with_info_3.h>
 #include <CGAL/Spatial_sort_traits_adapter_3.h>
+#ifdef CGAL_LINKED_WITH_TBB
+#include <CGAL/hilbert_sort.h>
+#include <CGAL/Spatial_lock_grid_3.h>
+#include <tbb/enumerable_thread_specific.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
+#endif
 #include <CGAL/AABB_tree.h>
 #include <CGAL/AABB_traits_3.h>
 #include <CGAL/AABB_triangle_primitive_3.h>
@@ -145,8 +152,14 @@ static_assert(std::is_same<maxflow_t::NodeID,cell_size_t>::value && std::is_same
 
 typedef CGAL::Triangulation_vertex_base_with_info_3<vert_info_t, kernel_t> vertex_base_t;
 typedef CGAL::Triangulation_cell_base_with_info_3<cell_size_t, kernel_t> cell_base_t;
+#ifdef CGAL_LINKED_WITH_TBB
+typedef CGAL::Triangulation_data_structure_3<vertex_base_t, cell_base_t, CGAL::Parallel_tag> triangulation_data_structure_t;
+typedef CGAL::Spatial_lock_grid_3<CGAL::Tag_priority_blocking> lock_ds_t;
+typedef CGAL::Delaunay_triangulation_3<kernel_t, triangulation_data_structure_t, CGAL::Default, lock_ds_t> delaunay_t;
+#else
 typedef CGAL::Triangulation_data_structure_3<vertex_base_t, cell_base_t> triangulation_data_structure_t;
-typedef CGAL::Delaunay_triangulation_3<kernel_t, triangulation_data_structure_t, CGAL::Compact_location> delaunay_t;
+typedef CGAL::Delaunay_triangulation_3<kernel_t, triangulation_data_structure_t> delaunay_t;
+#endif
 typedef delaunay_t::Vertex_handle vertex_handle_t;
 typedef delaunay_t::Cell_handle cell_handle_t;
 typedef delaunay_t::Facet facet_t;
@@ -726,6 +739,326 @@ float computePlaneSphereAngle(const delaunay_t& Tr, const facet_t& facet)
 	// compute the angle between the two vectors
 	return CLAMP((fn.dot(ct))/SQRT(fnLenSq*ctLenSq), -1.f, 1.f);
 }
+
+#ifdef CGAL_LINKED_WITH_TBB
+struct DedupVertex {
+	PointCloud::Point pt;
+	vert_info_t::view_vec_t views;
+};
+
+static inline void MergeViewVec(vert_info_t::view_vec_t& dst, const vert_info_t::view_vec_t& src)
+{
+	ASSERT(dst.IsSorted() && src.IsSorted());
+	FOREACH(i, src) {
+		const vert_info_t::view_t& sv = src[i];
+		const uint32_t pos(dst.FindFirstEqlGreater(sv.idxView));
+		if (pos < dst.GetSize() && dst[pos] == sv.idxView)
+			dst[pos].weight += sv.weight;
+		else
+			dst.InsertAt(pos, sv);
+	}
+}
+
+// Parallel spatial-chunk distInsert deduplication over Hilbert-sorted point indices.
+// Partitions indices into spatial chunks (never splitting identical coordinates) and deduplicates
+// each chunk in parallel using a flat-array spatial hash grid + exact multi-view distInsert check.
+static void DeduplicatePointsParallel(
+	const PointCloud& pointcloud,
+	const ImageArr& images,
+	const std::vector<std::ptrdiff_t>& indices,
+	float distInsert,
+	std::vector<DedupVertex>& outVerts)
+{
+	const size_t nPts = indices.size();
+	ASSERT(nPts > 0 && distInsert > 0.f);
+	const float distInsertSq = SQUARE(distInsert);
+
+	#ifdef DELAUNAY_USE_OPENMP
+	const size_t nThreads = (size_t)MAXF(omp_get_max_threads(), 1);
+	#else
+	const size_t nThreads = 1;
+	#endif
+	const size_t numChunks = CLAMP(nPts / 524288u, (size_t)1, nThreads * 2u);
+	std::vector<size_t> chunkBeg(numChunks + 1, 0);
+	for (size_t c = 1; c < numChunks; ++c) {
+		size_t b = (c * nPts) / numChunks;
+		while (b < nPts && pointcloud.points[(PointCloud::Index)indices[b]] == pointcloud.points[(PointCloud::Index)indices[b - 1]])
+			++b;
+		chunkBeg[c] = b;
+	}
+	chunkBeg[numChunks] = nPts;
+
+	std::vector<std::vector<DedupVertex>> chunkOut(numChunks);
+
+	#ifdef DELAUNAY_USE_OPENMP
+	#pragma omp parallel for schedule(dynamic, 1)
+	#endif
+	for (int64_t ci = 0; ci < (int64_t)numChunks; ++ci) {
+		const size_t beg = chunkBeg[(size_t)ci];
+		const size_t end = chunkBeg[(size_t)ci + 1];
+		if (beg >= end)
+			continue;
+
+		const size_t len = end - beg;
+		const size_t stride = MAXF(len / 128u, (size_t)1);
+		std::vector<float> transSamples;
+		std::vector<float> depthSamples;
+		transSamples.reserve(128);
+		depthSamples.reserve(128);
+		AABB3f chunkBox(true);
+		for (size_t k = beg; k < end; k += stride) {
+			const PointCloud::Index idx = (PointCloud::Index)indices[k];
+			const PointCloud::Point& pt = pointcloud.points[idx];
+			chunkBox.InsertFull(pt);
+			const PointCloud::ViewArr& vs = pointcloud.pointViews[idx];
+			float minTrans = FLT_MAX;
+			float minDepth = FLT_MAX;
+			FOREACHPTR(pViewID, vs) {
+				const Image& img = images[*pViewID];
+				const Point3f proj(img.camera.ProjectPointP3(pt));
+				if (proj.z > 0.f) {
+					minDepth = MINF(minDepth, 0.01f * proj.z);
+					const float f = (float)img.camera.GetFocalLength();
+					if (f > 0.f)
+						minTrans = MINF(minTrans, distInsert * proj.z / f);
+				}
+			}
+			if (minTrans < FLT_MAX && minTrans > 0.f)
+				transSamples.push_back(minTrans);
+			if (minDepth < FLT_MAX && minDepth > 0.f)
+				depthSamples.push_back(minDepth);
+		}
+		const float minCellFloor = MAXF(chunkBox.GetSize().norm() * 1e-6f, 1e-6f);
+		float fineSize = MAXF(0.05f, minCellFloor);
+		if (!transSamples.empty()) {
+			const size_t mid = (transSamples.size() * 3) / 4;
+			std::nth_element(transSamples.begin(), transSamples.begin() + (ptrdiff_t)mid, transSamples.end());
+			fineSize = MAXF(transSamples[mid] * 2.5f, minCellFloor);
+		}
+		float coarseSize = fineSize * 4.f;
+		if (!depthSamples.empty()) {
+			const size_t p95 = (depthSamples.size() * 19) / 20;
+			std::nth_element(depthSamples.begin(), depthSamples.begin() + (ptrdiff_t)p95, depthSamples.end());
+			coarseSize = MAXF(depthSamples[p95] * 1.05f, fineSize * 2.f);
+		}
+		const float invFine = 1.f / fineSize;
+		const float invCoarse = 1.f / coarseSize;
+		const float fineSizeSq = fineSize * fineSize;
+
+		size_t nBuckets = 1024;
+		while (nBuckets < len)
+			nBuckets <<= 1;
+		const size_t bucketMask = nBuckets - 1;
+		size_t nCoarseBuckets = 1024;
+		while (nCoarseBuckets < (len >> 2))
+			nCoarseBuckets <<= 1;
+		const size_t coarseMask = nCoarseBuckets - 1;
+
+		std::vector<int32_t> headFine(nBuckets, -1);
+		std::vector<int32_t> nextFine;
+		nextFine.reserve(len / 2);
+		std::vector<int32_t> headCoarse(nCoarseBuckets, -1);
+		std::vector<int32_t> nextCoarse;
+		nextCoarse.reserve(len / 2);
+		std::vector<DedupVertex>& kept = chunkOut[(size_t)ci];
+		kept.reserve(len / 2);
+
+		const auto hashCell = [](int64_t ix, int64_t iy, int64_t iz, size_t mask) -> size_t {
+			uint64_t h = (uint64_t)ix * 73856093ull ^ (uint64_t)iy * 19349663ull ^ (uint64_t)iz * 83492791ull;
+			h ^= h >> 33;
+			return (size_t)h & mask;
+		};
+		const auto mergeViews = [&](vert_info_t::view_vec_t& dst, PointCloud::Index idxPoint) {
+			const PointCloud::ViewArr& _views = pointcloud.pointViews[idxPoint];
+			ASSERT(!_views.IsEmpty());
+			const PointCloud::WeightArr* pweights(pointcloud.pointWeights.IsEmpty() ? NULL : pointcloud.pointWeights.Begin() + idxPoint);
+			FOREACH(v, _views) {
+				const PointCloud::View viewID(_views[v]);
+				const PointCloud::Weight weight(pweights ? (*pweights)[v] : PointCloud::Weight(1));
+				const uint32_t pos(dst.FindFirstEqlGreater(viewID));
+				if (pos < dst.GetSize() && dst[pos] == viewID)
+					dst[pos].weight += weight;
+				else
+					dst.InsertAt(pos, vert_info_t::view_t(viewID, weight));
+			}
+		};
+
+		const PointCloud::Point origin = pointcloud.points[(PointCloud::Index)indices[beg]];
+		for (size_t k = beg; k < end; ++k) {
+			const PointCloud::Index idx = (PointCloud::Index)indices[k];
+			const PointCloud::Point& pt = pointcloud.points[idx];
+			const PointCloud::ViewArr& views = pointcloud.pointViews[idx];
+			const int64_t fx = (int64_t)std::floor((pt.x - origin.x) * invFine);
+			const int64_t fy = (int64_t)std::floor((pt.y - origin.y) * invFine);
+			const int64_t fz = (int64_t)std::floor((pt.z - origin.z) * invFine);
+
+			int32_t bestU = -1;
+			float bestDistSq = FLT_MAX;
+			for (int64_t dz = -1; dz <= 1; ++dz) {
+				for (int64_t dy = -1; dy <= 1; ++dy) {
+					for (int64_t dx = -1; dx <= 1; ++dx) {
+						int32_t u = headFine[hashCell(fx + dx, fy + dy, fz + dz, bucketMask)];
+						while (u >= 0) {
+							const float d2 = normSq(pt - kept[(size_t)u].pt);
+							if (d2 < bestDistSq) {
+								bestDistSq = d2;
+								bestU = u;
+							}
+							u = nextFine[(size_t)u];
+						}
+					}
+				}
+			}
+
+			// Any point outside the fine 3x3x3 neighborhood is at distance >= fineSize;
+			// probe the coarse grid only when no closer neighbor was already certified.
+			if (bestU < 0 || bestDistSq >= fineSizeSq) {
+				const int64_t cx = (int64_t)std::floor((pt.x - origin.x) * invCoarse);
+				const int64_t cy = (int64_t)std::floor((pt.y - origin.y) * invCoarse);
+				const int64_t cz = (int64_t)std::floor((pt.z - origin.z) * invCoarse);
+				for (int64_t dz = -1; dz <= 1; ++dz) {
+					for (int64_t dy = -1; dy <= 1; ++dy) {
+						for (int64_t dx = -1; dx <= 1; ++dx) {
+							int32_t u = headCoarse[hashCell(cx + dx, cy + dy, cz + dz, coarseMask)];
+							while (u >= 0) {
+								const float d2 = normSq(pt - kept[(size_t)u].pt);
+								if (d2 < bestDistSq) {
+									bestDistSq = d2;
+									bestU = u;
+								}
+								u = nextCoarse[(size_t)u];
+							}
+						}
+					}
+				}
+			}
+
+			bool bInsert = true;
+			if (bestU >= 0) {
+				bInsert = false;
+				const PointCloud::Point& nearPt = kept[(size_t)bestU].pt;
+				FOREACHPTR(pViewID, views) {
+					const Image& imageData = images[*pViewID];
+					const Point3f pn(imageData.camera.ProjectPointP3(pt));
+					const Point3f pe(imageData.camera.ProjectPointP3(nearPt));
+					if (!IsDepthSimilar(pn.z, pe.z) || normSq(Point2f(pn) - Point2f(pe)) > distInsertSq) {
+						bInsert = true;
+						break;
+					}
+				}
+			}
+
+			if (bInsert) {
+				const int32_t newId = (int32_t)kept.size();
+				kept.emplace_back();
+				kept.back().pt = pt;
+				mergeViews(kept.back().views, idx);
+				const size_t bf = hashCell(fx, fy, fz, bucketMask);
+				nextFine.push_back(headFine[bf]);
+				headFine[bf] = newId;
+				const int64_t cx = (int64_t)std::floor((pt.x - origin.x) * invCoarse);
+				const int64_t cy = (int64_t)std::floor((pt.y - origin.y) * invCoarse);
+				const int64_t cz = (int64_t)std::floor((pt.z - origin.z) * invCoarse);
+				const size_t bc = hashCell(cx, cy, cz, coarseMask);
+				nextCoarse.push_back(headCoarse[bc]);
+				headCoarse[bc] = newId;
+			} else {
+				mergeViews(kept[(size_t)bestU].views, idx);
+			}
+		}
+	}
+
+	size_t totalVerts = 0;
+	for (const auto& c : chunkOut)
+		totalVerts += c.size();
+	outVerts.clear();
+	outVerts.reserve(totalVerts);
+	for (auto& c : chunkOut) {
+		for (auto& v : c)
+			outVerts.emplace_back(std::move(v));
+		std::vector<DedupVertex>().swap(c);
+	}
+}
+#endif
+
+// Compute circumcenter once per finite cell and 4 plane-sphere cosines in parallel,
+// then clamp sink capacities, add facet quality weights, and link TetraFlow slots in parallel.
+static void FinalizeAndLinkGraphParallel(
+	const delaunay_t& delaunay,
+	maxflow_t& graph,
+	float kQual)
+{
+	const size_t numCells = delaunay.number_of_cells();
+	ASSERT(numCells > 0 && kQual >= 0.f);
+	std::vector<cell_handle_t> cellHandles(numCells);
+	for (delaunay_t::All_cells_iterator ci = delaunay.all_cells_begin(), ce = delaunay.all_cells_end(); ci != ce; ++ci)
+		cellHandles[ci->info()] = ci;
+
+	constexpr edge_cap_t maxCap(3.402823466e+34f/*FLT_MAX*0.0001f*/);
+	std::vector<float> cellCos;
+	if (kQual != 0.f) {
+		cellCos.resize(numCells * 4u, 1.f);
+		const auto ccObj = delaunay.geom_traits().construct_circumcenter_3_object();
+		#ifdef DELAUNAY_USE_OPENMP
+		#pragma omp parallel for schedule(static)
+		#endif
+		for (int64_t ci = 0; ci < (int64_t)numCells; ++ci) {
+			const cell_handle_t c = cellHandles[(size_t)ci];
+			if (delaunay.is_infinite(c))
+				continue;
+			const point_t& p0 = c->vertex(0)->point();
+			const point_t& p1 = c->vertex(1)->point();
+			const point_t& p2 = c->vertex(2)->point();
+			const point_t& p3 = c->vertex(3)->point();
+			const Point3f cc(CGAL2MVS<float>(ccObj(p0, p1, p2, p3)));
+			const Point3f vf[4] = {
+				CGAL2MVS<float>(p0), CGAL2MVS<float>(p1),
+				CGAL2MVS<float>(p2), CGAL2MVS<float>(p3)
+			};
+			const size_t base = (size_t)ci * 4u;
+			for (int f = 0; f < 4; ++f) {
+				const int i0 = ((f & 1) == 0) ? ((f + 2) & 3) : ((f + 1) & 3);
+				const int i1 = ((f & 1) == 0) ? ((f + 1) & 3) : ((f + 2) & 3);
+				const int i2 = (f + 3) & 3;
+				const Point3f fn((vf[i1] - vf[i0]).cross(vf[i2] - vf[i0]));
+				const float fnLenSq(normSq(fn));
+				if (fnLenSq == 0.f) {
+					cellCos[base + (size_t)f] = 0.5f;
+					continue;
+				}
+				const Point3f ct(cc - vf[i0]);
+				const float ctLenSq(normSq(ct));
+				if (ctLenSq == 0.f) {
+					cellCos[base + (size_t)f] = 0.5f;
+					continue;
+				}
+				cellCos[base + (size_t)f] = CLAMP((fn.dot(ct)) / SQRT(fnLenSq * ctLenSq), -1.f, 1.f);
+			}
+		}
+	}
+
+	#ifdef DELAUNAY_USE_OPENMP
+	#pragma omp parallel for schedule(static)
+	#endif
+	for (int64_t ci = 0; ci < (int64_t)numCells; ++ci) {
+		const cell_handle_t c = cellHandles[(size_t)ci];
+		const cell_size_t ciID = (cell_size_t)ci;
+		ASSERT(c->info() == ciID);
+		edge_cap_t& t = graph.SinkCapacity(ciID);
+		if (t > maxCap)
+			t = maxCap;
+		for (int i = 0; i < 4; ++i) {
+			const cell_handle_t cj = c->neighbor(i);
+			const cell_size_t cjID = cj->info();
+			const int j = cj->index(c);
+			if (kQual != 0.f) {
+				const edge_cap_t q((1.f - MINF(cellCos[(size_t)ciID * 4u + (size_t)i], cellCos[(size_t)cjID * 4u + (size_t)j])) * kQual);
+				graph.EdgeCapacity(ciID, (unsigned)i) += q;
+			}
+			graph.SetSlot(ciID, (unsigned)i, cjID, (unsigned)j);
+		}
+	}
+}
 } // namespace DELAUNAY
 
 // First, iteratively create a Delaunay triangulation of the existing point-cloud by inserting point by point,
@@ -764,6 +1097,8 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 	// downstream on the same footing
 	float medianEdge(0);
 	coord_rescale_t rescale;
+	vert_size_t numAllVertices(0);
+	std::vector<float> rawLocalMedianEdge;
 	{
 		TD_TIMER_STARTD();
 
@@ -784,90 +1119,258 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 			VERBOSE("error: no points available for Delaunay reconstruction");
 			return false;
 		}
+		#ifdef DELAUNAY_USE_OPENMP
+		const int nMaxThreads(omp_get_max_threads());
+		#else
+		const int nMaxThreads(1);
+		#endif
 		// sort vertices
 		typedef CGAL::Spatial_sort_traits_adapter_3<delaunay_t::Geom_traits, point_t*> Search_traits;
-		CGAL::spatial_sort(indices.begin(), indices.end(), Search_traits(vertices.data(), delaunay.geom_traits()));
-		// insert vertices
-		Util::Progress progress(_T("Points inserted"), indices.size());
-		const float distInsertSq(SQUARE(distInsert));
-		vertex_handle_t hint;
-		delaunay_t::Locate_type lt;
-		int li, lj;
-		std::for_each(indices.cbegin(), indices.cend(), [&](size_t idx) {
-			const point_t& p = vertices[idx];
-			const PointCloud::Point& point = pointcloud.points[idx];
-			const PointCloud::ViewArr& views = pointcloud.pointViews[idx];
-			ASSERT(!views.IsEmpty());
-			if (hint == vertex_handle_t()) {
-				// this is the first point,
-				// insert it
-				hint = delaunay.insert(p);
-				ASSERT(hint != vertex_handle_t());
-			} else
-			if (distInsert <= 0) {
-				// insert all points
-				hint = delaunay.insert(p, hint);
-				ASSERT(hint != vertex_handle_t());
-			} else {
-				// locate cell containing this point
-				const cell_handle_t c(delaunay.locate(p, lt, li, lj, hint->cell()));
-				if (lt == delaunay_t::VERTEX) {
-					// duplicate point, nothing to insert,
-					// just update its visibility info
-					hint = c->vertex(li);
-					ASSERT(hint != delaunay.infinite_vertex());
+		#ifdef CGAL_LINKED_WITH_TBB
+		const bool bParallelInsert(nMaxThreads > 1 && indices.size() >= 4096);
+		#endif
+		{
+		TD_TIMER_STARTD();
+		#ifdef CGAL_LINKED_WITH_TBB
+		if (bParallelInsert) {
+			tbb::task_arena arena(nMaxThreads);
+			arena.execute([&]() {
+				if (distInsert > 0) {
+					// pure Hilbert order (no multiscale prefix) so spatial chunks cover disjoint 3D regions
+					CGAL::hilbert_sort<CGAL::Parallel_tag>(indices.begin(), indices.end(), Search_traits(vertices.data(), delaunay.geom_traits()));
 				} else {
-					// locate the nearest vertex
-					vertex_handle_t nearest;
-					if (delaunay.dimension() < 3) {
-						// use a brute-force algorithm if dimension < 3
-						delaunay_t::Finite_vertices_iterator vit = delaunay.finite_vertices_begin();
-						nearest = vit;
-						++vit;
-						adjacent_vertex_back_inserter_t inserter(delaunay, p, nearest);
-						for (delaunay_t::Finite_vertices_iterator end = delaunay.finite_vertices_end(); vit != end; ++vit)
-							inserter = vit;
-					} else {
-						// - start with the closest vertex from the located cell
-						// - repeatedly take the nearest of its incident vertices if any
-						// - if not, we're done
-						ASSERT(c != cell_handle_t());
-						nearest = delaunay.nearest_vertex_in_cell(p, c);
-						while (true) {
-							const vertex_handle_t v(nearest);
-							delaunay.adjacent_vertices(nearest, adjacent_vertex_back_inserter_t(delaunay, p, nearest));
-							if (v == nearest)
-								break;
-						}
-					}
-					ASSERT(nearest == delaunay.nearest_vertex(p, hint->cell()));
-					hint = nearest;
-					// check if point is far enough to all existing points
-					FOREACHPTR(pViewID, views) {
-						const Image& imageData = images[*pViewID];
-						const Point3f pn(imageData.camera.ProjectPointP3(point));
-						const Point3f pe(imageData.camera.ProjectPointP3(CGAL2MVS<float>(nearest->point())));
-						if (!IsDepthSimilar(pn.z, pe.z) || normSq(Point2f(pn)-Point2f(pe)) > distInsertSq) {
-							// point far enough to an existing point,
-							// insert as a new point
-							hint = delaunay.insert(p, lt, c, li, lj);
-							ASSERT(hint != vertex_handle_t());
-							break;
-						}
+					CGAL::spatial_sort<CGAL::Parallel_tag>(indices.begin(), indices.end(), Search_traits(vertices.data(), delaunay.geom_traits()));
+				}
+			});
+		} else
+		#endif
+		CGAL::spatial_sort(indices.begin(), indices.end(), Search_traits(vertices.data(), delaunay.geom_traits()));
+		DEBUG_ULTIMATE("\tspatial sort completed in %s", TD_TIMER_GET_FMT().c_str());
+		}
+
+		// insert vertices
+		const size_t numPoints(indices.size());
+		#ifdef CGAL_LINKED_WITH_TBB
+		if (bParallelInsert) {
+			// release vertices buffer early when distInsert > 0 (DeduplicatePointsParallel reads pointcloud.points)
+			std::vector<DedupVertex> dedupVerts;
+			{
+			TD_TIMER_STARTD();
+			if (distInsert > 0) {
+				std::vector<point_t>().swap(vertices);
+				DeduplicatePointsParallel(pointcloud, images, indices, distInsert, dedupVerts);
+			} else {
+				std::vector<point_t>().swap(vertices);
+				dedupVerts.resize(numPoints);
+				#ifdef DELAUNAY_USE_OPENMP
+				#pragma omp parallel for schedule(static)
+				#endif
+				for (int64_t k = 0; k < (int64_t)numPoints; ++k) {
+					const PointCloud::Index idx = (PointCloud::Index)indices[(size_t)k];
+					dedupVerts[(size_t)k].pt = pointcloud.points[idx];
+					const PointCloud::ViewArr& _views = pointcloud.pointViews[idx];
+					ASSERT(!_views.IsEmpty());
+					const PointCloud::WeightArr* pweights(pointcloud.pointWeights.IsEmpty() ? NULL : pointcloud.pointWeights.Begin() + idx);
+					auto& dst = dedupVerts[(size_t)k].views;
+					FOREACH(v, _views) {
+						const PointCloud::View viewID(_views[v]);
+						const PointCloud::Weight weight(pweights ? (*pweights)[v] : PointCloud::Weight(1));
+						const uint32_t pos(dst.FindFirstEqlGreater(viewID));
+						if (pos < dst.GetSize() && dst[pos] == viewID)
+							dst[pos].weight += weight;
+						else
+							dst.InsertAt(pos, vert_info_t::view_t(viewID, weight));
 					}
 				}
 			}
-			// update point visibility info
-			hint->info().InsertViews(pointcloud, (PointCloud::Index)idx);
-			++progress;
-		});
-		progress.close();
-		pointcloud.Release();
-		// release the insertion buffers now: the solver allocated below is the memory peak of the
-		// reconstruction and must not overlap them
-		const size_t numPoints(indices.size());
-		std::vector<point_t>().swap(vertices);
-		std::vector<std::ptrdiff_t>().swap(indices);
+			DEBUG_ULTIMATE("\tpoint deduplication completed (%zu -> %zu) in %s", numPoints, dedupVerts.size(), TD_TIMER_GET_FMT().c_str());
+			}
+			pointcloud.Release();
+			std::vector<std::ptrdiff_t>().swap(indices);
+
+			// Multiscale spatial sort of the deduplicated vertices for optimal parallel Delaunay insertion
+			const size_t nDedup = dedupVerts.size();
+			std::vector<std::ptrdiff_t> insertOrder(nDedup);
+			if (distInsert > 0) {
+				TD_TIMER_STARTD();
+				std::vector<point_t> dedupPts(nDedup);
+				#ifdef DELAUNAY_USE_OPENMP
+				#pragma omp parallel for schedule(static)
+				#endif
+				for (int64_t k = 0; k < (int64_t)nDedup; ++k) {
+					const PointCloud::Point& pt = dedupVerts[(size_t)k].pt;
+					dedupPts[(size_t)k] = point_t(pt.x, pt.y, pt.z);
+					insertOrder[(size_t)k] = (std::ptrdiff_t)k;
+				}
+				tbb::task_arena arena(nMaxThreads);
+				arena.execute([&]() {
+					CGAL::spatial_sort<CGAL::Parallel_tag>(insertOrder.begin(), insertOrder.end(), Search_traits(dedupPts.data(), delaunay.geom_traits()));
+				});
+				DEBUG_ULTIMATE("\tdedup spatial sort completed in %s", TD_TIMER_GET_FMT().c_str());
+			} else {
+				for (size_t k = 0; k < nDedup; ++k)
+					insertOrder[k] = (std::ptrdiff_t)k;
+			}
+
+			TD_TIMER_STARTD();
+			// Compute bounding box for spatial lock grid (padded so every axis has positive span)
+			double xmin = DBL_MAX, ymin = DBL_MAX, zmin = DBL_MAX;
+			double xmax = -DBL_MAX, ymax = -DBL_MAX, zmax = -DBL_MAX;
+			for (const DedupVertex& dv : dedupVerts) {
+				if (dv.pt.x < xmin) xmin = dv.pt.x;
+				if (dv.pt.y < ymin) ymin = dv.pt.y;
+				if (dv.pt.z < zmin) zmin = dv.pt.z;
+				if (dv.pt.x > xmax) xmax = dv.pt.x;
+				if (dv.pt.y > ymax) ymax = dv.pt.y;
+				if (dv.pt.z > zmax) zmax = dv.pt.z;
+			}
+			const double diag = std::sqrt(SQUARE(xmax - xmin) + SQUARE(ymax - ymin) + SQUARE(zmax - zmin));
+			const double pad = MAXF(diag * 1e-4, 1e-3);
+			lock_ds_t lockDs(CGAL::Bbox_3(xmin - pad, ymin - pad, zmin - pad, xmax + pad, ymax + pad, zmax + pad), 50);
+			delaunay.set_lock_data_structure(&lockDs);
+
+			// Seed initial 3D simplex serially before parallel insertion
+			size_t iSeq = 0;
+			const size_t minSeq = MINF(nDedup, (size_t)100);
+			vertex_handle_t hint;
+			while (iSeq < minSeq || (delaunay.dimension() < 3 && iSeq < nDedup)) {
+				const vert_size_t hilbertRank = (vert_size_t)insertOrder[iSeq];
+				DedupVertex& dv = dedupVerts[hilbertRank];
+				hint = delaunay.insert(point_t(dv.pt.x, dv.pt.y, dv.pt.z), hint);
+				ASSERT(hint != vertex_handle_t());
+				if (hint->info().views.IsEmpty()) {
+					hint->info().idx = hilbertRank;
+					hint->info().views.Swap(dv.views);
+				} else {
+					hint->info().idx = MINF(hint->info().idx, hilbertRank);
+					MergeViewVec(hint->info().views, dv.views);
+				}
+				++iSeq;
+			}
+
+			if (iSeq < nDedup && delaunay.dimension() == 3) {
+				tbb::task_arena arena(nMaxThreads);
+				arena.execute([&]() {
+					tbb::enumerable_thread_specific<vertex_handle_t> tlsHint(hint);
+					tbb::parallel_for(tbb::blocked_range<size_t>(iSeq, nDedup, 1024), [&](const tbb::blocked_range<size_t>& r) {
+						vertex_handle_t& localHint = tlsHint.local();
+						for (size_t k = r.begin(); k != r.end(); ++k) {
+							const vert_size_t hilbertRank = (vert_size_t)insertOrder[k];
+							DedupVertex& dv = dedupVerts[hilbertRank];
+							const point_t p(dv.pt.x, dv.pt.y, dv.pt.z);
+							for (;;) {
+								if (delaunay.try_lock_vertex(localHint) && delaunay.try_lock_point(p)) {
+									bool couldLock = false;
+									const vertex_handle_t vh = delaunay.insert(p, localHint, &couldLock);
+									if (couldLock) {
+										ASSERT(vh != vertex_handle_t());
+										if (vh->info().views.IsEmpty()) {
+											vh->info().idx = hilbertRank;
+											vh->info().views.Swap(dv.views);
+										} else {
+											vh->info().idx = MINF(vh->info().idx, hilbertRank);
+											MergeViewVec(vh->info().views, dv.views);
+										}
+										delaunay.unlock_all_elements();
+										localHint = vh;
+										break;
+									}
+									delaunay.unlock_all_elements();
+								} else {
+									delaunay.unlock_all_elements();
+								}
+							}
+						}
+					});
+				});
+			}
+			delaunay.set_lock_data_structure(nullptr);
+			std::vector<std::ptrdiff_t>().swap(insertOrder);
+			std::vector<DedupVertex>().swap(dedupVerts);
+			DEBUG_ULTIMATE("\tparallel Delaunay insertion completed in %s", TD_TIMER_GET_FMT().c_str());
+		} else
+		#endif
+		{
+			Util::Progress progress(_T("Points inserted"), indices.size());
+			const float distInsertSq(SQUARE(distInsert));
+			vertex_handle_t hint;
+			delaunay_t::Locate_type lt;
+			int li, lj;
+			std::for_each(indices.cbegin(), indices.cend(), [&](size_t idx) {
+				const point_t& p = vertices[idx];
+				const PointCloud::Point& point = pointcloud.points[idx];
+				const PointCloud::ViewArr& views = pointcloud.pointViews[idx];
+				ASSERT(!views.IsEmpty());
+				if (hint == vertex_handle_t()) {
+					// this is the first point,
+					// insert it
+					hint = delaunay.insert(p);
+					ASSERT(hint != vertex_handle_t());
+				} else
+				if (distInsert <= 0) {
+					// insert all points
+					hint = delaunay.insert(p, hint);
+					ASSERT(hint != vertex_handle_t());
+				} else {
+					// locate cell containing this point
+					const cell_handle_t c(delaunay.locate(p, lt, li, lj, hint->cell()));
+					if (lt == delaunay_t::VERTEX) {
+						// duplicate point, nothing to insert,
+						// just update its visibility info
+						hint = c->vertex(li);
+						ASSERT(hint != delaunay.infinite_vertex());
+					} else {
+						// locate the nearest vertex
+						vertex_handle_t nearest;
+						if (delaunay.dimension() < 3) {
+							// use a brute-force algorithm if dimension < 3
+							delaunay_t::Finite_vertices_iterator vit = delaunay.finite_vertices_begin();
+							nearest = vit;
+							++vit;
+							adjacent_vertex_back_inserter_t inserter(delaunay, p, nearest);
+							for (delaunay_t::Finite_vertices_iterator end = delaunay.finite_vertices_end(); vit != end; ++vit)
+								inserter = vit;
+						} else {
+							// - start with the closest vertex from the located cell
+							// - repeatedly take the nearest of its incident vertices if any
+							// - if not, we're done
+							ASSERT(c != cell_handle_t());
+							nearest = delaunay.nearest_vertex_in_cell(p, c);
+							while (true) {
+								const vertex_handle_t v(nearest);
+								delaunay.adjacent_vertices(nearest, adjacent_vertex_back_inserter_t(delaunay, p, nearest));
+								if (v == nearest)
+									break;
+							}
+						}
+						ASSERT(nearest == delaunay.nearest_vertex(p, hint->cell()));
+						hint = nearest;
+						// check if point is far enough to all existing points
+						FOREACHPTR(pViewID, views) {
+							const Image& imageData = images[*pViewID];
+							const Point3f pn(imageData.camera.ProjectPointP3(point));
+							const Point3f pe(imageData.camera.ProjectPointP3(CGAL2MVS<float>(nearest->point())));
+							if (!IsDepthSimilar(pn.z, pe.z) || normSq(Point2f(pn)-Point2f(pe)) > distInsertSq) {
+								// point far enough to an existing point,
+								// insert as a new point
+								hint = delaunay.insert(p, lt, c, li, lj);
+								ASSERT(hint != vertex_handle_t());
+								break;
+							}
+						}
+					}
+				}
+				// update point visibility info
+				hint->info().InsertViews(pointcloud, (PointCloud::Index)idx);
+				++progress;
+			});
+			progress.close();
+			pointcloud.Release();
+			// release the insertion buffers now: the solver allocated below is the memory peak of the
+			// reconstruction and must not overlap them
+			std::vector<point_t>().swap(vertices);
+			std::vector<std::ptrdiff_t>().swap(indices);
+		}
 		if (delaunay.dimension() < 3) {
 			VERBOSE("error: too few or degenerate points for Delaunay reconstruction (dimension %d)", delaunay.dimension());
 			return false;
@@ -887,10 +1390,38 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 		// destroys, which scatters the surviving cells (-7% graph-cut and, on large scenes, a much
 		// slower weighting); a Hilbert sort of the cell centroids gives the same graph-cut time but
 		// costs 5-10x more to compute
+		// the finite facets of the infinite cells are collected in the same pass
+		std::vector<vertex_handle_t> finiteVerts;
+		finiteVerts.reserve(delaunay.number_of_vertices());
 		{
+			TD_TIMER_STARTD();
 			vert_size_t numVertices(0);
-			for (delaunay_t::All_vertices_iterator vi=delaunay.all_vertices_begin(), evi=delaunay.all_vertices_end(); vi!=evi; ++vi)
+			#ifdef CGAL_LINKED_WITH_TBB
+			if (bParallelInsert) {
+				// Parallel insertion allocates vertices in thread-local slabs; restore deterministic
+				// compact Hilbert/spatial order from the rank recorded during insertion so the cell
+				// counting-sort produces spatially compact cell IDs for parallel TetraFlow and GPU L2.
+				vert_size_t maxRank(0);
+				for (delaunay_t::Finite_vertices_iterator vi=delaunay.finite_vertices_begin(), evi=delaunay.finite_vertices_end(); vi!=evi; ++vi)
+					maxRank = MAXF(maxRank, vi->info().idx);
+				std::vector<vertex_handle_t> ranked((size_t)maxRank + 1u);
+				for (delaunay_t::Finite_vertices_iterator vi=delaunay.finite_vertices_begin(), evi=delaunay.finite_vertices_end(); vi!=evi; ++vi)
+					ranked[vi->info().idx] = vi;
+				for (const vertex_handle_t vi : ranked) {
+					if (vi == vertex_handle_t())
+						continue;
+					vi->info().idx = numVertices++;
+					finiteVerts.push_back(vi);
+				}
+				delaunay.infinite_vertex()->info().idx = numVertices++;
+			} else
+			#endif
+			for (delaunay_t::All_vertices_iterator vi=delaunay.all_vertices_begin(), evi=delaunay.all_vertices_end(); vi!=evi; ++vi) {
 				vi->info().idx = numVertices++;
+				if (!delaunay.is_infinite(vi))
+					finiteVerts.push_back(vi);
+			}
+			numAllVertices = numVertices;
 			std::vector<vert_size_t> keys;
 			keys.reserve(numNodes);
 			std::vector<cell_size_t> offsets(numVertices+1, 0);
@@ -900,6 +1431,16 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 					key = MAXF(key, ci->vertex(v)->info().idx);
 				keys.push_back(key);
 				++offsets[key+1];
+				// store the finite facet of the infinite cells
+				if (delaunay.is_infinite(ci)) {
+					for (int f=0; f<4; ++f) {
+						const facet_t facet(ci, f);
+						if (!delaunay.is_infinite(facet)) {
+							hullFacets.push_back(facet);
+							break;
+						}
+					}
+				}
 			}
 			for (vert_size_t v=1; v<=numVertices; ++v)
 				offsets[v] += offsets[v-1];
@@ -907,35 +1448,87 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 			for (delaunay_t::All_cells_iterator ci=delaunay.all_cells_begin(), eci=delaunay.all_cells_end(); ci!=eci; ++ci)
 				ci->info() = offsets[keys[k++]]++;
 			ASSERT(k == numNodes && offsets[numVertices] == numNodes);
+			DEBUG_ULTIMATE("\tcell numbering completed in %s", TD_TIMER_GET_FMT().c_str());
 		}
 		// allocate the graph (all weights zero) only now, after the insertion and numbering buffers
 		// are gone: the solver's storage is the memory peak of the reconstruction
-		graph.Reset(numNodes);
-		for (delaunay_t::All_cells_iterator ci=delaunay.all_cells_begin(), eci=delaunay.all_cells_end(); ci!=eci; ++ci) {
-			// skip the finite cells
-			if (!delaunay.is_infinite(ci))
-				continue;
-			// find the finite face
-			for (int f=0; f<4; ++f) {
-				const facet_t facet(ci, f);
-				if (!delaunay.is_infinite(facet)) {
-					// store face
-					hullFacets.push_back(facet);
-					break;
+		{
+			TD_TIMER_STARTD();
+			graph.Reset(numNodes);
+			DEBUG_ULTIMATE("\tgraph reset completed in %s", TD_TIMER_GET_FMT().c_str());
+		}
+		// Single-pass parallel edge measurement: lists incident finite edges around each vertex
+		// once to compute both the global median edge length (keeping each edge under its lower
+		// vertex index) and, when adaptive sigma is enabled, each vertex's local median incident
+		// edge length before rescaling (canonical rescale is an exact power-of-two factor).
+		{
+			TD_TIMER_STARTD();
+			if (params.bAdaptiveSigma)
+				rawLocalMedianEdge.resize(numAllVertices, 0.f);
+			const int64_t nFinVerts((int64_t)finiteVerts.size());
+			std::vector<std::vector<float>> tlsDists((size_t)MAXF(nMaxThreads, 1));
+			#ifdef DELAUNAY_USE_OPENMP
+			#pragma omp parallel
+			#endif
+			{
+			#ifdef DELAUNAY_USE_OPENMP
+			const int tid(omp_get_thread_num());
+			#else
+			const int tid(0);
+			#endif
+			std::vector<edge_t> edges;
+			FloatArr localDistsSq;
+			std::vector<float>& globalDistsSq = tlsDists[(size_t)tid];
+			globalDistsSq.reserve((size_t)(nFinVerts / MAXF(nMaxThreads, 1)) * 8u);
+			#ifdef DELAUNAY_USE_OPENMP
+			#pragma omp for schedule(dynamic, 1024) nowait
+			#endif
+			for (int64_t i=0; i<nFinVerts; ++i) {
+				const vertex_handle_t v0(finiteVerts[(size_t)i]);
+				const vert_size_t idx0(v0->info().idx);
+				const Point3f p0(CGAL2MVS<float>(v0->point()));
+				edges.clear();
+				// the threadsafe traversal keeps its visited set thread-local, while the plain
+				// finite_incident_edges() marks the shared cell state the ray-walks also read
+				delaunay.finite_incident_edges_threadsafe(v0, std::back_inserter(edges));
+				if (params.bAdaptiveSigma)
+					localDistsSq.Empty();
+				for (const edge_t& e: edges) {
+					const vertex_handle_t va(e.first->vertex(e.second));
+					const vertex_handle_t v1(va == v0 ? e.first->vertex(e.third) : va);
+					const float d2(normSq(p0 - CGAL2MVS<float>(v1->point())));
+					if (params.bAdaptiveSigma)
+						localDistsSq.Insert(d2);
+					if (idx0 < v1->info().idx)
+						globalDistsSq.push_back(d2);
+				}
+				if (params.bAdaptiveSigma) {
+					// every finite vertex of a 3D triangulation has at least one finite incident edge
+					ASSERT(!localDistsSq.IsEmpty());
+					rawLocalMedianEdge[idx0] = SQRT(localDistsSq.GetMedian());
 				}
 			}
-		}
-		// estimate the size of the smallest reconstructible object: the median of the squared
-		// finite edge lengths, square-rooted (median commutes with the square root, so this is
-		// the median length itself and the long-edge tail cannot pull it)
-		{
-			FloatArr distsSq(0, delaunay.number_of_edges());
-			for (delaunay_t::Finite_edges_iterator ei=delaunay.finite_edges_begin(), eei=delaunay.finite_edges_end(); ei!=eei; ++ei) {
-				const cell_handle_t& c(ei->first);
-				distsSq.Insert(normSq(CGAL2MVS<float>(c->vertex(ei->second)->point()) - CGAL2MVS<float>(c->vertex(ei->third)->point())));
 			}
+			std::vector<size_t> distOffsets(tlsDists.size() + 1, 0);
+			for (size_t t = 0; t < tlsDists.size(); ++t)
+				distOffsets[t + 1] = distOffsets[t] + tlsDists[t].size();
+			ASSERT(distOffsets.back() > 0);
+			FloatArr distsSq(distOffsets.back());
+			#ifdef DELAUNAY_USE_OPENMP
+			#pragma omp parallel for schedule(static, 1)
+			#endif
+			for (int64_t t = 0; t < (int64_t)tlsDists.size(); ++t) {
+				if (!tlsDists[(size_t)t].empty())
+					memcpy(distsSq.GetData() + distOffsets[(size_t)t], tlsDists[(size_t)t].data(), tlsDists[(size_t)t].size() * sizeof(float));
+				std::vector<float>().swap(tlsDists[(size_t)t]);
+			}
+			// estimate the size of the smallest reconstructible object: the median of the squared
+			// finite edge lengths, square-rooted (median commutes with the square root, so this is
+			// the median length itself and the long-edge tail cannot pull it)
 			medianEdge = SQRT(distsSq.GetMedian());
+			DEBUG_ULTIMATE("\tmedian edge measurement completed in %s", TD_TIMER_GET_FMT().c_str());
 		}
+		std::vector<vertex_handle_t>().swap(finiteVerts);
 		// the boundary where the measurement of the input data becomes an internal invariant:
 		// everything downstream (canonical rescale, sigma) relies on a usable scale, so a cloud
 		// whose median edge cannot be represented in float is rejected here, once
@@ -973,7 +1566,9 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 				graph.SourceCapacity(f.first->info()) = kInf;
 		}
 
-		DEBUG_EXTRA("Delaunay tetrahedralization completed: %u points -> %u vertices, %u (+%u) cells, %u (+%u) faces (%s)", numPoints, delaunay.number_of_vertices(), delaunay.number_of_finite_cells(), delaunay.number_of_cells()-delaunay.number_of_finite_cells(), delaunay.number_of_finite_facets(), delaunay.number_of_facets()-delaunay.number_of_finite_facets(), TD_TIMER_GET_FMT().c_str());
+		// Euler's relation on the 3-sphere: each facet is shared by two cells, each infinite cell has 3 infinite facets
+		const size_t numInfiniteCells(hullFacets.size()), numInfiniteFacets(numInfiniteCells*3/2);
+		DEBUG_EXTRA("Delaunay tetrahedralization completed: %u points -> %u vertices, %u (+%u) cells, %u (+%u) faces (%s)", numPoints, delaunay.number_of_vertices(), numNodes-numInfiniteCells, numInfiniteCells, numNodes*2-numInfiniteFacets, numInfiniteFacets, TD_TIMER_GET_FMT().c_str());
 	}
 
 	// for every camera-point ray intersect it with the tetrahedrons and
@@ -1022,36 +1617,14 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 		if (bAdaptiveSigma) {
 			TD_TIMER_STARTD();
 			const float sigmaVertMin(sigma*0.25f), sigmaVertMax(sigma*4.f);
+			const float localScale(rescale.bEnabled ? (float)rescale.scale : 1.f);
 			sigmaVert.resize((size_t)nVerts);
-			#ifdef DELAUNAY_USE_OPENMP
-			#pragma omp parallel
-			{
-			// the threadsafe traversal keeps its visited set thread-local, while the plain
-			// finite_incident_edges() marks the shared cell state the ray-walks also read
-			std::vector<edge_t> edges;
-			FloatArr edgeDistsSq;
-			#pragma omp for schedule(dynamic)
+			ASSERT(rawLocalMedianEdge.size() == numAllVertices);
 			for (int64_t i=0; i<nVerts; ++i) {
-			#else
-			std::vector<edge_t> edges;
-			FloatArr edgeDistsSq;
-			for (int64_t i=0; i<nVerts; ++i) {
-			#endif
-				const vertex_handle_t vi(vertexHandles[(size_t)i]);
-				edges.clear();
-				delaunay.finite_incident_edges_threadsafe(vi, std::back_inserter(edges));
-				edgeDistsSq.Empty();
-				for (const edge_t& e: edges) {
-					const cell_handle_t& c(e.first);
-					edgeDistsSq.Insert(normSq(CGAL2MVS<float>(c->vertex(e.second)->point()) - CGAL2MVS<float>(c->vertex(e.third)->point())));
-				}
-				// every finite vertex of a 3D triangulation has at least one finite incident edge
-				ASSERT(!edgeDistsSq.IsEmpty());
-				sigmaVert[(size_t)i] = CLAMP(SQRT(edgeDistsSq.GetMedian())*kSigma, sigmaVertMin, sigmaVertMax);
+				const vert_size_t idx(vertexHandles[(size_t)i]->info().idx);
+				sigmaVert[(size_t)i] = CLAMP(rawLocalMedianEdge[idx]*localScale*kSigma, sigmaVertMin, sigmaVertMax);
 			}
-			#ifdef DELAUNAY_USE_OPENMP
-			} // omp parallel
-			#endif
+			std::vector<float>().swap(rawLocalMedianEdge);
 			// spread reported in units of the global sigma, so a uniform-scale scene reads ~1
 			FloatArr sigmaRatios(0, (FloatArr::IDX)nVerts);
 			const float invSigma(1.f/sigma);
@@ -1272,7 +1845,7 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 				(unsigned long long)walkStats.nSteps, (unsigned long long)walkStats.nCamRayDropped,
 				(unsigned long long)(walkStats.nCamWalkAborted+walkStats.nEndWalkAborted),
 				sceneMagnitude, sigma/kSigma);
-		DEBUG_EXTRA("Delaunay tetrahedras weighting completed: %u cells, %u faces (%s)", delaunay.number_of_cells(), delaunay.number_of_facets(), TD_TIMER_GET_FMT().c_str());
+		DEBUG_EXTRA("Delaunay tetrahedras weighting completed: %u cells, %u faces (%s)", delaunay.number_of_cells(), delaunay.number_of_cells()*2, TD_TIMER_GET_FMT().c_str());
 	}
 
 	// run graph-cut and extract the mesh
@@ -1280,36 +1853,29 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 		TD_TIMER_STARTD();
 
 		// finalize the graph: clamp the sink capacities, add the facet quality term to the visibility
-		// weights and link the cells across every facet
-		constexpr edge_cap_t maxCap(3.402823466e+34f/*FLT_MAX*0.0001f*/);
-		for (delaunay_t::All_cells_iterator ci=delaunay.all_cells_begin(), ce=delaunay.all_cells_end(); ci!=ce; ++ci) {
-			const cell_size_t ciID(ci->info());
-			edge_cap_t& t(graph.SinkCapacity(ciID));
-			if (t > maxCap)
-				t = maxCap;
-			for (int i=0; i<4; ++i) {
-				const cell_handle_t cj(ci->neighbor(i));
-				const cell_size_t cjID(cj->info());
-				if (cjID < ciID) continue;
-				const int j(cj->index(ci));
-				const edge_cap_t q((1.f - MINF(computePlaneSphereAngle(delaunay, facet_t(ci,i)), computePlaneSphereAngle(delaunay, facet_t(cj,j))))*kQual);
-				graph.EdgeCapacity(ciID, i) += q;
-				graph.EdgeCapacity(cjID, j) += q;
-				graph.LinkEdge(ciID, i, cjID, j);
-			}
+		// weights (circumcenter once per finite cell) and link the cells across every facet in parallel
+		{
+			TD_TIMER_STARTD();
+			FinalizeAndLinkGraphParallel(delaunay, graph, kQual);
+			DEBUG_ULTIMATE("\tgraph finalize + link completed in %s", TD_TIMER_GET_FMT().c_str());
 		}
 		// find graph-cut solution
-		const float maxflow(graph.ComputeMaxFlow());
+		float maxflow(0);
+		{
+			TD_TIMER_STARTD();
+			maxflow = graph.ComputeMaxFlow();
+			DEBUG_ULTIMATE("\tmax-flow completed in %s", TD_TIMER_GET_FMT().c_str());
+		}
 		// keep only the side of each cell and release the solver: it is the memory peak of the
 		// reconstruction and the surface extraction needs only the sides
-		std::vector<bool> srcSide(delaunay.number_of_cells());
-		for (delaunay_t::All_cells_iterator ci=delaunay.all_cells_begin(), ce=delaunay.all_cells_end(); ci!=ce; ++ci)
-			srcSide[ci->info()] = graph.IsNodeOnSrcSide(ci->info());
+		const size_t numCells(delaunay.number_of_cells());
+		std::vector<uint8_t> srcSide(numCells);
+		for (size_t id=0; id<numCells; ++id)
+			srcSide[id] = graph.IsNodeOnSrcSide((cell_size_t)id) ? 1u : 0u;
 		graph.Release();
-		// extract surface formed by the facets between inside/outside cells
+		// extract surface formed by the facets between inside/outside cells using the flat vertex index map
 		const size_t nEstimatedNumVerts(delaunay.number_of_vertices());
-		std::unordered_map<void*,Mesh::VIndex> mapVertices;
-		mapVertices.reserve(nEstimatedNumVerts);
+		std::vector<Mesh::VIndex> vertMap(numAllVertices, NO_ID);
 		mesh.vertices.Reserve((Mesh::VIndex)nEstimatedNumVerts);
 		mesh.faces.Reserve((Mesh::FIndex)nEstimatedNumVerts*2);
 		for (delaunay_t::All_cells_iterator ci=delaunay.all_cells_begin(), ce=delaunay.all_cells_end(); ci!=ce; ++ci) {
@@ -1319,18 +1885,20 @@ bool Scene::ReconstructMesh(const ReconstructMeshParams& params)
 				const cell_handle_t cj(ci->neighbor(i));
 				const cell_size_t cjID(cj->info());
 				if (ciID < cjID) continue;
-				const bool ciType(srcSide[ciID]);
+				const uint8_t ciType(srcSide[ciID]);
 				if (ciType == srcSide[cjID]) continue;
 				Mesh::Face& face = mesh.faces.AddEmpty();
 				const triangle_vhandles_t tri(getTriangle(ci, i));
 				for (int v=0; v<3; ++v) {
 					const vertex_handle_t vh(tri.verts[v]);
 					ASSERT(vh->point() == delaunay.triangle(ci,i)[v]);
-					const auto pairItID(mapVertices.insert(std::make_pair(vh.for_compact_container(), (Mesh::VIndex)mesh.vertices.GetSize())));
-					if (pairItID.second)
+					Mesh::VIndex& outIdx = vertMap[vh->info().idx];
+					if (outIdx == NO_ID) {
+						outIdx = (Mesh::VIndex)mesh.vertices.GetSize();
 						mesh.vertices.Insert(CGAL2MVS<Mesh::Vertex::Type>(rescale.ToWorld(vh->point())));
-					ASSERT(pairItID.first->second < mesh.vertices.GetSize());
-					face[v] = pairItID.first->second;
+					}
+					ASSERT(outIdx < mesh.vertices.GetSize());
+					face[v] = outIdx;
 				}
 				// correct face orientation
 				if (!ciType)

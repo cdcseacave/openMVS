@@ -122,6 +122,12 @@ endif()
 
 # Link its dependencies
 TARGET_LINK_LIBRARIES(MVS PUBLIC Common Math IO CGAL::CGAL halfmesh::halfmesh ${CERES_LIBS})
+find_package(TBB QUIET COMPONENTS tbb tbbmalloc)
+if(TARGET TBB::tbb AND TARGET TBB::tbbmalloc)
+	TARGET_LINK_LIBRARIES(MVS PRIVATE TBB::tbb TBB::tbbmalloc)
+	TARGET_COMPILE_DEFINITIONS(MVS PRIVATE CGAL_LINKED_WITH_TBB)
+	MESSAGE(STATUS "Found TBB: enabling parallel CGAL Delaunay triangulation")
+endif()
 
 if(_USE_BOOST_PYTHON)
 	# Create the Python wrapper

@@ -182,6 +182,15 @@ public:
 		nu.head[iu] = v; SetRev(nu, iu, iv); nu.fill |= Bit(iu);
 		nv.head[iv] = u; SetRev(nv, iv, iu); nv.fill |= Bit(iv);
 	}
+	// set one directed half of an edge (slot iu of node u pointing to slot iv of node v);
+	// writes only to node u so callers can link all nodes in parallel without synchronization
+	void SetSlot(NodeID u, unsigned iu, NodeID v, unsigned iv) noexcept {
+		ASSERT(u < nodes.size() && v < nodes.size() && u != v);
+		ASSERT(iu < NUM_SLOTS && iv < NUM_SLOTS);
+		Node& nu = nodes[u];
+		ASSERT(!(nu.fill & Bit(iu)));
+		nu.head[iu] = v; SetRev(nu, iu, iv); nu.fill |= Bit(iu);
+	}
 
 	// capacity of the arc leaving node n through slot i (construction only: zero after Reset(),
 	// assign or accumulate freely until ComputeMaxFlow(); an arc left unlinked is dropped by Init())
